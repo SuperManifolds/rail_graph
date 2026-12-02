@@ -11,7 +11,10 @@
     <link rel="icon" type="image/png" sizes="16x16" href="/static/favicon-16x16.png">
     <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32x32.png">
     <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <!-- Vendored Font Awesome (solid style only; the app uses no other style)
+         so icons work offline inside the packaged app. -->
+    <link rel="stylesheet" href="/static/fontawesome/css/fontawesome.min.css">
+    <link rel="stylesheet" href="/static/fontawesome/css/solid.min.css">
     <!-- Vendored @sentry/wasm must load before sentry_bridge.js (which uses
          window.__SentryWasm) and before the wasm module instantiates (it patches
          WebAssembly so the module registers as a debug image). Both are no-ops
