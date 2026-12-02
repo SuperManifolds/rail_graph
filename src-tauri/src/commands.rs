@@ -359,8 +359,16 @@ pub async fn compute_auto_layout(request: Request<'_>) -> Result<Response, Strin
         let req: LayoutRequest = rmp_serde::from_slice(&bytes)
             .map_err(|e| format!("Failed to deserialize layout request: {e}"))?;
 
+        // The only caller is the post-import layout, which keeps stations the
+        // user has already arranged.
         let mut graph = req.graph;
-        auto_layout::apply_layout(&mut graph, req.height, &req.settings, req.geo_hints.as_ref());
+        auto_layout::apply_layout(
+            &mut graph,
+            req.height,
+            &req.settings,
+            req.geo_hints.as_ref(),
+            auto_layout::LayoutPinning::PreservePositioned,
+        );
 
         let positions: HashMap<usize, (f64, f64)> = graph
             .graph

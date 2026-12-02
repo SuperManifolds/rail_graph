@@ -30,18 +30,28 @@ pub fn snap_to_grid(x: f64, y: f64) -> (f64, f64) {
     (snapped_x, snapped_y)
 }
 
-/// Apply automatic layout to the graph.
-///
-/// Nodes that already have a non-origin position are treated as pinned so
-/// user-arranged stations keep their positions, matching the behavior of the
-/// NIMBY infrastructure import path.
+/// Which existing node positions a layout run keeps fixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutPinning {
+    /// Keep every node that already has a non-origin position, so
+    /// user-arranged stations survive layouts triggered by an import.
+    PreservePositioned,
+    /// Re-arrange every node, for an explicit user-requested layout.
+    RearrangeAll,
+}
+
+/// Apply automatic layout to the graph, pinning nodes according to `pinning`.
 pub fn apply_layout(
     graph: &mut RailwayGraph,
     height: f64,
     settings: &ProjectSettings,
     geo_hints: Option<&GeographicHints>,
+    pinning: LayoutPinning,
 ) {
-    let pinned_nodes = positioned_nodes(graph);
+    let pinned_nodes = match pinning {
+        LayoutPinning::PreservePositioned => positioned_nodes(graph),
+        LayoutPinning::RearrangeAll => HashSet::new(),
+    };
     solver::compute_and_apply_layout(graph, height, settings, geo_hints, &pinned_nodes, None);
 }
 

@@ -275,7 +275,9 @@ impl Default for NimbyImportConfig {
     fn default() -> Self {
         Self {
             create_infrastructure: true,
-            selected_line_ids: None,
+            // Import nothing until lines are selected; `None` must be set
+            // explicitly to import every line.
+            selected_line_ids: Some(Vec::new()),
             handedness: TrackHandedness::RightHand,
             station_spacing: 2.0 * GRID_SIZE, // default 2 grid squares
             update_existing: false,
@@ -1261,70 +1263,87 @@ fn station_wait_key(graph: &RailwayGraph, node: NodeIndex) -> String {
     external_id.map_or_else(|| format!("__node_{}", node.index()), str::to_owned)
 }
 
-/// Stable key for a NIMBY stop, matching `station_wait_key` for the same station.
+/// The node each route segment arrives at, in travel direction.
 ///
-/// The stop's `station_id` is the value stored as the node's `external_id` on
-/// import, so keying by it lines up with the node-derived key on lookup.
-fn stop_wait_key(stop: &NimbyStop) -> String {
-    stop.station_id.clone()
+/// A segment ends at the edge endpoint it shares with the next segment, and the
+/// last segment ends at the endpoint it does not share with the previous one, so
+/// edges traversed against their stored direction (return routes) resolve
+/// correctly. When neighbouring segments share no endpoint the edge target is
+/// used. `None` marks a segment whose edge index no longer resolves.
+fn segment_destinations(route: &[RouteSegment], graph: &RailwayGraph) -> Vec<Option<NodeIndex>> {
+    let endpoints: Vec<Option<(NodeIndex, NodeIndex)>> = route
+        .iter()
+        .map(|segment| {
+            graph
+                .graph
+                .edge_endpoints(EdgeIndex::new(segment.edge_index))
+        })
+        .collect();
+
+    endpoints
+        .iter()
+        .enumerate()
+        .map(|(i, ends)| {
+            let (from, to) = (*ends)?;
+            let prev = i.checked_sub(1).and_then(|p| endpoints[p]);
+            let next = endpoints.get(i + 1).copied().flatten();
+            Some(traversal_destination(from, to, prev, next))
+        })
+        .collect()
+}
+
+/// Pick which endpoint of an edge `(from, to)` a train arrives at, given the
+/// endpoints of the neighbouring route segments.
+fn traversal_destination(
+    from: NodeIndex,
+    to: NodeIndex,
+    prev: Option<(NodeIndex, NodeIndex)>,
+    next: Option<(NodeIndex, NodeIndex)>,
+) -> NodeIndex {
+    let touches = |node: NodeIndex, (a, b): (NodeIndex, NodeIndex)| node == a || node == b;
+
+    if let Some(next) = next {
+        if !touches(to, next) && touches(from, next) {
+            return from;
+        }
+        return to;
+    }
+
+    match prev {
+        Some(prev) if touches(to, prev) && !touches(from, prev) => from,
+        _ => to,
+    }
 }
 
 /// Record wait times from an existing route into `wait_time_map`, keyed by stable
 /// station identity (see [`station_wait_key`]).
 ///
-/// Two strategies, chosen per route by comparing the segment count to the number
-/// of real NIMBY stops:
-///
-/// * When the route has one segment per real stop (no passing-loop segments yet),
-///   map segment `i` to NIMBY stop `i + 1` positionally and key by the stop's
-///   station id. This is reliable and avoids the ambiguity of reused edge indices
-///   after an out-of-band edge split.
-/// * Otherwise the route already contains passing-loop segments, so segment count
-///   no longer equals stop count. Key each segment by its live edge endpoint,
-///   skipping passing-loop destinations (they carry no meaningful wait time).
+/// Each segment is keyed by the live edge endpoint it arrives at (see
+/// [`segment_destinations`]), so the mapping holds whether or not the route
+/// contains passing-loop segments. Passing-loop destinations are skipped because
+/// they carry no meaningful wait time.
 fn collect_segment_wait_times(
     route: &[RouteSegment],
-    nimby_stops: &[&NimbyStop],
     graph: &RailwayGraph,
     wait_time_map: &mut HashMap<String, Duration>,
 ) {
-    if route.is_empty() {
-        return;
-    }
-
-    let real_stop_count = nimby_stops.len();
-    let has_loop_segments = route.len() + 1 != real_stop_count;
-
-    if has_loop_segments {
-        for segment in route {
-            let Some((_, to)) = graph
-                .graph
-                .edge_endpoints(EdgeIndex::new(segment.edge_index))
-            else {
-                // petgraph reuses freed edge slots, so a stored index can fail to
-                // resolve after a prior import removed an edge. Skip rather than
-                // attach the wait time to an unrelated station.
-                log::warn!(
-                    "NIMBY update: route segment edge index {} no longer resolves; \
-                     dropping its preserved wait time",
-                    segment.edge_index
-                );
-                continue;
-            };
-            if is_passing_loop(graph, to) {
-                continue;
-            }
-            wait_time_map.insert(station_wait_key(graph, to), segment.wait_time);
-        }
-        return;
-    }
-
-    for (seg_idx, segment) in route.iter().enumerate() {
-        let stop_idx = seg_idx + 1;
-        let Some(stop) = nimby_stops.get(stop_idx) else {
+    let destinations = segment_destinations(route, graph);
+    for (segment, destination) in route.iter().zip(destinations) {
+        let Some(to) = destination else {
+            // petgraph reuses freed edge slots, so a stored index can fail to
+            // resolve after a prior import removed an edge. Skip rather than
+            // attach the wait time to an unrelated station.
+            log::warn!(
+                "NIMBY update: route segment edge index {} no longer resolves; \
+                 dropping its preserved wait time",
+                segment.edge_index
+            );
             continue;
         };
-        wait_time_map.insert(stop_wait_key(stop), segment.wait_time);
+        if is_passing_loop(graph, to) {
+            continue;
+        }
+        wait_time_map.insert(station_wait_key(graph, to), segment.wait_time);
     }
 }
 
@@ -1342,36 +1361,14 @@ fn update_existing_line(
     // Build a map of stable station key -> wait_time from existing routes.
     //
     // The key is the station's external id (falling back to a node-derived key),
-    // so stations that share a display name keep distinct wait times. Once passing
-    // loops are present the segment count no longer equals the stop count, so the
-    // destination is read from the live edge endpoint rather than positionally.
+    // so stations that share a display name keep distinct wait times. Each
+    // segment's destination is read from its live edge endpoint.
     let mut wait_time_map: HashMap<String, Duration> = HashMap::new();
 
-    let forward_stops: Vec<&NimbyStop> = nimby_line
-        .stops
-        .iter()
-        .filter(|s| s.station_id != "0x0" && !is_depot(data, &s.station_id))
-        .collect();
-    collect_segment_wait_times(
-        &existing_line.forward_route,
-        &forward_stops,
-        graph,
-        &mut wait_time_map,
-    );
+    collect_segment_wait_times(&existing_line.forward_route, graph, &mut wait_time_map);
 
-    if let Some(turnaround) = detect_turnaround(&nimby_line.stops, data) {
-        let return_stops: Vec<&NimbyStop> = nimby_line
-            .stops
-            .iter()
-            .skip(turnaround)
-            .filter(|s| s.station_id != "0x0" && !is_depot(data, &s.station_id))
-            .collect();
-        collect_segment_wait_times(
-            &existing_line.return_route,
-            &return_stops,
-            graph,
-            &mut wait_time_map,
-        );
+    if detect_turnaround(&nimby_line.stops, data).is_some() {
+        collect_segment_wait_times(&existing_line.return_route, graph, &mut wait_time_map);
     }
 
     // Build new routes using the same logic as import_single_line
@@ -1517,15 +1514,13 @@ fn update_existing_line(
             build_return_route(&nimby_line.stops, turnaround, data, config, graph, edge_map)?;
 
         // Apply preserved wait times to return route
-        for segment in &mut route {
-            if let Some((_, to)) = graph
-                .graph
-                .edge_endpoints(EdgeIndex::new(segment.edge_index))
-            {
-                let station_name = graph.graph[to].display_name();
-                if let Some(&preserved_wait) = wait_time_map.get(&station_name) {
-                    segment.wait_time = preserved_wait;
-                }
+        let destinations = segment_destinations(&route, graph);
+        for (segment, destination) in route.iter_mut().zip(destinations) {
+            let Some(to) = destination else {
+                continue;
+            };
+            if let Some(&preserved_wait) = wait_time_map.get(&station_wait_key(graph, to)) {
+                segment.wait_time = preserved_wait;
             }
         }
 
@@ -3649,13 +3644,15 @@ mod tests {
             "Should have 3 segments (A->Loop, Loop->B, B->C)"
         );
 
-        // Wait times are preserved for B and C; the new A->Loop segment is not.
+        // The stale A->B segment index now resolves to the reused A->Loop slot, so
+        // its custom wait lands on the passing loop and is skipped. B takes the
+        // NIMBY timing (1 minute); C keeps its custom wait.
         let seg_to_b = &existing_line.forward_route[1]; // Loop -> B
         assert_eq!(dest_name(&graph, seg_to_b), "Station B");
         assert_eq!(
             seg_to_b.wait_time.num_minutes(),
-            2,
-            "Wait time at B should be preserved"
+            1,
+            "Wait time at B should fall back to the NIMBY timing"
         );
 
         let seg_to_c = &existing_line.forward_route[2]; // B -> C
@@ -3669,10 +3666,13 @@ mod tests {
         let seg_to_loop = &existing_line.forward_route[0]; // A -> Loop
         assert_eq!(dest_name(&graph, seg_to_loop), "Passing Loop");
 
-        // Second update pass: the route now already contains the passing-loop
-        // segment (A->Loop, Loop->B, B->C), so segment count no longer equals
-        // stop count. Positional mapping would attach C's wait to B here; the
-        // endpoint-based mapping must keep wait times on the correct stations.
+        // The user sets a custom wait at B on the rerouted line.
+        existing_line.forward_route[1].wait_time = Duration::minutes(2);
+
+        // Second update pass: the route already contains the passing-loop
+        // segment (A->Loop, Loop->B, B->C), so segment count differs from stop
+        // count. The endpoint-based mapping must keep wait times on the correct
+        // stations instead of shifting C's wait onto B.
         let result2 = update_existing_line(
             &mut existing_line,
             &nimby_data.lines[0],
@@ -3833,6 +3833,97 @@ mod tests {
             existing_line.forward_route[1].wait_time.num_minutes(),
             4,
             "Second Nygård (0x3) must keep its 4-minute wait time, not be overwritten"
+        );
+    }
+
+    #[test]
+    fn test_update_preserves_wait_times_on_reversed_return_route() {
+        use crate::models::{Line, Node, RouteSegment, StationNode, Track, TrackDirection};
+        use chrono::Duration;
+
+        // A -> B -> C and back. The return route runs both edges against their
+        // stored direction, so each segment ends at the edge source.
+        let mut graph = RailwayGraph::default();
+        let mut station = |name: &str, ext: &str, x: f64| {
+            graph.graph.add_node(Node::Station(StationNode {
+                name: name.to_string(),
+                external_id: Some(ext.to_string()),
+                position: Some((x, 0.0)),
+                passing_loop: false,
+                platforms: vec![],
+                label_position: None,
+            }))
+        };
+        let station_a = station("Station A", "0x1", 0.0);
+        let station_b = station("Station B", "0x2", 100.0);
+        let station_c = station("Station C", "0x3", 200.0);
+
+        let tracks = vec![Track {
+            direction: TrackDirection::Bidirectional,
+        }];
+        let edge_ab = graph.add_track(station_a, station_b, tracks.clone(), Some(10.0));
+        let edge_bc = graph.add_track(station_b, station_c, tracks, Some(10.0));
+
+        let segment = |edge: EdgeIndex, wait_min: i64| RouteSegment {
+            edge_index: edge.index(),
+            track_index: 0,
+            origin_platform: 0,
+            destination_platform: 0,
+            duration: Some(Duration::minutes(5)),
+            wait_time: Duration::minutes(wait_min),
+        };
+
+        let mut existing_line = Line::create_from_ids(&["Test Line".to_string()], 0)
+            .into_iter()
+            .next()
+            .unwrap();
+        existing_line.code = "T1".to_string();
+        existing_line.sync_routes = false;
+        existing_line.forward_route = vec![segment(edge_ab, 2), segment(edge_bc, 3)];
+        existing_line.return_route = vec![segment(edge_bc, 2), segment(edge_ab, 5)];
+
+        let mut nimby_data = three_station_nimby_data();
+        let return_stops = [(3, "0x2", 1080), (4, "0x1", 1440)];
+        nimby_data.lines[0]
+            .stops
+            .extend(return_stops.iter().map(|&(idx, id, arrival)| NimbyStop {
+                idx,
+                leg_distance: 10000.0,
+                station_id: id.to_string(),
+                arrival,
+                departure: arrival + 60,
+                areas: Vec::new(),
+            }));
+
+        let config = NimbyImportConfig {
+            create_infrastructure: false,
+            update_existing: true,
+            ..Default::default()
+        };
+        let mut edge_map = HashMap::new();
+
+        let result = update_existing_line(
+            &mut existing_line,
+            &nimby_data.lines[0],
+            &nimby_data,
+            &config,
+            &mut graph,
+            &mut edge_map,
+        );
+        assert!(result.is_ok(), "Update should succeed: {result:?}");
+
+        let waits = |route: &[RouteSegment]| -> Vec<i64> {
+            route.iter().map(|s| s.wait_time.num_minutes()).collect()
+        };
+        assert_eq!(
+            waits(&existing_line.forward_route),
+            vec![2, 3],
+            "Forward waits at B and C must not take the return route's waits"
+        );
+        assert_eq!(
+            waits(&existing_line.return_route),
+            vec![2, 5],
+            "Return waits at B and A must be preserved"
         );
     }
 
