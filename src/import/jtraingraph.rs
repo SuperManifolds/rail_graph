@@ -801,8 +801,7 @@ mod tests {
             .get(gouda_idx)
             .and_then(|(node_idx, _)| graph.graph.node_weight(*node_idx))
             .and_then(|n| n.as_station())
-            .map(|s| s.platforms.iter().map(|p| p.name.clone()).collect())
-            .unwrap_or_default();
+            .map_or_default(|s| s.platforms.iter().map(|p| p.name.clone()).collect());
 
         print_train_platform_info(&lines, &gouda_platforms);
 

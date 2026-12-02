@@ -20,7 +20,7 @@ pub fn ScheduleTab(
                     <label>
                         <input
                             type="checkbox"
-                            checked=move || matches!(edited_line.get().map(|l| l.schedule_mode).unwrap_or_default(), ScheduleMode::Auto)
+                            checked=move || matches!(edited_line.get().map_or_default(|l| l.schedule_mode), ScheduleMode::Auto)
                             on:change={
                                 let on_save = on_save.get_value();
                                 move |ev| {
@@ -38,7 +38,7 @@ pub fn ScheduleTab(
                     </label>
                 </div>
 
-                <Show when=move || matches!(edited_line.get().map(|l| l.schedule_mode).unwrap_or_default(), ScheduleMode::Auto)>
+                <Show when=move || matches!(edited_line.get().map_or_default(|l| l.schedule_mode), ScheduleMode::Auto)>
                     <AutoScheduleForm
                         edited_line=Signal::derive(move || edited_line.get())
                         on_update=Callback::new({

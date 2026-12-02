@@ -41,8 +41,7 @@ fn compute_edge_path(
             } else if let Some((from, to)) = graph_view.station_range {
                 // Calculate edge path from station range
                 current_graph.find_path_between_nodes(from, to)
-                    .map(|edges| edges.iter().map(|e| e.index()).collect())
-                    .unwrap_or_default()
+                    .map_or_default(|edges| edges.iter().map(|e| e.index()).collect())
             } else {
                 Vec::new()
             };

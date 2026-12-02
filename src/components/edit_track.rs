@@ -34,7 +34,7 @@ pub fn EditTrack(
                 set_tracks.set(track_segment.tracks.clone());
 
                 // Load distance if available
-                set_distance.set(track_segment.distance.map(|d| d.to_string()).unwrap_or_default());
+                set_distance.set(track_segment.distance.map_or_default(|d| d.to_string()));
             }
 
             // Get station/junction names

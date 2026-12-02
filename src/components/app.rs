@@ -731,8 +731,7 @@ pub fn App() -> impl IntoView {
                                         } else {
                                             let current_name = views.get().iter()
                                                 .find(|v| v.id == view_id)
-                                                .map(|v| v.name.clone())
-                                                .unwrap_or_default();
+                                                .map_or_default(|v| v.name.clone());
                                             let is_dragging = move || dragged_view_id.get() == Some(view_id);
                                             let is_drag_over = move || drag_over_view_id.get() == Some(view_id);
 
@@ -841,8 +840,7 @@ pub fn App() -> impl IntoView {
                                                         e.stop_propagation();
                                                         let name = views.get().iter()
                                                             .find(|v| v.id == view_id)
-                                                            .map(|v| v.name.clone())
-                                                            .unwrap_or_default();
+                                                            .map_or_default(|v| v.name.clone());
                                                         set_edit_name_value.set(name);
                                                         set_editing_view_id.set(Some(view_id));
                                                     }

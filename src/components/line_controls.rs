@@ -399,8 +399,7 @@ pub fn LineControls(
             message=Signal::derive(move || {
                 delete_pending.get()
                     .and_then(|id| lines.get().into_iter().find(|l| l.id == id))
-                    .map(|line| format!("Are you sure you want to delete line \"{}\"? This action cannot be undone.", line.name))
-                    .unwrap_or_default()
+                    .map_or_default(|line| format!("Are you sure you want to delete line \"{}\"? This action cannot be undone.", line.name))
             })
             on_confirm=Rc::new(move || {
                 if let Some(id) = delete_pending.get() {
