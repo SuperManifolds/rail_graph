@@ -479,8 +479,8 @@ mod tests {
     fn test_project_empty() {
         let project = Project::empty();
         assert_eq!(project.metadata.name, "Untitled Project");
-        assert!(project.lines.is_empty());
-        assert!(project.views.is_empty());
+        assert_eq!(project.lines, Vec::<Line>::new());
+        assert_eq!(project.views, Vec::<GraphView>::new());
         assert!(project.active_tab_id.is_none());
     }
 
@@ -489,8 +489,8 @@ mod tests {
         let name = "Test Project".to_string();
         let project = Project::new_with_name(name.clone());
         assert_eq!(project.metadata.name, name);
-        assert!(project.lines.is_empty());
-        assert!(project.views.is_empty());
+        assert_eq!(project.lines, Vec::<Line>::new());
+        assert_eq!(project.views, Vec::<GraphView>::new());
     }
 
     #[test]

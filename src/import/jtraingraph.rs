@@ -722,7 +722,7 @@ mod tests {
 
         if let Ok(timetable) = result {
             assert_eq!(timetable.version, "012");
-            assert!(!timetable.stations.stations.is_empty());
+            assert_ne!(timetable.stations.stations, Vec::<JTrainGraphStation>::new());
             let total_trains = timetable.trains.trains_in.len() + timetable.trains.trains_away.len();
             assert!(total_trains > 0);
         }
