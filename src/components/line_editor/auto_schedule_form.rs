@@ -19,7 +19,7 @@ pub fn AutoScheduleForm(
                 type="text"
                 class="train-number-format-input"
                 placeholder="e.g., {line} {seq:04}"
-                value=move || edited_line.get().map(|l| l.auto_train_number_format).unwrap_or_default()
+                value=move || edited_line.get().map_or_default(|l| l.auto_train_number_format)
                 on:input=move |ev| {
                     let format = event_target_value(&ev);
                     if let Some(mut updated_line) = edited_line.get_untracked() {
@@ -34,7 +34,7 @@ pub fn AutoScheduleForm(
         <div class="form-group">
             <label>"Operating days"</label>
             <DaysOfWeekSelector
-                days_of_week=Signal::derive(move || edited_line.get().map(|l| l.days_of_week).unwrap_or_default())
+                days_of_week=Signal::derive(move || edited_line.get().map_or_default(|l| l.days_of_week))
                 set_days_of_week=move |days: DaysOfWeek| {
                     if let Some(mut updated_line) = edited_line.get_untracked() {
                         updated_line.days_of_week = days;
@@ -47,7 +47,7 @@ pub fn AutoScheduleForm(
         <div class="form-group">
             <label>"Frequency"</label>
             <DurationInput
-                duration=Signal::derive(move || edited_line.get().map(|l| l.frequency).unwrap_or_default())
+                duration=Signal::derive(move || edited_line.get().map_or_default(|l| l.frequency))
                 on_change=move |freq| {
                     if let Some(mut updated_line) = edited_line.get_untracked() {
                         updated_line.frequency = freq;
@@ -62,7 +62,7 @@ pub fn AutoScheduleForm(
                 <label>"First Departure"</label>
                 <TimeInput
                     label=""
-                    value=Signal::derive(move || edited_line.get().map(|l| l.first_departure).unwrap_or_default())
+                    value=Signal::derive(move || edited_line.get().map_or_default(|l| l.first_departure))
                     default_time="05:00"
                     on_change=Box::new(move |new_time| {
                         if let Some(mut updated_line) = edited_line.get_untracked() {
@@ -108,7 +108,7 @@ pub fn AutoScheduleForm(
                 <label>"Return First Departure"</label>
                 <TimeInput
                     label=""
-                    value=Signal::derive(move || edited_line.get().map(|l| l.return_first_departure).unwrap_or_default())
+                    value=Signal::derive(move || edited_line.get().map_or_default(|l| l.return_first_departure))
                     default_time="06:00"
                     on_change=Box::new(move |new_time| {
                         if let Some(mut updated_line) = edited_line.get_untracked() {
@@ -131,7 +131,7 @@ pub fn AutoScheduleForm(
                 <label>"Last Departure Before"</label>
                 <TimeInput
                     label=""
-                    value=Signal::derive(move || edited_line.get().map(|l| l.last_departure).unwrap_or_default())
+                    value=Signal::derive(move || edited_line.get().map_or_default(|l| l.last_departure))
                     default_time="22:00"
                     on_change=Box::new(move |new_time| {
                         if let Some(mut updated_line) = edited_line.get_untracked() {
@@ -157,7 +157,7 @@ pub fn AutoScheduleForm(
                 <label>"Return Last Departure Before"</label>
                 <TimeInput
                     label=""
-                    value=Signal::derive(move || edited_line.get().map(|l| l.return_last_departure).unwrap_or_default())
+                    value=Signal::derive(move || edited_line.get().map_or_default(|l| l.return_last_departure))
                     default_time="22:00"
                     on_change=Box::new(move |new_time| {
                         if let Some(mut updated_line) = edited_line.get_untracked() {

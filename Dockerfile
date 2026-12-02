@@ -1,5 +1,5 @@
 # Build stage
-FROM rust:1.83 AS builder
+FROM rust:1.99-bookworm AS builder
 
 # Install trunk via cargo
 RUN cargo install --locked trunk

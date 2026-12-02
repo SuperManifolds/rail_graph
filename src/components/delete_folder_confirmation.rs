@@ -19,8 +19,7 @@ pub fn DeleteFolderConfirmation(
             message=Signal::derive(move || {
                 folder_delete_pending.get()
                     .and_then(|id| folders.get().into_iter().find(|f| f.id == id))
-                    .map(|folder| format!("Are you sure you want to delete folder \"{}\"? Lines and subfolders will be moved to the parent folder.", folder.name))
-                    .unwrap_or_default()
+                    .map_or_default(|folder| format!("Are you sure you want to delete folder \"{}\"? Lines and subfolders will be moved to the parent folder.", folder.name))
             })
             on_confirm=Rc::new(move || {
                 if let Some(id) = folder_delete_pending.get() {

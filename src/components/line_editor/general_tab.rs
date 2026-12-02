@@ -29,7 +29,7 @@ pub fn GeneralTab(
                     <input
                         type="text"
                         class="line-name-input"
-                        value=move || edited_line.get().map(|l| l.name.clone()).unwrap_or_default()
+                        value=move || edited_line.get().map_or_default(|l| l.name.clone())
                         on:change={
                             let on_save = on_save.get_value();
                             move |ev| {
@@ -49,7 +49,7 @@ pub fn GeneralTab(
                     <input
                         type="text"
                         class="line-code-input"
-                        value=move || edited_line.get().map(|l| l.code.clone()).unwrap_or_default()
+                        value=move || edited_line.get().map_or_default(|l| l.code.clone())
                         on:change={
                             let on_save = on_save.get_value();
                             move |ev| {
@@ -68,7 +68,7 @@ pub fn GeneralTab(
                     <label>"Color"</label>
                     <input
                         type="color"
-                        value=move || edited_line.get().map(|l| l.color).unwrap_or_default()
+                        value=move || edited_line.get().map_or_default(|l| l.color)
                         on:change={
                             let on_save = on_save.get_value();
                             move |ev| {
@@ -155,7 +155,7 @@ pub fn GeneralTab(
                 <div class="form-group">
                     <label>"Default Wait Time"</label>
                     <DurationInput
-                        duration=Signal::derive(move || edited_line.get().map(|l| l.default_wait_time).unwrap_or_default())
+                        duration=Signal::derive(move || edited_line.get().map_or_default(|l| l.default_wait_time))
                         on_change={
                             let on_save = on_save.get_value();
                             move |new_duration| {

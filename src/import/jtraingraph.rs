@@ -722,7 +722,7 @@ mod tests {
 
         if let Ok(timetable) = result {
             assert_eq!(timetable.version, "012");
-            assert!(!timetable.stations.stations.is_empty());
+            assert_ne!(timetable.stations.stations, Vec::<JTrainGraphStation>::new());
             let total_trains = timetable.trains.trains_in.len() + timetable.trains.trains_away.len();
             assert!(total_trains > 0);
         }
@@ -801,8 +801,7 @@ mod tests {
             .get(gouda_idx)
             .and_then(|(node_idx, _)| graph.graph.node_weight(*node_idx))
             .and_then(|n| n.as_station())
-            .map(|s| s.platforms.iter().map(|p| p.name.clone()).collect())
-            .unwrap_or_default();
+            .map_or_default(|s| s.platforms.iter().map(|p| p.name.clone()).collect());
 
         print_train_platform_info(&lines, &gouda_platforms);
 

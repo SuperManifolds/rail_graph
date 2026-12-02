@@ -33,8 +33,7 @@ fn CreateViewDialogContent(
     let get_node_name = move |idx: NodeIndex| -> String {
         let g = graph.get();
         g.graph.node_weight(idx)
-            .map(|node| node.display_name().clone())
-            .unwrap_or_default()
+            .map_or_default(|node| node.display_name().clone())
     };
 
     // Get all nodes (stations and junctions) for the dropdown

@@ -54,10 +54,9 @@ pub fn ManualDeparturesList(
                 <For
                     each=move || {
                         edited_line.get()
-                            .map(|line| line.manual_departures.iter().enumerate()
+                            .map_or_default(|line| line.manual_departures.iter().enumerate()
                                 .map(|(idx, dep)| (idx, dep.clone()))
                                 .collect::<Vec<_>>())
-                            .unwrap_or_default()
                     }
                     key=|item| item.1.id
                     children=move |(idx, dep)| {

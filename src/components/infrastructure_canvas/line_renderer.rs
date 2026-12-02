@@ -280,13 +280,12 @@ pub fn assign_visual_positions_with_reuse(
         // Find the lowest position not used by any conflicting line
         let conflicting_positions: HashSet<usize> = conflicts
             .get(&line.id)
-            .map(|conflict_ids| {
+            .map_or_default(|conflict_ids| {
                 conflict_ids
                     .iter()
                     .filter_map(|id| line_to_position.get(id).copied())
                     .collect()
-            })
-            .unwrap_or_default();
+            });
 
         // Find lowest available position
         let mut position = 0;

@@ -102,14 +102,14 @@ fn RouteStopsList(
             each=move || {
                 let current_dir = dir.get();
                 let current_mode = time_mode.get();
-                stations_data.get().map(|stations| {
+                stations_data.get().map_or_default(|stations| {
                     let num_stations = stations.len();
                     stations.into_iter().enumerate().map(|(i, (name, station_idx))| {
                         let is_first = i == 0;
                         let is_last = i == num_stations - 1;
                         (i, name, station_idx, current_dir, current_mode, is_first, is_last)
                     }).collect::<Vec<_>>()
-                }).unwrap_or_default()
+                })
             }
             key=|(i, _, station_idx, current_dir, current_mode, is_first, is_last)| (station_idx.index(), *i, *current_dir as u8, *current_mode as u8, *is_first, *is_last)
             children=move |(i, name, station_idx, current_dir, current_mode, is_first, is_last)| {
