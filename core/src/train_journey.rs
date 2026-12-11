@@ -366,12 +366,12 @@ impl TrainJourney {
             // Look for opposite-direction journeys from this station/platform
             let lookup_key = (journey.line_id, *last_station, last_platform, !journey.is_forward);
             if let Some(opposite_arrivals) = departure_lookup.get(&lookup_key) {
-                // Find first arrival after this journey's arrival (accounts for wait time at first station)
+                // Find the first arrival at or after this journey's arrival (accounts for wait time at first station)
                 // But limit to reasonable turnaround times (3 hours max to avoid overnight waits)
                 let max_turnaround_wait = Duration::hours(3);
                 if let Some((_, next_arrival)) = opposite_arrivals.iter()
                     .find(|(_, arr_time)| {
-                        *arr_time > *last_arrival && *arr_time - *last_arrival <= max_turnaround_wait
+                        *arr_time >= *last_arrival && *arr_time - *last_arrival <= max_turnaround_wait
                     }) {
                     // Extend this journey's departure time to match opposite service's arrival
                     extensions.push((*journey_id, *next_arrival));
@@ -1374,6 +1374,61 @@ mod tests {
 
         let journeys = TrainJourney::generate_journeys(std::slice::from_ref(&line), &graph, Some(Weekday::Mon));
         assert_eq!(journeys.len(), 1);
+    }
+
+    /// A forward journey and the first opposite journey from its last station,
+    /// with the return's first departure set so its first arrival is `offset`
+    /// after the forward journey's last arrival.
+    fn turnaround_pair(offset: Duration) -> (NaiveDateTime, NaiveDateTime) {
+        let graph = create_test_graph();
+        let mut line = create_test_line(&graph);
+        line.return_route = line
+            .forward_route
+            .iter()
+            .rev()
+            .cloned()
+            .collect();
+        line.return_first_stop_wait_time = Duration::seconds(60);
+        line.last_departure = line.first_departure;
+        let first_forward = |journeys: &HashMap<uuid::Uuid, TrainJourney>| {
+            journeys
+                .values()
+                .filter(|j| j.is_forward)
+                .min_by_key(|j| j.departure_time)
+                .and_then(|j| j.station_times.last().copied())
+                .expect("forward journey")
+        };
+        let first_return_arrival = |journeys: &HashMap<uuid::Uuid, TrainJourney>| {
+            journeys
+                .values()
+                .filter(|j| !j.is_forward)
+                .min_by_key(|j| j.departure_time)
+                .and_then(|j| j.station_times.first().map(|t| t.1))
+                .expect("return journey")
+        };
+        let journeys = TrainJourney::generate_journeys(std::slice::from_ref(&line), &graph, Some(Weekday::Mon));
+        let (_, last_arrival, _) = first_forward(&journeys);
+        let shift = last_arrival + offset - first_return_arrival(&journeys);
+        line.return_first_departure += shift;
+        line.return_last_departure += shift;
+        line.forward_turnaround = true;
+
+        let journeys = TrainJourney::generate_journeys(std::slice::from_ref(&line), &graph, Some(Weekday::Mon));
+        let (_, arrival, departure) = first_forward(&journeys);
+        assert_eq!(first_return_arrival(&journeys), arrival + offset);
+        (arrival, departure)
+    }
+
+    #[test]
+    fn test_turnaround_extends_to_the_next_opposite_service() {
+        let (arrival, departure) = turnaround_pair(Duration::minutes(5));
+        assert_eq!(departure, arrival + Duration::minutes(5));
+    }
+
+    #[test]
+    fn test_turnaround_takes_an_opposite_service_arriving_at_the_same_time() {
+        let (arrival, departure) = turnaround_pair(Duration::zero());
+        assert_eq!(departure, arrival);
     }
 
     #[test]
