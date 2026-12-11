@@ -141,7 +141,7 @@ fn render_child_content(window_type: &str, session: &str, init_data: &str) -> le
                 leptos::logging::error!("Failed to deserialize EditTrackInit");
                 return leptos::view! { <div>"Failed to load data"</div> }.into_view();
             };
-            leptos::view! { <EditTrackChild init=init session=session.to_string() /> }.into_view()
+            leptos::view! { <EditTrackChild init=init /> }.into_view()
         }
         "edit-junction" => {
             let Ok(init) =
@@ -150,8 +150,7 @@ fn render_child_content(window_type: &str, session: &str, init_data: &str) -> le
                 leptos::logging::error!("Failed to deserialize EditJunctionInit");
                 return leptos::view! { <div>"Failed to load data"</div> }.into_view();
             };
-            leptos::view! { <EditJunctionChild init=init session=session.to_string() /> }
-                .into_view()
+            leptos::view! { <EditJunctionChild init=init /> }.into_view()
         }
         "edit-station" => {
             let Ok(init) =

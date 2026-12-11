@@ -1,14 +1,17 @@
 use crate::components::native_window::NativeWindow;
 use crate::models::{Platform, RailwayGraph};
 use crate::window_protocol::{EditStationInit, EditStationResult};
-use leptos::{component, event_target_value, view, IntoView, ReadSignal, Signal, SignalGet, SignalGetUntracked, SignalSet, WriteSignal};
+use leptos::{component, event_target_value, view, IntoView, ReadSignal, Signal, SignalGet, SignalWithUntracked};
 use petgraph::stable_graph::{EdgeIndex, NodeIndex};
 use petgraph::visit::EdgeRef;
+use railgraph_core::ops::{IdGenerations, ObjectId};
 use std::rc::Rc;
 
-pub type TrackDefaultsCallback = Rc<dyn Fn(EdgeIndex, Option<usize>, Option<usize>)>;
+/// Called with an edge, whether trains arrive at the station over it, and
+/// the chosen default platform (`None` for automatic).
+pub type TrackDefaultsCallback = Rc<dyn Fn(EdgeIndex, bool, Option<usize>)>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ConnectedTrack {
     pub edge_index: EdgeIndex,
     pub other_station_name: String,
@@ -21,12 +24,9 @@ pub fn TrackPlatformSelect(
     edge_index: EdgeIndex,
     other_station_name: String,
     is_incoming: bool,
-    platforms: ReadSignal<Vec<Platform>>,
-    connected_tracks: ReadSignal<Vec<ConnectedTrack>>,
+    platforms: Signal<Vec<Platform>>,
+    connected_tracks: Signal<Vec<ConnectedTrack>>,
     on_update: TrackDefaultsCallback,
-    editing_station: ReadSignal<Option<NodeIndex>>,
-    graph: ReadSignal<RailwayGraph>,
-    set_connected_tracks: WriteSignal<Vec<ConnectedTrack>>,
 ) -> impl IntoView {
     view! {
         <div class="track-default-platform">
@@ -49,19 +49,7 @@ pub fn TrackPlatformSelect(
                     } else {
                         value.parse::<usize>().ok()
                     };
-
-                    // Update the track segment
-                    if is_incoming {
-                        on_update(edge_index, None, platform_idx);
-                    } else {
-                        on_update(edge_index, platform_idx, None);
-                    }
-
-                    // Reload tracks to show updated value
-                    if let Some(idx) = editing_station.get_untracked() {
-                        let current_graph = graph.get_untracked();
-                        set_connected_tracks.set(load_connected_tracks(idx, &current_graph));
-                    }
+                    on_update(edge_index, is_incoming, platform_idx);
                 }
             >
                 <option value="auto">
@@ -139,11 +127,9 @@ pub fn load_connected_tracks(station_idx: NodeIndex, graph: &RailwayGraph) -> Ve
 pub fn EditStation(
     editing_station: ReadSignal<Option<NodeIndex>>,
     on_close: Rc<dyn Fn()>,
-    on_save: Rc<dyn Fn(NodeIndex, String, bool, Vec<Platform>)>,
-    on_delete: Rc<dyn Fn(NodeIndex)>,
+    on_delete: Rc<dyn Fn(NodeIndex, ObjectId)>,
     graph: ReadSignal<RailwayGraph>,
-    on_update_track_defaults: TrackDefaultsCallback,
-    on_add_connection: Rc<dyn Fn(NodeIndex, NodeIndex)>,
+    generations: ReadSignal<IdGenerations>,
 ) -> impl IntoView {
     let is_open = Signal::derive(move || editing_station.get().is_some());
 
@@ -152,34 +138,8 @@ pub fn EditStation(
 
     let result_handler: Box<dyn Fn(String)> = Box::new(move |json: String| {
         match serde_json::from_str::<EditStationResult>(&json) {
-            Ok(EditStationResult::Save {
-                station_idx,
-                name,
-                is_passing_loop,
-                platforms,
-                track_defaults,
-                new_connections,
-            }) => {
-                let station_node_idx = NodeIndex::new(station_idx);
-
-                // Apply track default changes
-                for change in &track_defaults {
-                    on_update_track_defaults(
-                        EdgeIndex::new(change.edge_idx),
-                        change.default_platform_source,
-                        change.default_platform_target,
-                    );
-                }
-
-                // Apply new connections
-                for &connect_idx in &new_connections {
-                    on_add_connection(station_node_idx, NodeIndex::new(connect_idx));
-                }
-
-                on_save(station_node_idx, name, is_passing_loop, platforms);
-            }
-            Ok(EditStationResult::Delete { station_idx }) => {
-                on_delete(NodeIndex::new(station_idx));
+            Ok(EditStationResult::Delete { station_idx, node }) => {
+                on_delete(NodeIndex::new(station_idx), node);
             }
             Err(e) => {
                 leptos::logging::error!("Failed to parse EditStationResult: {}", e);
@@ -218,7 +178,7 @@ pub fn EditStation(
                     station_name,
                     is_passing_loop,
                     platforms,
-                    graph: current_graph,
+                    node: generations.with_untracked(|generations| generations.node_id(station_idx)),
                 }).unwrap_or_default()
             })
             on_result=result_handler

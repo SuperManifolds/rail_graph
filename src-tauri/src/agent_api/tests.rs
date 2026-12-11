@@ -15,7 +15,13 @@ const IO_TIMEOUT: Duration = Duration::from_secs(20);
 const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"railgraph-test","version":"1.0"}}}"#;
 const TOOLS_LIST: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
 const SUMMARY_CALL: &str = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_project_summary","arguments":{}}}"#;
-const WRITE_TOOLS: [&str; 3] = ["edit_line", "edit_schedule", "apply_ops"];
+const WRITE_TOOLS: [&str; 5] = [
+    "edit_line",
+    "edit_schedule",
+    "edit_infrastructure",
+    "edit_layout",
+    "apply_ops",
+];
 const READ_TOOLS: [&str; 13] = [
     "get_project_summary",
     "list_nodes",
@@ -204,7 +210,10 @@ fn edit_line_commits_one_agent_undo_entry() {
     assert_eq!(edited["result"]["structuredContent"]["rev"], 1);
 
     let line = call(11, "get_line", serde_json::json!({"line": line_id}));
-    assert_eq!(line["result"]["structuredContent"]["name"], "R10", "line: {line}");
+    assert_eq!(
+        line["result"]["structuredContent"]["name"], "R10",
+        "line: {line}"
+    );
 
     let history = call(12, "get_undo_history", serde_json::json!({}));
     let undo = history["result"]["structuredContent"]["undo"]
@@ -228,6 +237,63 @@ fn edit_line_commits_one_agent_undo_entry() {
             .map(Vec::len),
         Some(1)
     );
+
+    handle.stop();
+}
+
+#[test]
+fn edit_infrastructure_round_trips_and_stale_ids_fail() {
+    let project = fixture();
+    let (state, _events) = state_with_events(project);
+    let arna = state.read(|view| {
+        let index = view.project.graph.get_station_index("Arna").expect("arna");
+        view.generations.node_id(index).to_string()
+    });
+    let handle = tauri::async_runtime::block_on(server::start(state, 0, TOKEN)).expect("start");
+    let (auth_name, auth_value) = authorized();
+    let auth = [(auth_name, auth_value.as_str())];
+    let call = |id, name, arguments: serde_json::Value| {
+        json(&post(handle.addr, &tool_call(id, name, &arguments), &auth))
+    };
+
+    let rename = serde_json::json!({
+        "ops": [{"op": "EditStation", "node": arna, "field": {"field": "name", "value": "Arna stasjon"}}],
+        "label": "Rename Arna"
+    });
+    let edited = call(20, "edit_infrastructure", rename);
+    assert_eq!(edited["result"]["isError"], false, "edit: {edited}");
+    assert_eq!(edited["result"]["structuredContent"]["touched"][0], arna);
+
+    let nodes = call(
+        21,
+        "list_nodes",
+        serde_json::json!({"name": "Arna stasjon"}),
+    );
+    let listed = nodes["result"]["structuredContent"].to_string();
+    assert!(
+        listed.contains(&arna),
+        "the renamed station keeps its id: {nodes}"
+    );
+
+    let delete = serde_json::json!({"ops": [{"op": "DeleteStation", "node": arna}]});
+    let deleted = call(22, "edit_infrastructure", delete.clone());
+    assert_eq!(deleted["result"]["isError"], false, "delete: {deleted}");
+    let again = call(23, "edit_infrastructure", delete);
+    assert_eq!(again["result"]["isError"], true, "stale: {again}");
+
+    let layout = serde_json::json!({"ops": [{"op": "AutoLayout", "scope": "all"}]});
+    let laid_out = call(24, "edit_layout", layout);
+    assert_eq!(laid_out["result"]["isError"], false, "layout: {laid_out}");
+
+    let history = call(25, "get_undo_history", serde_json::json!({}));
+    let labels: Vec<String> = history["result"]["structuredContent"]["undo"]
+        .as_array()
+        .expect("undo entries")
+        .iter()
+        .filter_map(|entry| entry["label"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(labels.len(), 3, "history: {history}");
+    assert!(labels.iter().any(|label| label == "agent: Rename Arna"));
 
     handle.stop();
 }

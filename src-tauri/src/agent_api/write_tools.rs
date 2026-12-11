@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use railgraph_core::ops::{LineOp, Op, ScheduleOp, Source};
+use railgraph_core::ops::{InfraOp, LayoutOp, LineOp, Op, ScheduleOp, Source};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
 use rmcp::service::RequestContext;
@@ -35,6 +35,22 @@ pub struct EditLineParams {
 pub struct EditScheduleParams {
     /// Schedule ops, applied in order as one atomic step.
     pub ops: Vec<ScheduleOp>,
+    /// What the step does, for the undo history. Default: the op names.
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct EditInfrastructureParams {
+    /// Infrastructure ops, applied in order as one atomic step.
+    pub ops: Vec<InfraOp>,
+    /// What the step does, for the undo history. Default: the op names.
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct EditLayoutParams {
+    /// Layout ops, applied in order as one atomic step.
+    pub ops: Vec<LayoutOp>,
     /// What the step does, for the undo history. Default: the op names.
     pub label: Option<String>,
 }
@@ -102,7 +118,9 @@ impl AgentServer {
 
 #[tool_router(router = write_tool_router, vis = "pub(super)")]
 impl AgentServer {
-    #[tool(description = "Edit lines as one undoable step: create, duplicate, delete, show or hide, set name, code, colour, thickness, style, default wait, route sync and turnarounds, build or extend or trim routes, and set segment times, wait times, tracks and platforms. Lines are named line:<uuid>, stations node:<index>@<generation> (read them with list_lines, get_line, list_nodes). Returns the new rev and the ids of created lines.")]
+    #[tool(
+        description = "Edit lines as one undoable step: create, duplicate, delete, show or hide, set name, code, colour, thickness, style, default wait, route sync and turnarounds, build or extend or trim routes, and set segment times, wait times, tracks and platforms. Lines are named line:<uuid>, stations node:<index>@<generation> (read them with list_lines, get_line, list_nodes). Returns the new rev and the ids of created lines."
+    )]
     async fn edit_line(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -112,7 +130,9 @@ impl AgentServer {
         self.commit_as_agent(&ctx, ops, params.label).await
     }
 
-    #[tool(description = "Edit line schedules as one undoable step: auto or manual mode, auto-schedule fields (train number format, days, frequency, first and last departures, offset lock), and add, update or remove manual departures. Times are seconds after midnight. Returns the new rev.")]
+    #[tool(
+        description = "Edit line schedules as one undoable step: auto or manual mode, auto-schedule fields (train number format, days, frequency, first and last departures, offset lock), and add, update or remove manual departures. Times are seconds after midnight. Returns the new rev."
+    )]
     async fn edit_schedule(
         &self,
         ctx: RequestContext<RoleServer>,
@@ -122,13 +142,40 @@ impl AgentServer {
         self.commit_as_agent(&ctx, ops, params.label).await
     }
 
-    #[tool(description = "Apply ops of any group atomically as one undoable step: all apply or none does. Each op is {\"group\": ..., \"op\": ..., ...fields}. Returns the new rev and the ids of created objects.")]
+    #[tool(
+        description = "Edit infrastructure as one undoable step: add stations (single, on an edge, or a chain), join nodes with tracks, insert junctions into edges, rename stations (ids stay valid), set passing loops, platforms and default arrival platforms, set an edge's tracks and distance, set junction names and routing rules, add or remove platforms and tracks in bulk, and delete stations, junctions, edges or several nodes. Deleting a station with one track in and one out bypasses it and moves line routes onto the bypass. Nodes are node:<index>@<generation> and edges edge:<index>@<generation> (read them with list_nodes and list_sections); an id from before a node was deleted is rejected as stale. Returns the new rev, created ids and touched ids."
+    )]
+    async fn edit_infrastructure(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<EditInfrastructureParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let ops = params.ops.into_iter().map(Op::Infra).collect();
+        self.commit_as_agent(&ctx, ops, params.label).await
+    }
+
+    #[tool(
+        description = "Edit the infrastructure layout as one undoable step: move nodes to canvas positions, rotate, align or respace a selection of stations on the 30-unit grid, set label positions, run the automatic layout (all nodes, or only nodes without a position), and turn automatic layout of new nodes on or off. Returns the new rev."
+    )]
+    async fn edit_layout(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<EditLayoutParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let ops = params.ops.into_iter().map(Op::Layout).collect();
+        self.commit_as_agent(&ctx, ops, params.label).await
+    }
+
+    #[tool(
+        description = "Apply ops of any group atomically as one undoable step: all apply or none does. Each op is {\"group\": ..., \"op\": ..., ...fields}. Returns the new rev and the ids of created objects."
+    )]
     async fn apply_ops(
         &self,
         ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<ApplyOpsParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.commit_as_agent(&ctx, params.ops, Some(params.label)).await
+        self.commit_as_agent(&ctx, params.ops, Some(params.label))
+            .await
     }
 }
 
@@ -140,10 +187,16 @@ mod tests {
     #[test]
     fn client_names_are_sanitized_with_a_fallback() {
         assert_eq!(client_name(Some("claude-code".to_string())), "claude-code");
-        assert_eq!(client_name(Some("Claude Code 2.1".to_string())), "ClaudeCode2.1");
+        assert_eq!(
+            client_name(Some("Claude Code 2.1".to_string())),
+            "ClaudeCode2.1"
+        );
         assert_eq!(client_name(Some("  ".to_string())), FALLBACK_CLIENT_NAME);
         assert_eq!(client_name(None), FALLBACK_CLIENT_NAME);
-        assert_eq!(client_name(Some("x".repeat(200))).len(), MAX_CLIENT_NAME_CHARS);
+        assert_eq!(
+            client_name(Some("x".repeat(200))).len(),
+            MAX_CLIENT_NAME_CHARS
+        );
     }
 
     #[test]

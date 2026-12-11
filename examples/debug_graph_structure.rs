@@ -1,5 +1,5 @@
 use nimby_graph::storage::deserialize_project_from_bytes;
-use nimby_graph::components::infrastructure_canvas::auto_layout;
+use railgraph_core::auto_layout;
 use nimby_graph::models::ProjectSettings;
 use std::fs;
 
@@ -50,7 +50,7 @@ fn main() {
     }
 
     let settings = ProjectSettings::default();
-    auto_layout::apply_layout(&mut project.graph, 1000.0, &settings, None);
+    auto_layout::apply_layout(&mut project.graph, 1000.0, &settings, None, auto_layout::LayoutPinning::RearrangeAll);
     println!();
 
     // Show junction positions

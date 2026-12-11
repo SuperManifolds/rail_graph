@@ -13,7 +13,7 @@ pub enum LabelPosition {
     BottomLeft,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Platform {
     pub name: String,
 }
@@ -25,7 +25,7 @@ pub fn default_platforms() -> Vec<Platform> {
     ]
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StationNode {
     pub name: String,
     #[serde(default)]

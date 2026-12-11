@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use petgraph::stable_graph::EdgeIndex;
 use super::station::LabelPosition;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Junction {
     pub name: Option<String>,
     #[serde(default)]

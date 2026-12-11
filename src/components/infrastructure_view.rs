@@ -1,11 +1,11 @@
 use crate::state_sync::LegacyWrite;
-use crate::models::{RailwayGraph, Line, Track, TrackDirection, Stations, Tracks, Junctions};
-use crate::components::infrastructure_canvas::{auto_layout, renderer, hit_detection};
+use crate::models::{RailwayGraph, Line, Track, Stations, Junctions};
+use crate::components::infrastructure_canvas::{renderer, hit_detection};
 use crate::components::infrastructure_toolbar::{InfrastructureToolbar, EditMode};
 use crate::components::line_settings_panel::LineSettingsPanel;
 use crate::components::canvas_viewport;
 use crate::components::canvas_controls_hint::CanvasControlsHint;
-use crate::components::multi_select_toolbar::MultiSelectToolbar;
+use crate::components::multi_select_toolbar::{MultiSelectToolbar, SelectionOps};
 use crate::components::graph_canvas::types::ViewportState;
 use crate::components::sidebar::Sidebar;
 use crate::theme::{Theme, use_theme};
@@ -17,11 +17,13 @@ use crate::components::delete_station_confirmation::DeleteStationConfirmation;
 use crate::components::edit_junction::EditJunction;
 use crate::components::edit_station::EditStation;
 use crate::components::edit_track::EditTrack;
-use leptos::{wasm_bindgen, web_sys, component, view, ReadSignal, WriteSignal, IntoView, create_node_ref, create_signal, create_effect, SignalGet, SignalSet, SignalGetUntracked, Callable, Signal, use_context, StoredValue, store_value};
+use leptos::{wasm_bindgen, web_sys, component, view, ReadSignal, WriteSignal, IntoView, create_node_ref, create_signal, create_effect, SignalGet, SignalSet, SignalGetUntracked, SignalWith, SignalWithUntracked, Callable, Signal, use_context, StoredValue, store_value};
 use wasm_bindgen::closure::Closure;
 use crate::models::UserSettings;
 use petgraph::stable_graph::{NodeIndex, EdgeIndex};
-use petgraph::visit::{EdgeRef, IntoEdgeReferences};
+use petgraph::visit::IntoEdgeReferences;
+use railgraph_core::auto_layout::snap_to_grid;
+use railgraph_core::ops::{BatchStation, IdGenerations, InfraOp, LayoutOp, LayoutScope, NodePosition, ObjectId, Op};
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::cell::RefCell;
@@ -31,40 +33,56 @@ use web_sys::{CanvasRenderingContext2d, MouseEvent, WheelEvent};
 // Use the TopologyCache from renderer module
 type TopologyCache = renderer::TopologyCache;
 
+/// Fraction of a clicked edge's length at which a junction is inserted.
+const JUNCTION_SPLIT_AT: f64 = 0.5;
+/// Grid size of the multi-selection drag, in canvas units.
+const DRAG_GRID_SIZE: f64 = 30.0;
+
+fn node_id(generations: ReadSignal<IdGenerations>, node: NodeIndex) -> ObjectId {
+    generations.with_untracked(|generations| generations.node_id(node))
+}
+
+fn edge_id(generations: ReadSignal<IdGenerations>, edge: EdgeIndex) -> ObjectId {
+    generations.with_untracked(|generations| generations.edge_id(edge))
+}
+
+/// The node indices among commit result ids, in order.
+fn node_indices(ids: &[ObjectId]) -> Vec<NodeIndex> {
+    ids.iter()
+        .filter_map(|id| match id {
+            ObjectId::Node(index, _) => Some(NodeIndex::new(*index as usize)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn dispatch_infra(op: InfraOp, label: &str) {
+    crate::state_sync::dispatch(vec![Op::Infra(op)], label);
+}
+
 fn handle_mouse_down_adding_track(
     clicked_station: NodeIndex,
     selected_station: ReadSignal<Option<NodeIndex>>,
     set_selected_station: WriteSignal<Option<NodeIndex>>,
-    graph: ReadSignal<RailwayGraph>,
-    set_graph: LegacyWrite<RailwayGraph>,
+    generations: ReadSignal<IdGenerations>,
 ) {
-    use crate::models::{Track, TrackDirection};
-
     let Some(first_station) = selected_station.get() else {
         set_selected_station.set(Some(clicked_station));
         return;
     };
 
     if first_station != clicked_station {
-        let mut updated_graph = graph.get();
-        updated_graph.add_track(first_station, clicked_station, vec![Track { direction: TrackDirection::Bidirectional }], None);
-        set_graph.legacy_set_graph(updated_graph);
+        dispatch_infra(
+            InfraOp::AddTrack {
+                a: node_id(generations, first_station),
+                b: node_id(generations, clicked_station),
+                tracks: 1,
+                distance: None,
+            },
+            "Add track",
+        );
     }
     set_selected_station.set(None);
-}
-
-fn calculate_segment_midpoint(
-    graph: &RailwayGraph,
-    edge: EdgeIndex,
-) -> Option<(f64, f64)> {
-    let edge_ref = graph.graph.edge_references().find(|e| e.id() == edge)?;
-    let from_node = edge_ref.source();
-    let to_node = edge_ref.target();
-
-    let from_pos = graph.graph[from_node].position()?;
-    let to_pos = graph.graph[to_node].position()?;
-
-    Some(((from_pos.0 + to_pos.0) / 2.0, (from_pos.1 + to_pos.1) / 2.0))
 }
 
 /// Find all edges between any pair of selected nodes
@@ -89,56 +107,29 @@ fn find_edges_between_nodes(
     edges
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Insert a junction into the clicked edge. With a node already selected the
+/// junction is joined to it; otherwise the new junction becomes the selection.
 fn handle_segment_click_in_track_mode(
     clicked_edge: EdgeIndex,
     selected_station: ReadSignal<Option<NodeIndex>>,
     set_selected_station: WriteSignal<Option<NodeIndex>>,
-    graph: ReadSignal<RailwayGraph>,
-    set_graph: LegacyWrite<RailwayGraph>,
-    lines: ReadSignal<Vec<Line>>,
-    set_lines: LegacyWrite<Vec<Line>>,
-    handedness: crate::models::TrackHandedness,
+    generations: ReadSignal<IdGenerations>,
 ) {
-    use crate::models::{Junction, Junctions, Track, TrackDirection};
-
-    let current_graph = graph.get();
-    let mut updated_graph = current_graph.clone();
-    let mut current_lines = lines.get();
-
-    // Calculate midpoint of the segment
-    let Some(midpoint) = calculate_segment_midpoint(&current_graph, clicked_edge) else {
-        return;
+    let connect_to = selected_station.get();
+    let op = InfraOp::InsertJunctionOnEdge {
+        edge: edge_id(generations, clicked_edge),
+        at: JUNCTION_SPLIT_AT,
+        connect_to: connect_to.map(|node| node_id(generations, node)),
     };
-
-    // Create junction at midpoint
-    let junction = Junction {
-        name: None,
-        position: Some(midpoint),
-        routing_rules: vec![],
-        label_position: None,
-        external_id: None,
-    };
-    let junction_idx = updated_graph.add_junction(junction);
-
-    // Split the segment and insert the junction
-    split_segment_and_insert_node(clicked_edge, junction_idx, &mut updated_graph, &mut current_lines, true, handedness);
-
-    // Handle selection logic
-    if let Some(first_station) = selected_station.get() {
-        // A station was already selected - connect it to the new junction
-        if first_station != junction_idx {
-            updated_graph.add_track(first_station, junction_idx, vec![Track { direction: TrackDirection::Bidirectional }], None);
+    set_selected_station.set(None);
+    crate::state_sync::dispatch_with(vec![Op::Infra(op)], "Add junction", move |result| {
+        if connect_to.is_some() {
+            return;
         }
-        set_selected_station.set(None);
-    } else {
-        // No station selected - select this junction as the start point
-        set_selected_station.set(Some(junction_idx));
-    }
-
-    // Update graph and lines
-    set_graph.legacy_set_graph(updated_graph);
-    set_lines.legacy_set_lines(current_lines);
+        if let Some(junction) = result.ok().and_then(|r| node_indices(&r.created).first().copied()) {
+            set_selected_station.set(Some(junction));
+        }
+    });
 }
 
 fn handle_mouse_move_hover_detection(
@@ -218,401 +209,203 @@ fn handle_preview_station_right_click(
     false
 }
 
-/// Apply autolayout snapping after dragging a station
-fn apply_drag_snap(
-    graph: ReadSignal<RailwayGraph>,
-    set_graph: LegacyWrite<RailwayGraph>,
-    station_idx: NodeIndex,
-    world_x: f64,
-    world_y: f64,
-) {
-    let mut current_graph = graph.get();
-
-    if should_reorient_branch(&current_graph, station_idx, world_x, world_y) {
-        // Significant angle change - reorient entire branch
-        auto_layout::snap_to_angle(&mut current_graph, station_idx, world_x, world_y);
-    } else {
-        // Moving along branch - just reposition this station
-        auto_layout::snap_station_along_branch(&mut current_graph, station_idx, world_x, world_y);
-    }
-
-    set_graph.legacy_set_graph(current_graph);
-}
-
-/// Determine if a station drag should reorient the branch or just reposition along it
-#[allow(clippy::similar_names)]
-fn should_reorient_branch(graph: &RailwayGraph, station_idx: NodeIndex, target_x: f64, target_y: f64) -> bool {
-    use crate::models::Stations;
-    use petgraph::Direction;
-
-    let Some(current_pos) = graph.get_station_position(station_idx) else {
-        return false;
-    };
-
-    // Get neighbors to determine current branch direction
-    let neighbors: Vec<_> = graph.graph.edges(station_idx)
-        .filter_map(|e| {
-            let target = e.target();
-            graph.get_station_position(target).map(|pos| (target, pos))
+/// Positions a drag preview holds for `nodes` that differ from `graph`.
+fn moved_positions(
+    preview: &RailwayGraph,
+    graph: &RailwayGraph,
+    nodes: &[NodeIndex],
+    generations: ReadSignal<IdGenerations>,
+) -> Vec<NodePosition> {
+    nodes
+        .iter()
+        .filter_map(|&node| {
+            let (x, y) = preview.graph.node_weight(node)?.position()?;
+            let current = graph.graph.node_weight(node).and_then(crate::models::Node::position);
+            (current != Some((x, y))).then(|| NodePosition { node: node_id(generations, node), x, y })
         })
-        .chain(graph.graph.edges_directed(station_idx, Direction::Incoming)
-            .filter_map(|e| {
-                let source = e.source();
-                graph.get_station_position(source).map(|pos| (source, pos))
-            }))
-        .collect();
-
-    if neighbors.is_empty() {
-        return false; // No neighbors, no branch to reorient
-    }
-
-    // Calculate average branch direction
-    let mut total_dx = 0.0;
-    let mut total_dy = 0.0;
-    let mut count = 0;
-
-    for (_, neighbor_pos) in &neighbors {
-        let dx = neighbor_pos.0 - current_pos.0;
-        let dy = neighbor_pos.1 - current_pos.1;
-        let dist = (dx * dx + dy * dy).sqrt();
-        if dist > 0.01 {
-            total_dx += dx / dist;
-            total_dy += dy / dist;
-            count += 1;
-        }
-    }
-
-    if count == 0 {
-        return false; // No meaningful direction
-    }
-
-    let avg_dx = total_dx / f64::from(count);
-    let avg_dy = total_dy / f64::from(count);
-    let branch_len = (avg_dx * avg_dx + avg_dy * avg_dy).sqrt();
-
-    if branch_len < 0.01 {
-        return false; // No clear branch direction
-    }
-
-    let branch_dir_x = avg_dx / branch_len;
-    let branch_dir_y = avg_dy / branch_len;
-
-    // Calculate drag direction
-    let drag_dx = target_x - current_pos.0;
-    let drag_dy = target_y - current_pos.1;
-    let drag_dist = (drag_dx * drag_dx + drag_dy * drag_dy).sqrt();
-
-    if drag_dist < 20.0 {
-        return false; // Very small drag, don't reorient
-    }
-
-    let drag_dir_x = drag_dx / drag_dist;
-    let drag_dir_y = drag_dy / drag_dist;
-
-    // Calculate angle between branch direction and drag direction
-    let dot_product = branch_dir_x * drag_dir_x + branch_dir_y * drag_dir_y;
-    let angle = dot_product.acos();
-
-    // If angle is more than 30 degrees (π/6), consider it a reorientation
-    angle.abs() > std::f64::consts::PI / 6.0
+        .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-/// Split a track segment by inserting a node in the middle
-/// Returns (`edge1_index`, `edge2_index`) where edge1 is `from_node` -> `new_node` and edge2 is `new_node` -> `to_node`
-fn split_segment_and_insert_node(
-    clicked_edge: EdgeIndex,
-    new_node_idx: NodeIndex,
-    updated_graph: &mut RailwayGraph,
-    current_lines: &mut [Line],
-    should_set_routing_rules: bool,
-    handedness: crate::models::TrackHandedness,
-) -> (EdgeIndex, EdgeIndex) {
-    use crate::models::Junctions;
-
-    // Get edge details before we modify the graph
-    let Some(edge_ref) = updated_graph.graph.edge_references().find(|e| e.id() == clicked_edge) else {
-        panic!("Clicked edge not found in graph");
-    };
-    let from_node = edge_ref.source();
-    let to_node = edge_ref.target();
-    let tracks = edge_ref.weight().tracks.clone();
-    let distance = edge_ref.weight().distance;
-    let old_edge_index = clicked_edge.index();
-    let track_count = tracks.len();
-
-    // Get platform count from the new node
-    let platform_count = updated_graph.graph.node_weight(new_node_idx)
-        .and_then(|node| node.as_station())
-        .map_or(1, |station| station.platforms.len());
-
-    // Remove the old edge
-    updated_graph.graph.remove_edge(clicked_edge);
-
-    // Create two new edges: from_node -> new_node and new_node -> to_node
-    // If distance is set, split it in half
-    let edge1 = updated_graph.add_track(from_node, new_node_idx, tracks.clone(), None);
-    let edge2 = updated_graph.add_track(new_node_idx, to_node, tracks, None);
-
-    if let Some(dist) = distance {
-        if let Some(edge1_weight) = updated_graph.graph.edge_weight_mut(edge1) {
-            edge1_weight.distance = Some(dist / 2.0);
-        }
-        if let Some(edge2_weight) = updated_graph.graph.edge_weight_mut(edge2) {
-            edge2_weight.distance = Some(dist / 2.0);
-        }
-    }
-
-    // Set default routing rules to allow through traffic (only for junctions)
-    if should_set_routing_rules {
-        if let Some(j) = updated_graph.get_junction_mut(new_node_idx) {
-            j.set_routing_rule(edge1, edge2, true);
-            j.set_routing_rule(edge2, edge1, true);
-        }
-    }
-
-    // Update all lines that used the old edge to now use the two new edges
-    for line in current_lines {
-        line.replace_split_edge(old_edge_index, edge1.index(), edge2.index(), track_count, updated_graph, platform_count, handedness);
-    }
-
-    (edge1, edge2)
+/// The component-local preview of a station drag. The renderer draws the
+/// preview graph while it exists; the drag commits once, on release, and
+/// the preview gives way to the backend's graph when the change arrives.
+#[derive(Clone, Copy)]
+struct DragPreview {
+    preview: ReadSignal<Option<RailwayGraph>>,
+    set_preview: WriteSignal<Option<RailwayGraph>>,
+    committed: ReadSignal<bool>,
+    set_committed: WriteSignal<bool>,
 }
 
-#[allow(clippy::too_many_arguments)]
+impl DragPreview {
+    fn new(graph: ReadSignal<RailwayGraph>) -> Self {
+        let (preview, set_preview) = create_signal(None::<RailwayGraph>);
+        let (committed, set_committed) = create_signal(false);
+        let drag = Self { preview, set_preview, committed, set_committed };
+        create_effect(move |_| {
+            graph.track();
+            if drag.committed.get_untracked() {
+                drag.clear();
+            }
+        });
+        drag
+    }
+
+    /// The graph as the canvas shows it: the preview while a drag lasts.
+    fn shown(self, graph: ReadSignal<RailwayGraph>) -> Signal<RailwayGraph> {
+        Signal::derive(move || self.preview.get().unwrap_or_else(|| graph.get()))
+    }
+
+    /// Change the preview, starting it from `graph` on the first move.
+    fn update(self, graph: ReadSignal<RailwayGraph>, change: impl FnOnce(&mut RailwayGraph)) {
+        let mut preview = self.preview.get_untracked().unwrap_or_else(|| graph.get_untracked());
+        change(&mut preview);
+        self.set_preview.set(Some(preview));
+    }
+
+    fn clear(self) {
+        self.set_preview.set(None);
+        self.set_committed.set(false);
+    }
+
+    /// Commit the previewed positions of `nodes` as one op.
+    fn commit(self, graph: ReadSignal<RailwayGraph>, nodes: &[NodeIndex], generations: ReadSignal<IdGenerations>) {
+        let Some(preview) = self.preview.get_untracked() else { return };
+        let positions = graph.with_untracked(|graph| moved_positions(&preview, graph, nodes, generations));
+        if positions.is_empty() {
+            self.clear();
+            return;
+        }
+        let label = if positions.len() == 1 { "Move station" } else { "Move stations" };
+        self.set_committed.set(true);
+        crate::state_sync::dispatch_with(vec![Op::Layout(LayoutOp::SetPositions { positions })], label, move |result| {
+            if result.is_err() {
+                self.clear();
+            }
+        });
+    }
+}
+
+/// Insert a junction into the track under the click, then open its editor.
 fn handle_adding_junction(
     world_x: f64,
     world_y: f64,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: LegacyWrite<RailwayGraph>,
-    lines: ReadSignal<Vec<Line>>,
-    set_lines: LegacyWrite<Vec<Line>>,
+    generations: ReadSignal<IdGenerations>,
     set_editing_junction: WriteSignal<Option<NodeIndex>>,
     set_edit_mode: WriteSignal<EditMode>,
-    _auto_layout_enabled: ReadSignal<bool>,
-    handedness: crate::models::TrackHandedness,
 ) {
-    use crate::models::{Junction, Junctions};
-
-    let current_graph = graph.get();
-    let Some(clicked_edge) = hit_detection::find_track_at_position(&current_graph, world_x, world_y) else {
+    let Some(clicked_edge) = graph.with(|graph| hit_detection::find_track_at_position(graph, world_x, world_y)) else {
         return;
     };
-
-    let mut updated_graph = current_graph;
-    let mut current_lines = lines.get();
-
-    // Create junction without initial position - autolayout will position it
-    let junction = Junction {
-        name: None,
-        position: None,
-        routing_rules: vec![],
-        label_position: None,
-        external_id: None,
+    let op = InfraOp::InsertJunctionOnEdge {
+        edge: edge_id(generations, clicked_edge),
+        at: JUNCTION_SPLIT_AT,
+        connect_to: None,
     };
-    let junction_idx = updated_graph.add_junction(junction);
-
-    // Split the segment and insert the junction
-    split_segment_and_insert_node(clicked_edge, junction_idx, &mut updated_graph, &mut current_lines, true, handedness);
-
-    set_graph.legacy_set_graph(updated_graph);
-    set_lines.legacy_set_lines(current_lines);
-
-    // Open the edit dialog for the newly created junction
-    set_editing_junction.set(Some(junction_idx));
+    crate::state_sync::dispatch_with(vec![Op::Infra(op)], "Add junction", move |result| {
+        if let Some(junction) = result.ok().and_then(|r| node_indices(&r.created).first().copied()) {
+            set_editing_junction.set(Some(junction));
+        }
+    });
 
     // Exit junction placement mode
     set_edit_mode.set(EditMode::None);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn add_station_handler(
-    name: String,
-    passing_loop: bool,
-    connect_to: Option<NodeIndex>,
-    platforms: Vec<crate::models::Platform>,
-    graph: ReadSignal<RailwayGraph>,
-    set_graph: LegacyWrite<RailwayGraph>,
-    lines: ReadSignal<Vec<Line>>,
-    set_lines: LegacyWrite<Vec<Line>>,
-    set_show_add_station: WriteSignal<bool>,
-    set_last_added_station: WriteSignal<Option<NodeIndex>>,
+/// Where the Add Station window places what it adds: the clicked canvas
+/// position or track, and the signals that clear them afterwards.
+#[derive(Clone, Copy)]
+struct StationPlacement {
     clicked_position: ReadSignal<Option<(f64, f64)>>,
     clicked_segment: ReadSignal<Option<EdgeIndex>>,
     set_clicked_position: WriteSignal<Option<(f64, f64)>>,
     set_clicked_segment: WriteSignal<Option<EdgeIndex>>,
-    handedness: crate::models::TrackHandedness,
-) {
-    use crate::models::{Track, TrackDirection, Stations};
-
-    let mut current_graph = graph.get();
-    let node_idx = current_graph.add_or_get_station(name.clone());
-
-    if let Some(node) = current_graph.graph.node_weight_mut(node_idx) {
-        if let Some(station) = node.as_station_mut() {
-            station.passing_loop = passing_loop;
-            station.platforms = platforms;
-        }
-    }
-
-    // Check if we're placing on a track segment
-    if let Some(segment_edge) = clicked_segment.get_untracked() {
-        let mut current_lines = lines.get();
-
-        // Get endpoints for positioning the station at midpoint
-        if let Some((from_node, to_node)) = current_graph.get_track_endpoints(segment_edge) {
-            let from_pos = current_graph.get_station_position(from_node).unwrap_or((0.0, 0.0));
-            let to_pos = current_graph.get_station_position(to_node).unwrap_or((0.0, 0.0));
-            let midpoint = ((from_pos.0 + to_pos.0) / 2.0, (from_pos.1 + to_pos.1) / 2.0);
-            current_graph.set_station_position(node_idx, midpoint);
-        }
-
-        // Split the segment and insert the station
-        split_segment_and_insert_node(segment_edge, node_idx, &mut current_graph, &mut current_lines, false, handedness);
-
-        set_lines.legacy_set_lines(current_lines);
-    }
-    // Check if we have a clicked position (but not on a segment)
-    else if let Some((x, y)) = clicked_position.get_untracked() {
-        current_graph.set_station_position(node_idx, (x, y));
-
-        // Still honor the connect_to dropdown if selected
-        if let Some(connect_idx) = connect_to {
-            current_graph.add_track(connect_idx, node_idx, vec![Track { direction: TrackDirection::Bidirectional }], None);
-        }
-    }
-    // Default behavior: use connect_to logic
-    else if let Some(connect_idx) = connect_to {
-        if let Some(connect_pos) = current_graph.get_station_position(connect_idx) {
-            current_graph.set_station_position(node_idx, (connect_pos.0 + 80.0, connect_pos.1 + 40.0));
-        }
-        current_graph.add_track(connect_idx, node_idx, vec![Track { direction: TrackDirection::Bidirectional }], None);
-    }
-
-    set_graph.legacy_set_graph(current_graph);
-    set_last_added_station.set(Some(node_idx));
-    set_show_add_station.set(false);
-
-    // Clear clicked position/segment
-    set_clicked_position.set(None);
-    set_clicked_segment.set(None);
+    set_show_add_station: WriteSignal<bool>,
 }
 
-#[allow(clippy::too_many_arguments)]
+impl StationPlacement {
+    /// Close the window and forget the clicked place.
+    fn finish(self) {
+        self.set_show_add_station.set(false);
+        self.set_clicked_position.set(None);
+        self.set_clicked_segment.set(None);
+    }
+}
+
+fn platform_names(platforms: &[crate::models::Platform]) -> Vec<String> {
+    platforms.iter().map(|platform| platform.name.clone()).collect()
+}
+
+fn add_station_handler(
+    name: String,
+    passing_loop: bool,
+    connect_to: Option<NodeIndex>,
+    platforms: &[crate::models::Platform],
+    generations: ReadSignal<IdGenerations>,
+    placement: StationPlacement,
+    set_last_added_station: WriteSignal<Option<NodeIndex>>,
+) {
+    let op = InfraOp::AddStation {
+        name,
+        passing_loop,
+        platforms: platform_names(platforms),
+        position: placement.clicked_position.get_untracked(),
+        connect_to: connect_to.map(|node| node_id(generations, node)),
+        split_edge: placement.clicked_segment.get_untracked().map(|edge| edge_id(generations, edge)),
+    };
+    crate::state_sync::dispatch_with(vec![Op::Infra(op)], "Add station", move |result| {
+        if let Some(station) = result.ok().and_then(|r| node_indices(&r.touched).first().copied()) {
+            set_last_added_station.set(Some(station));
+        }
+    });
+    placement.finish();
+}
+
 fn add_stations_batch_handler(
     station_entries: Vec<QuickEntryStation>,
     connect_to: Option<NodeIndex>,
-    platforms: Vec<crate::models::Platform>,
+    platforms: &[crate::models::Platform],
     tracks: Vec<Track>,
-    graph: ReadSignal<RailwayGraph>,
-    set_graph: LegacyWrite<RailwayGraph>,
-    _lines: ReadSignal<Vec<Line>>,
-    _set_lines: LegacyWrite<Vec<Line>>,
-    set_show_add_station: WriteSignal<bool>,
-    clicked_position: ReadSignal<Option<(f64, f64)>>,
-    _clicked_segment: ReadSignal<Option<EdgeIndex>>,
-    set_clicked_position: WriteSignal<Option<(f64, f64)>>,
-    set_clicked_segment: WriteSignal<Option<EdgeIndex>>,
-    set_selected_stations: WriteSignal<Vec<NodeIndex>>,
+    generations: ReadSignal<IdGenerations>,
+    placement: StationPlacement,
+    selection: SelectionOps,
     set_last_added_station: WriteSignal<Option<NodeIndex>>,
-    set_selection_bounds: WriteSignal<Option<(f64, f64, f64, f64)>>,
 ) {
-    let mut current_graph = graph.get();
-    let mut added_stations = Vec::new();
-    let mut prev_station_idx: Option<NodeIndex> = connect_to;
-
-    for entry in station_entries {
-        // Create the station
-        let node_idx = current_graph.add_or_get_station(entry.name.clone());
-
-        if let Some(node) = current_graph.graph.node_weight_mut(node_idx) {
-            if let Some(station) = node.as_station_mut() {
-                station.passing_loop = entry.is_passing_loop;
-                station.platforms.clone_from(&platforms);
-            }
+    let op = InfraOp::AddStationsBatch {
+        stations: station_entries
+            .into_iter()
+            .map(|entry| BatchStation {
+                name: entry.name,
+                distance: Some(entry.distance_from_previous),
+                passing_loop: entry.is_passing_loop,
+            })
+            .collect(),
+        platforms: platform_names(platforms),
+        tracks,
+        connect_to: connect_to.map(|node| node_id(generations, node)),
+        position: placement.clicked_position.get_untracked(),
+    };
+    crate::state_sync::dispatch_with(vec![Op::Infra(op)], "Add stations", move |result| {
+        let Ok(result) = result else { return };
+        let added = node_indices(&result.touched);
+        if let Some(&last) = added.last() {
+            set_last_added_station.set(Some(last));
         }
-
-        // Position the station using the same logic as add_station_handler
-        if let Some((x, y)) = clicked_position.get_untracked() {
-            // For first station, use clicked position if available
-            if prev_station_idx == connect_to {
-                current_graph.set_station_position(node_idx, (x, y));
-            } else if let Some(prev_idx) = prev_station_idx {
-                // For subsequent stations, use autolayout offset from previous
-                if let Some(prev_pos) = current_graph.get_station_position(prev_idx) {
-                    current_graph.set_station_position(node_idx, (prev_pos.0 + 80.0, prev_pos.1 + 40.0));
-                }
-            }
-        } else if let Some(prev_idx) = prev_station_idx {
-            // Use autolayout offset from previous station
-            if let Some(prev_pos) = current_graph.get_station_position(prev_idx) {
-                current_graph.set_station_position(node_idx, (prev_pos.0 + 80.0, prev_pos.1 + 40.0));
-            }
-        } else {
-            // First station with no clicked position and no connect_to - use default position
-            current_graph.set_station_position(node_idx, (0.0, 0.0));
-        }
-
-        // Connect to previous station if we have one
-        if let Some(prev_idx) = prev_station_idx {
-            current_graph.add_track(prev_idx, node_idx, tracks.clone(), Some(entry.distance_from_previous));
-        }
-
-        added_stations.push(node_idx);
-        prev_station_idx = Some(node_idx);
-    }
-
-    set_graph.legacy_set_graph(current_graph.clone());
-
-    // Get last station before moving added_stations
-    let last_station = added_stations.last().copied();
-    set_selected_stations.set(added_stations.clone());
-    if let Some(last_station) = last_station {
-        set_last_added_station.set(Some(last_station));
-    }
-
-    // Calculate and set selection bounds for the newly added stations
-    crate::components::multi_select_toolbar::update_selection_bounds(&current_graph, &added_stations, set_selection_bounds);
-
-    set_show_add_station.set(false);
-    set_clicked_position.set(None);
-    set_clicked_segment.set(None);
-}
-
-fn edit_station_handler(
-    station_idx: NodeIndex,
-    new_name: String,
-    passing_loop: bool,
-    platforms: Vec<crate::models::Platform>,
-    graph: ReadSignal<RailwayGraph>,
-    set_graph: LegacyWrite<RailwayGraph>,
-    set_editing_station: WriteSignal<Option<NodeIndex>>,
-) {
-    let mut current_graph = graph.get();
-
-    if let Some(node) = current_graph.graph.node_weight_mut(station_idx) {
-        if let Some(station) = node.as_station_mut() {
-            let old_name = station.name.clone();
-            station.name.clone_from(&new_name);
-            station.passing_loop = passing_loop;
-            station.platforms = platforms;
-
-            current_graph.station_name_to_index.remove(&old_name);
-            current_graph.station_name_to_index.insert(new_name, station_idx);
-        }
-    }
-
-    set_graph.legacy_set_graph(current_graph);
-    set_editing_station.set(None);
+        selection.set_selected.set(added);
+        selection.set_bounds_pending.set(true);
+    });
+    placement.finish();
 }
 
 #[allow(clippy::too_many_arguments)]
 fn delete_station_handler(
     station_idx: NodeIndex,
+    station_id: ObjectId,
     graph: ReadSignal<RailwayGraph>,
     lines: ReadSignal<Vec<Line>>,
     set_delete_affected_lines: WriteSignal<Vec<String>>,
-    set_station_to_delete: WriteSignal<Option<NodeIndex>>,
+    set_station_to_delete: WriteSignal<Option<ObjectId>>,
     set_delete_station_name: WriteSignal<String>,
     set_delete_bypass_info: WriteSignal<Option<(String, String)>>,
     set_show_delete_confirmation: WriteSignal<bool>,
@@ -643,7 +436,7 @@ fn delete_station_handler(
     };
 
     set_delete_affected_lines.set(affected);
-    set_station_to_delete.set(Some(station_idx));
+    set_station_to_delete.set(Some(station_id));
     set_delete_bypass_info.set(bypass_info);
     if let Some(name) = current_graph.get_station_name(station_idx) {
         set_delete_station_name.set(name.to_string());
@@ -653,210 +446,60 @@ fn delete_station_handler(
 }
 
 fn confirm_delete_station_handler(
-    station_to_delete: ReadSignal<Option<NodeIndex>>,
-    graph: ReadSignal<RailwayGraph>,
-    set_graph: LegacyWrite<RailwayGraph>,
-    lines: ReadSignal<Vec<Line>>,
-    set_lines: LegacyWrite<Vec<Line>>,
+    station_to_delete: ReadSignal<Option<ObjectId>>,
     set_show_delete_confirmation: WriteSignal<bool>,
-    set_station_to_delete: WriteSignal<Option<NodeIndex>>,
+    set_station_to_delete: WriteSignal<Option<ObjectId>>,
 ) {
-    let Some(station_idx) = station_to_delete.get() else { return };
-
-    let mut current_graph = graph.get();
-    let mut current_lines = lines.get();
-
-    let (removed_edges, bypass_mapping) = current_graph.delete_station(station_idx);
-
-    for line in &mut current_lines {
-        line.update_route_after_deletion(&removed_edges, &bypass_mapping);
-    }
-
-    set_graph.legacy_set_graph(current_graph);
-    set_lines.legacy_set_lines(current_lines);
+    let Some(node) = station_to_delete.get() else { return };
+    dispatch_infra(InfraOp::DeleteStation { node }, "Delete station");
     set_show_delete_confirmation.set(false);
     set_station_to_delete.set(None);
 }
 
-fn edit_track_handler(
-    edge_idx: EdgeIndex,
-    new_tracks: Vec<Track>,
-    new_distance: Option<f64>,
-    graph: ReadSignal<RailwayGraph>,
-    set_graph: LegacyWrite<RailwayGraph>,
-    lines: ReadSignal<Vec<Line>>,
-    set_lines: LegacyWrite<Vec<Line>>,
-    set_editing_track: WriteSignal<Option<EdgeIndex>>,
-) {
-    let mut current_graph = graph.get();
-    let mut current_lines = lines.get();
-    let edge_index = edge_idx.index();
-    let new_track_count = new_tracks.len();
-
-    if let Some(track_segment) = current_graph.graph.edge_weight_mut(edge_idx) {
-        track_segment.tracks = new_tracks;
-        track_segment.distance = new_distance;
-    }
-
-    for line in &mut current_lines {
-        line.fix_track_indices_after_change(edge_index, new_track_count, &current_graph);
-    }
-
-    set_graph.legacy_set_graph(current_graph);
-    set_lines.legacy_set_lines(current_lines);
-    set_editing_track.set(None);
+/// Signals the station-delete confirmation reads and writes.
+#[derive(Clone, Copy)]
+struct DeleteConfirmation {
+    set_affected_lines: WriteSignal<Vec<String>>,
+    station: ReadSignal<Option<ObjectId>>,
+    set_station: WriteSignal<Option<ObjectId>>,
+    set_station_name: WriteSignal<String>,
+    set_bypass_info: WriteSignal<Option<(String, String)>>,
+    set_show: WriteSignal<bool>,
 }
 
-fn delete_track_handler(
-    edge_idx: EdgeIndex,
-    graph: ReadSignal<RailwayGraph>,
-    set_graph: LegacyWrite<RailwayGraph>,
-    lines: ReadSignal<Vec<Line>>,
-    set_lines: LegacyWrite<Vec<Line>>,
-    set_editing_track: WriteSignal<Option<EdgeIndex>>,
-) {
-    let mut current_graph = graph.get();
-    let mut current_lines = lines.get();
-    let edge_index = edge_idx.index();
-
-    // Get endpoints before deleting the edge
-    let endpoints = current_graph.get_track_endpoints(edge_idx);
-
-    // Try to reroute lines before deleting the edge
-    if let Some((from_node, to_node)) = endpoints {
-        for line in &mut current_lines {
-            line.reroute_deleted_edge(edge_index, from_node, to_node, &current_graph);
-        }
-    }
-
-    // Now delete the edge
-    current_graph.graph.remove_edge(edge_idx);
-
-    // Clean up any segments that still reference the deleted edge (if rerouting failed)
-    for line in &mut current_lines {
-        line.forward_route.retain(|segment| segment.edge_index != edge_index);
-        line.return_route.retain(|segment| segment.edge_index != edge_index);
-    }
-
-    set_graph.legacy_set_graph(current_graph);
-    set_lines.legacy_set_lines(current_lines);
-    set_editing_track.set(None);
-}
-
-fn edit_junction_handler(
-    junction_idx: NodeIndex,
-    new_name: Option<String>,
-    routing_rules: Vec<crate::models::RoutingRule>,
-    graph: ReadSignal<RailwayGraph>,
-    set_graph: LegacyWrite<RailwayGraph>,
-    set_editing_junction: WriteSignal<Option<NodeIndex>>,
-) {
-    let mut current_graph = graph.get();
-
-    if let Some(junction) = current_graph.get_junction_mut(junction_idx) {
-        junction.name = new_name;
-        junction.routing_rules = routing_rules;
-    }
-
-    set_graph.legacy_set_graph(current_graph);
-    set_editing_junction.set(None);
-}
-
-fn delete_junction_handler(
-    junction_idx: NodeIndex,
-    graph: ReadSignal<RailwayGraph>,
-    set_graph: LegacyWrite<RailwayGraph>,
-    lines: ReadSignal<Vec<Line>>,
-    set_lines: LegacyWrite<Vec<Line>>,
-    set_editing_junction: WriteSignal<Option<NodeIndex>>,
-) {
-    let mut current_graph = graph.get();
-    let mut current_lines = lines.get();
-
-    let (removed_edges, bypass_mapping) = current_graph.delete_junction(junction_idx);
-
-    for line in &mut current_lines {
-        line.update_route_after_deletion(&removed_edges, &bypass_mapping);
-    }
-
-    set_graph.legacy_set_graph(current_graph);
-    set_lines.legacy_set_lines(current_lines);
-    set_editing_junction.set(None);
-}
-
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
 fn create_handler_callbacks(
     graph: ReadSignal<RailwayGraph>,
-    set_graph: LegacyWrite<RailwayGraph>,
     lines: ReadSignal<Vec<Line>>,
-    set_lines: LegacyWrite<Vec<Line>>,
-    set_show_add_station: WriteSignal<bool>,
+    generations: ReadSignal<IdGenerations>,
+    placement: StationPlacement,
+    selection: SelectionOps,
     set_last_added_station: WriteSignal<Option<NodeIndex>>,
     set_editing_station: WriteSignal<Option<NodeIndex>>,
-    set_editing_junction: WriteSignal<Option<NodeIndex>>,
-    set_editing_track: WriteSignal<Option<EdgeIndex>>,
-    set_delete_affected_lines: WriteSignal<Vec<String>>,
-    set_station_to_delete: WriteSignal<Option<NodeIndex>>,
-    set_delete_station_name: WriteSignal<String>,
-    set_delete_bypass_info: WriteSignal<Option<(String, String)>>,
-    set_show_delete_confirmation: WriteSignal<bool>,
-    station_to_delete: ReadSignal<Option<NodeIndex>>,
-    clicked_position: ReadSignal<Option<(f64, f64)>>,
-    clicked_segment: ReadSignal<Option<EdgeIndex>>,
-    set_clicked_position: WriteSignal<Option<(f64, f64)>>,
-    set_clicked_segment: WriteSignal<Option<EdgeIndex>>,
-    settings: ReadSignal<crate::models::ProjectSettings>,
-    set_selected_stations: WriteSignal<Vec<NodeIndex>>,
-    set_selection_bounds: WriteSignal<Option<(f64, f64, f64, f64)>>,
+    confirmation: DeleteConfirmation,
 ) -> (
     Rc<dyn Fn(String, bool, Option<NodeIndex>, Vec<crate::models::Platform>)>,
     AddStationsBatchCallback,
-    Rc<dyn Fn(NodeIndex, String, bool, Vec<crate::models::Platform>)>,
-    Rc<dyn Fn(NodeIndex)>,
+    Rc<dyn Fn(NodeIndex, ObjectId)>,
     Rc<dyn Fn()>,
-    Rc<dyn Fn(EdgeIndex, Vec<Track>, Option<f64>)>,
-    Rc<dyn Fn(EdgeIndex)>,
-    Rc<dyn Fn(NodeIndex, Option<String>, Vec<crate::models::RoutingRule>)>,
-    Rc<dyn Fn(NodeIndex)>,
 ) {
     let handle_add_station = Rc::new(move |name: String, passing_loop: bool, connect_to: Option<NodeIndex>, platforms: Vec<crate::models::Platform>| {
-        let handedness = settings.get().track_handedness;
-        add_station_handler(name, passing_loop, connect_to, platforms, graph, set_graph, lines, set_lines, set_show_add_station, set_last_added_station, clicked_position, clicked_segment, set_clicked_position, set_clicked_segment, handedness);
+        add_station_handler(name, passing_loop, connect_to, &platforms, generations, placement, set_last_added_station);
     });
 
     let handle_add_stations_batch: AddStationsBatchCallback = Rc::new(move |station_entries: Vec<QuickEntryStation>, connect_to: Option<NodeIndex>, platforms: Vec<crate::models::Platform>, tracks: Vec<Track>| {
-        add_stations_batch_handler(station_entries, connect_to, platforms, tracks, graph, set_graph, lines, set_lines, set_show_add_station, clicked_position, clicked_segment, set_clicked_position, set_clicked_segment, set_selected_stations, set_last_added_station, set_selection_bounds);
+        add_stations_batch_handler(station_entries, connect_to, &platforms, tracks, generations, placement, selection, set_last_added_station);
     });
 
-    let handle_edit_station = Rc::new(move |station_idx: NodeIndex, new_name: String, passing_loop: bool, platforms: Vec<crate::models::Platform>| {
-        edit_station_handler(station_idx, new_name, passing_loop, platforms, graph, set_graph, set_editing_station);
-    });
-
-    let handle_delete_station = Rc::new(move |station_idx: NodeIndex| {
-        delete_station_handler(station_idx, graph, lines, set_delete_affected_lines, set_station_to_delete, set_delete_station_name, set_delete_bypass_info, set_show_delete_confirmation, set_editing_station);
+    let handle_delete_station = Rc::new(move |station_idx: NodeIndex, station_id: ObjectId| {
+        delete_station_handler(station_idx, station_id, graph, lines, confirmation.set_affected_lines, confirmation.set_station, confirmation.set_station_name, confirmation.set_bypass_info, confirmation.set_show, set_editing_station);
     });
 
     let confirm_delete_station = Rc::new(move || {
-        confirm_delete_station_handler(station_to_delete, graph, set_graph, lines, set_lines, set_show_delete_confirmation, set_station_to_delete);
+        confirm_delete_station_handler(confirmation.station, confirmation.set_show, confirmation.set_station);
     });
 
-    let handle_edit_track = Rc::new(move |edge_idx: EdgeIndex, new_tracks: Vec<Track>, new_distance: Option<f64>| {
-        edit_track_handler(edge_idx, new_tracks, new_distance, graph, set_graph, lines, set_lines, set_editing_track);
-    });
-
-    let handle_delete_track = Rc::new(move |edge_idx: EdgeIndex| {
-        delete_track_handler(edge_idx, graph, set_graph, lines, set_lines, set_editing_track);
-    });
-
-    let handle_edit_junction = Rc::new(move |junction_idx: NodeIndex, new_name: Option<String>, routing_rules: Vec<crate::models::RoutingRule>| {
-        edit_junction_handler(junction_idx, new_name, routing_rules, graph, set_graph, set_editing_junction);
-    });
-
-    let handle_delete_junction = Rc::new(move |junction_idx: NodeIndex| {
-        delete_junction_handler(junction_idx, graph, set_graph, lines, set_lines, set_editing_junction);
-    });
-
-    (handle_add_station, handle_add_stations_batch, handle_edit_station, handle_delete_station, confirm_delete_station, handle_edit_track, handle_delete_track, handle_edit_junction, handle_delete_junction)
+    (handle_add_station, handle_add_stations_batch, handle_delete_station, confirm_delete_station)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -906,73 +549,35 @@ fn update_cache_if_needed(topology_cache: StoredValue<RefCell<TopologyCache>>, c
     });
 }
 
-fn setup_auto_layout_effect(
-    auto_layout_enabled: ReadSignal<bool>,
+/// Keep the selection bounds on the selected stations when the graph changes
+/// while bounds are shown, or once after an op that moves the selection.
+fn setup_selection_bounds_effect(
     graph: ReadSignal<RailwayGraph>,
-    set_graph: LegacyWrite<RailwayGraph>,
-    canvas_ref: leptos::NodeRef<leptos::html::Canvas>,
-    settings: ReadSignal<crate::models::ProjectSettings>,
+    selected_stations: ReadSignal<Vec<NodeIndex>>,
+    selection_bounds: ReadSignal<Option<(f64, f64, f64, f64)>>,
+    set_selection_bounds: WriteSignal<Option<(f64, f64, f64, f64)>>,
+    bounds_pending: ReadSignal<bool>,
+    set_bounds_pending: WriteSignal<bool>,
 ) {
-    create_effect(move |prev_topology: Option<(usize, usize)>| {
-        if !auto_layout_enabled.get() {
-            return (0, 0);
+    create_effect(move |_| {
+        graph.track();
+        let pending = bounds_pending.get_untracked();
+        if !pending && selection_bounds.get_untracked().is_none() {
+            return;
         }
-
-        let current_graph = graph.get();
-        let node_count = current_graph.graph.node_count();
-        let edge_count = current_graph.graph.edge_references().count();
-        let current_topology = (node_count, edge_count);
-
-        // Check if we should apply layout
-        let has_unpositioned = current_graph
-            .graph
-            .node_indices()
-            .any(|idx| current_graph.get_station_position(idx).is_none());
-
-        let topology_changed = prev_topology.is_some() && prev_topology != Some(current_topology);
-
-        // Apply layout if:
-        // - First run and there are unpositioned nodes (e.g., CSV import to new project)
-        // - Topology changed (nodes/edges added or removed)
-        let should_layout = if prev_topology.is_none() {
-            // First run: only layout if there are unpositioned nodes
-            // This preserves positions from loaded projects while handling new imports
-            has_unpositioned && node_count > 0
-        } else {
-            // Subsequent runs: layout if topology changed
-            topology_changed && node_count > 0
-        };
-
-        if should_layout {
-            let mut current_graph = current_graph.clone();
-
-            let has_positioned_nodes = current_graph.graph.node_indices()
-                .any(|idx| {
-                    current_graph.get_station_position(idx)
-                        .is_some_and(|pos| pos != (0.0, 0.0))
-                });
-
-            if has_unpositioned {
-                // New nodes without positions - use full layout
-                let Some(canvas) = canvas_ref.get() else { return current_topology };
-                let canvas_elem: &web_sys::HtmlCanvasElement = &canvas;
-                let height = f64::from(canvas_elem.client_height());
-                auto_layout::apply_layout(&mut current_graph, height, &settings.get(), None);
-                set_graph.legacy_set_graph(current_graph);
-            } else if has_positioned_nodes {
-                // Topology changed but all nodes positioned - smart adjustment
-                auto_layout::adjust_layout(&mut current_graph);
-                set_graph.legacy_set_graph(current_graph);
-            }
+        let stations = selected_stations.get_untracked();
+        graph.with_untracked(|graph| {
+            crate::components::multi_select_toolbar::update_selection_bounds(graph, &stations, set_selection_bounds);
+        });
+        if pending {
+            set_bounds_pending.set(false);
         }
-
-        current_topology
     });
 }
 
 #[allow(clippy::too_many_arguments)]
 fn setup_render_effect(
-    graph: ReadSignal<RailwayGraph>,
+    graph: Signal<RailwayGraph>,
     lines: ReadSignal<Vec<Line>>,
     show_lines: ReadSignal<bool>,
     hide_unscheduled_in_line_mode: ReadSignal<bool>,
@@ -1129,8 +734,6 @@ fn update_dragged_stations(
     // Calculate the actual offset by using the first station as a reference
     // This ensures all stations move together and snap to grid properly
     let (offset_x, offset_y) = if snap_to_grid {
-        const GRID_SIZE: f64 = 30.0;
-
         // Get the reference station's current position
         let Some((ref_old_x, ref_old_y)) = graph.get_station_position(stations[0]) else {
             return (0.0, 0.0);
@@ -1141,8 +744,8 @@ fn update_dragged_stations(
         let ref_new_y = ref_old_y + dy;
 
         // Snap the new position to grid
-        let ref_snapped_x = (ref_new_x / GRID_SIZE).round() * GRID_SIZE;
-        let ref_snapped_y = (ref_new_y / GRID_SIZE).round() * GRID_SIZE;
+        let ref_snapped_x = (ref_new_x / DRAG_GRID_SIZE).round() * DRAG_GRID_SIZE;
+        let ref_snapped_y = (ref_new_y / DRAG_GRID_SIZE).round() * DRAG_GRID_SIZE;
 
         // Calculate the actual offset that was applied after snapping
         (
@@ -1238,9 +841,8 @@ fn create_event_handlers(
     set_selected_station: WriteSignal<Option<NodeIndex>>,
     view_creation_callbacks: Rc<dyn Fn(NodeIndex)>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: LegacyWrite<RailwayGraph>,
-    lines: ReadSignal<Vec<Line>>,
-    set_lines: LegacyWrite<Vec<Line>>,
+    generations: ReadSignal<IdGenerations>,
+    drag: DragPreview,
     editing_station: ReadSignal<Option<NodeIndex>>,
     set_editing_station: WriteSignal<Option<NodeIndex>>,
     set_editing_junction: WriteSignal<Option<NodeIndex>>,
@@ -1249,7 +851,7 @@ fn create_event_handlers(
     set_dragging_station: WriteSignal<Option<NodeIndex>>,
     set_is_over_station: WriteSignal<bool>,
     set_is_over_track: WriteSignal<bool>,
-    auto_layout_enabled: ReadSignal<bool>,
+    auto_layout_enabled: Signal<bool>,
     space_pressed: ReadSignal<bool>,
     viewport: &canvas_viewport::ViewportSignals,
     topology_cache: StoredValue<RefCell<TopologyCache>>,
@@ -1258,7 +860,6 @@ fn create_event_handlers(
     station_dialog_clicked_position: ReadSignal<Option<(f64, f64)>>,
     set_station_dialog_clicked_position: WriteSignal<Option<(f64, f64)>>,
     set_station_dialog_clicked_segment: WriteSignal<Option<EdgeIndex>>,
-    settings: ReadSignal<crate::models::ProjectSettings>,
     set_show_hint: WriteSignal<bool>,
     selected_stations: ReadSignal<Vec<NodeIndex>>,
     set_selected_stations: WriteSignal<Vec<NodeIndex>>,
@@ -1300,7 +901,7 @@ fn create_event_handlers(
 
             // Handle clicks while Add Station dialog is open
             if show_add_station.get() && is_single_click {
-                let snapped_position = auto_layout::snap_to_grid(world_x, world_y);
+                let snapped_position = snap_to_grid(world_x, world_y);
                 set_station_dialog_clicked_position.set(Some(snapped_position));
 
                 // Check if clicking on a track segment
@@ -1316,26 +917,15 @@ fn create_event_handlers(
 
                     // First try to find a station click
                     if let Some(clicked_station) = hit_detection::find_station_at_position(&current_graph, world_x, world_y) {
-                        handle_mouse_down_adding_track(clicked_station, selected_station, set_selected_station, graph, set_graph);
+                        handle_mouse_down_adding_track(clicked_station, selected_station, set_selected_station, generations);
                     }
                     // If no station clicked, check for track segment click
                     else if let Some(clicked_edge) = hit_detection::find_track_at_position(&current_graph, world_x, world_y) {
-                        let handedness = settings.get().track_handedness;
-                        handle_segment_click_in_track_mode(
-                            clicked_edge,
-                            selected_station,
-                            set_selected_station,
-                            graph,
-                            set_graph,
-                            lines,
-                            set_lines,
-                            handedness
-                        );
+                        handle_segment_click_in_track_mode(clicked_edge, selected_station, set_selected_station, generations);
                     }
                 }
                 EditMode::AddingJunction if is_single_click => {
-                    let handedness = settings.get().track_handedness;
-                    handle_adding_junction(world_x, world_y, graph, set_graph, lines, set_lines, set_editing_junction, set_edit_mode, auto_layout_enabled, handedness);
+                    handle_adding_junction(world_x, world_y, graph, generations, set_editing_junction, set_edit_mode);
                 }
                 EditMode::CreatingView if is_single_click => {
                     let current_graph = graph.get();
@@ -1401,13 +991,15 @@ fn create_event_handlers(
                 let dx = world_x - drag_start.0;
                 let dy = world_y - drag_start.1;
 
-                let mut current_graph = graph.get();
                 let stations = selected_stations.get();
 
                 // Get the actual snapped offset that was applied
-                let (applied_offset_x, applied_offset_y) = update_dragged_stations(&mut current_graph, &stations, dx, dy, true);
+                let mut applied_offset = (0.0, 0.0);
+                drag.update(graph, |preview| {
+                    applied_offset = update_dragged_stations(preview, &stations, dx, dy, true);
+                });
+                let (applied_offset_x, applied_offset_y) = applied_offset;
 
-                set_graph.legacy_set_graph(current_graph.clone());
                 // Only advance drag_start by the actual amount moved (snapped)
                 set_drag_start_pos.set(Some((drag_start.0 + applied_offset_x, drag_start.1 + applied_offset_y)));
 
@@ -1426,17 +1018,14 @@ fn create_event_handlers(
                 let pan_y = pan_offset_y.get();
                 let (world_x, world_y) = screen_to_world(x, y, zoom, pan_x, pan_y);
 
-                let mut current_graph = graph.get();
-
                 // Snap to grid if autolayout is enabled
-                let position = if auto_layout_enabled.get() {
-                    auto_layout::snap_to_grid(world_x, world_y)
+                let position = if auto_layout_enabled.get_untracked() {
+                    snap_to_grid(world_x, world_y)
                 } else {
                     (world_x, world_y)
                 };
 
-                current_graph.set_station_position(station_idx, position);
-                set_graph.legacy_set_graph(current_graph);
+                drag.update(graph, |preview| preview.set_station_position(station_idx, position));
             } else if let Some(start) = selection_box_start.get() {
                 // Update selection box while dragging
                 let zoom = zoom_level.get();
@@ -1495,10 +1084,11 @@ fn create_event_handlers(
     let handle_mouse_up = move |ev: MouseEvent| {
         canvas_viewport::handle_pan_end(&viewport_copy);
 
-        // Clear multi-select drag state
+        // Clear multi-select drag state and commit the moved stations
         if dragging_selection.get() {
             set_dragging_selection.set(false);
             set_drag_start_pos.set(None);
+            drag.commit(graph, &selected_stations.get_untracked(), generations);
         }
 
         // Finalize selection box (selection already updated during drag)
@@ -1529,16 +1119,11 @@ fn create_event_handlers(
                 let pan_y = pan_offset_y.get();
                 let (world_x, world_y) = screen_to_world(x, y, zoom, pan_x, pan_y);
 
-                if auto_layout_enabled.get() {
-                    apply_drag_snap(graph, set_graph, station_idx, world_x, world_y);
-                } else {
-                    // When autolayout is off, just snap to grid without branch reorientation
-                    let mut current_graph = graph.get();
-                    let snapped = auto_layout::snap_to_grid(world_x, world_y);
-                    current_graph.set_station_position(station_idx, snapped);
-                    set_graph.legacy_set_graph(current_graph);
-                }
+                // The released station snaps to the grid
+                let snapped = snap_to_grid(world_x, world_y);
+                drag.update(graph, |preview| preview.set_station_position(station_idx, snapped));
             }
+            drag.commit(graph, &[station_idx], generations);
             set_dragging_station.set(None);
         }
     };
@@ -1666,6 +1251,7 @@ pub fn InfrastructureView(
     #[prop(optional)]
     on_open_project_manager: Option<leptos::Callback<()>>,
     sidebar_visible: ReadSignal<bool>,
+    generations: ReadSignal<IdGenerations>,
 ) -> impl IntoView {
     // Get user settings from context
     let (user_settings, _) = use_context::<(ReadSignal<UserSettings>, WriteSignal<UserSettings>)>()
@@ -1679,7 +1265,7 @@ pub fn InfrastructureView(
     let theme = use_theme();
 
     let canvas_ref = create_node_ref::<leptos::html::Canvas>();
-    let (auto_layout_enabled, set_auto_layout_enabled) = create_signal(true);
+    let auto_layout_enabled = Signal::derive(move || settings.with(|settings| settings.auto_layout_enabled));
     let initial_show_lines = initial_viewport.as_ref().is_some_and(|v| v.show_lines);
     let (show_lines, set_show_lines) = create_signal(initial_show_lines);
     let initial_hide_unscheduled = initial_viewport.as_ref().is_none_or(|v| v.hide_unscheduled_in_line_mode);
@@ -1694,7 +1280,7 @@ pub fn InfrastructureView(
     let (editing_junction, set_editing_junction) = create_signal(None::<NodeIndex>);
     let (editing_track, set_editing_track) = create_signal(None::<EdgeIndex>);
     let (show_delete_confirmation, set_show_delete_confirmation) = create_signal(false);
-    let (station_to_delete, set_station_to_delete) = create_signal(None::<NodeIndex>);
+    let (station_to_delete, set_station_to_delete) = create_signal(None::<ObjectId>);
     let (delete_affected_lines, set_delete_affected_lines) = create_signal(Vec::<String>::new());
     let (delete_station_name, set_delete_station_name) = create_signal(String::new());
     let (delete_bypass_info, set_delete_bypass_info) = create_signal(None::<(String, String)>);
@@ -1714,6 +1300,19 @@ pub fn InfrastructureView(
     let (dragging_selection, set_dragging_selection) = create_signal(false);
     let (drag_start_pos, set_drag_start_pos) = create_signal(None::<(f64, f64)>);
     let (is_over_selection, set_is_over_selection) = create_signal(false);
+    let (bounds_pending, set_bounds_pending) = create_signal(false);
+    let selection = SelectionOps {
+        selected: selected_stations,
+        set_selected: set_selected_stations,
+        anchor: anchor_station,
+        generations,
+        set_bounds_pending,
+    };
+    setup_selection_bounds_effect(graph, selected_stations, selection_bounds, set_selection_bounds, bounds_pending, set_bounds_pending);
+
+    // Station drags draw from a local preview and commit on release
+    let drag = DragPreview::new(graph);
+    let shown_graph = drag.shown(graph);
 
     // Performance cache for topology-dependent data
     let topology_cache: StoredValue<RefCell<TopologyCache>> = store_value(RefCell::new(TopologyCache::default()));
@@ -1888,39 +1487,44 @@ pub fn InfrastructureView(
         });
     }
 
-    setup_auto_layout_effect(auto_layout_enabled, graph, set_graph, canvas_ref, settings);
-
     let toggle_auto_layout = move |()| {
-        let new_state = !auto_layout_enabled.get();
-        set_auto_layout_enabled.set(new_state);
-
-        if new_state {
-            let mut current_graph = graph.get();
-
-            // Always do full layout when toggling autolayout on to fix any junction positioning issues
-            if let Some(canvas) = canvas_ref.get() {
-                let canvas_elem: &web_sys::HtmlCanvasElement = &canvas;
-                let height = f64::from(canvas_elem.client_height());
-                auto_layout::apply_layout(&mut current_graph, height, &settings.get(), None);
-            }
-
-            set_graph.legacy_set_graph(current_graph);
+        let enabled = !auto_layout_enabled.get_untracked();
+        let mut ops = vec![Op::Layout(LayoutOp::SetAutoLayoutEnabled { enabled })];
+        // Turning automatic layout on lays out the whole graph
+        if enabled {
+            ops.push(Op::Layout(LayoutOp::AutoLayout { scope: LayoutScope::All }));
         }
+        let label = if enabled { "Turn on auto layout" } else { "Turn off auto layout" };
+        crate::state_sync::dispatch(ops, label);
     };
 
-    let (handle_add_station, handle_add_stations_batch, handle_edit_station, handle_delete_station, confirm_delete_station, handle_edit_track, handle_delete_track, handle_edit_junction, handle_delete_junction) =
-        create_handler_callbacks(graph, set_graph, lines, set_lines, set_show_add_station, set_last_added_station, set_editing_station, set_editing_junction, set_editing_track, set_delete_affected_lines, set_station_to_delete, set_delete_station_name, set_delete_bypass_info, set_show_delete_confirmation, station_to_delete, station_dialog_clicked_position, station_dialog_clicked_segment, set_station_dialog_clicked_position, set_station_dialog_clicked_segment, settings, set_selected_stations, set_selection_bounds);
+    let placement = StationPlacement {
+        clicked_position: station_dialog_clicked_position,
+        clicked_segment: station_dialog_clicked_segment,
+        set_clicked_position: set_station_dialog_clicked_position,
+        set_clicked_segment: set_station_dialog_clicked_segment,
+        set_show_add_station,
+    };
+    let confirmation = DeleteConfirmation {
+        set_affected_lines: set_delete_affected_lines,
+        station: station_to_delete,
+        set_station: set_station_to_delete,
+        set_station_name: set_delete_station_name,
+        set_bypass_info: set_delete_bypass_info,
+        set_show: set_show_delete_confirmation,
+    };
+    let (handle_add_station, handle_add_stations_batch, handle_delete_station, confirm_delete_station) =
+        create_handler_callbacks(graph, lines, generations, placement, selection, set_last_added_station, set_editing_station, confirmation);
 
-    setup_render_effect(graph, lines, show_lines, hide_unscheduled_in_line_mode, line_gap_width, zoom_level, pan_offset_x, pan_offset_y, canvas_ref, edit_mode, selected_station, view_creation.waypoints, view_creation.preview_path, topology_cache, is_zooming, render_requested, set_render_requested, station_dialog_clicked_position, selected_stations, anchor_station, selection_box_start, selection_box_end, theme);
+    setup_render_effect(shown_graph, lines, show_lines, hide_unscheduled_in_line_mode, line_gap_width, zoom_level, pan_offset_x, pan_offset_y, canvas_ref, edit_mode, selected_station, view_creation.waypoints, view_creation.preview_path, topology_cache, is_zooming, render_requested, set_render_requested, station_dialog_clicked_position, selected_stations, anchor_station, selection_box_start, selection_box_end, theme);
 
     let (handle_mouse_down, handle_mouse_move, handle_mouse_up, handle_double_click, handle_context_menu, handle_wheel) = create_event_handlers(
-        canvas_ref, edit_mode, set_edit_mode, selected_station, set_selected_station, view_creation_callbacks.on_add_waypoint.clone(), graph, set_graph,
-        lines, set_lines,
+        canvas_ref, edit_mode, set_edit_mode, selected_station, set_selected_station, view_creation_callbacks.on_add_waypoint.clone(), graph,
+        generations, drag,
         editing_station, set_editing_station, set_editing_junction, set_editing_track,
         dragging_station, set_dragging_station, set_is_over_station, set_is_over_track,
         auto_layout_enabled, space_pressed, &viewport, topology_cache, set_is_zooming,
         show_add_station, station_dialog_clicked_position, set_station_dialog_clicked_position, set_station_dialog_clicked_segment,
-        settings,
         set_show_hint,
         selected_stations, set_selected_stations, anchor_station, set_anchor_station,
         selection_box_start, set_selection_box_start,
@@ -1940,96 +1544,25 @@ pub fn InfrastructureView(
         }
 
         match action_id {
-            "multi_select_rotate_cw" => {
-                crate::components::multi_select_toolbar::rotate_selected_stations_clockwise(
-                    selected_stations,
-                    anchor_station,
-                    graph,
-                    set_graph,
-                    set_selection_bounds,
-                );
-            }
-            "multi_select_rotate_ccw" => {
-                crate::components::multi_select_toolbar::rotate_selected_stations_counterclockwise(
-                    selected_stations,
-                    anchor_station,
-                    graph,
-                    set_graph,
-                    set_selection_bounds,
-                );
-            }
-            "multi_select_align" => {
-                crate::components::multi_select_toolbar::align_selected_stations(
-                    selected_stations,
-                    graph,
-                    set_graph,
-                    set_selection_bounds,
-                    settings,
-                );
-            }
-            "multi_select_increase_spacing" => {
-                crate::components::multi_select_toolbar::increase_station_spacing(
-                    selected_stations,
-                    anchor_station,
-                    graph,
-                    set_graph,
-                    set_selection_bounds,
-                );
-            }
-            "multi_select_decrease_spacing" => {
-                crate::components::multi_select_toolbar::decrease_station_spacing(
-                    selected_stations,
-                    anchor_station,
-                    graph,
-                    set_graph,
-                    set_selection_bounds,
-                );
-            }
-            "multi_select_delete" => {
-                if !selected_stations.get().is_empty() {
-                    set_show_multi_delete_confirmation.set(true);
-                }
-            }
-            "multi_select_add_platform" => {
-                crate::components::multi_select_toolbar::add_platform_to_selected(
-                    selected_stations,
-                    graph,
-                    set_graph,
-                );
-            }
-            "multi_select_remove_platform" => {
-                crate::components::multi_select_toolbar::remove_platform_from_selected(
-                    selected_stations,
-                    graph,
-                    set_graph,
-                );
-            }
-            "multi_select_add_track" => {
-                crate::components::multi_select_toolbar::add_tracks_between_selected(
-                    selected_stations,
-                    graph,
-                    set_graph,
-                    lines,
-                    set_lines,
-                    settings,
-                );
-            }
-            "multi_select_remove_track" => {
-                crate::components::multi_select_toolbar::remove_tracks_between_selected(
-                    selected_stations,
-                    graph,
-                    set_graph,
-                    lines,
-                    set_lines,
-                    settings,
-                );
-            }
+            "multi_select_rotate_cw" => selection.rotate(true),
+            "multi_select_rotate_ccw" => selection.rotate(false),
+            "multi_select_align" => selection.align(),
+            "multi_select_increase_spacing" => selection.adjust_spacing(true),
+            "multi_select_decrease_spacing" => selection.adjust_spacing(false),
+            "multi_select_delete" => set_show_multi_delete_confirmation.set(true),
+            "multi_select_add_platform" => selection.add_platform(),
+            "multi_select_remove_platform" => selection.remove_platform(),
+            "multi_select_add_track" => selection.add_track(),
+            "multi_select_remove_track" => selection.remove_track(),
             _ => {}
         }
     });
 
     let handle_mouse_leave = move |_: MouseEvent| {
         canvas_viewport::handle_pan_end(&viewport);
+        if let Some(station) = dragging_station.get_untracked() {
+            drag.commit(graph, &[station], generations);
+        }
         set_dragging_station.set(None);
         set_is_over_station.set(false);
         set_is_over_track.set(false);
@@ -2074,102 +1607,26 @@ pub fn InfrastructureView(
                 <MultiSelectToolbar
                     selected_stations=selected_stations
                     selection_box_start=selection_box_start
-                    graph=graph
+                    graph=shown_graph
                     zoom=zoom_level
                     pan_x=pan_offset_x
                     pan_y=pan_offset_y
-                    on_rotate_cw=leptos::Callback::new(move |()| {
-                        crate::components::multi_select_toolbar::rotate_selected_stations_clockwise(
-                            selected_stations,
-                            anchor_station,
-                            graph,
-                            set_graph,
-                            set_selection_bounds,
-                        );
-                    })
-                    on_rotate_ccw=leptos::Callback::new(move |()| {
-                        crate::components::multi_select_toolbar::rotate_selected_stations_counterclockwise(
-                            selected_stations,
-                            anchor_station,
-                            graph,
-                            set_graph,
-                            set_selection_bounds,
-                        );
-                    })
-                    on_align=leptos::Callback::new(move |()| {
-                        crate::components::multi_select_toolbar::align_selected_stations(
-                            selected_stations,
-                            graph,
-                            set_graph,
-                            set_selection_bounds,
-                            settings,
-                        );
-                    })
-                    on_increase_spacing=leptos::Callback::new(move |()| {
-                        crate::components::multi_select_toolbar::increase_station_spacing(
-                            selected_stations,
-                            anchor_station,
-                            graph,
-                            set_graph,
-                            set_selection_bounds,
-                        );
-                    })
-                    on_decrease_spacing=leptos::Callback::new(move |()| {
-                        crate::components::multi_select_toolbar::decrease_station_spacing(
-                            selected_stations,
-                            anchor_station,
-                            graph,
-                            set_graph,
-                            set_selection_bounds,
-                        );
-                    })
-                    on_add_platform=leptos::Callback::new(move |()| {
-                        crate::components::multi_select_toolbar::add_platform_to_selected(
-                            selected_stations,
-                            graph,
-                            set_graph,
-                        );
-                    })
-                    on_remove_platform=leptos::Callback::new(move |()| {
-                        crate::components::multi_select_toolbar::remove_platform_from_selected(
-                            selected_stations,
-                            graph,
-                            set_graph,
-                        );
-                    })
-                    on_add_track=leptos::Callback::new(move |()| {
-                        crate::components::multi_select_toolbar::add_tracks_between_selected(
-                            selected_stations,
-                            graph,
-                            set_graph,
-                            lines,
-                            set_lines,
-                            settings,
-                        );
-                    })
-                    on_remove_track=leptos::Callback::new(move |()| {
-                        crate::components::multi_select_toolbar::remove_tracks_between_selected(
-                            selected_stations,
-                            graph,
-                            set_graph,
-                            lines,
-                            set_lines,
-                            settings,
-                        );
-                    })
+                    on_rotate_cw=leptos::Callback::new(move |()| selection.rotate(true))
+                    on_rotate_ccw=leptos::Callback::new(move |()| selection.rotate(false))
+                    on_align=leptos::Callback::new(move |()| selection.align())
+                    on_increase_spacing=leptos::Callback::new(move |()| selection.adjust_spacing(true))
+                    on_decrease_spacing=leptos::Callback::new(move |()| selection.adjust_spacing(false))
+                    on_add_platform=leptos::Callback::new(move |()| selection.add_platform())
+                    on_remove_platform=leptos::Callback::new(move |()| selection.remove_platform())
+                    on_add_track=leptos::Callback::new(move |()| selection.add_track())
+                    on_remove_track=leptos::Callback::new(move |()| selection.remove_track())
                     on_delete=leptos::Callback::new(move |()| {
                         if !selected_stations.get().is_empty() {
                             set_show_multi_delete_confirmation.set(true);
                         }
                     })
                     on_set_label_position=leptos::Callback::new(move |pos: Option<crate::models::LabelPosition>| {
-                        crate::components::multi_select_toolbar::set_label_position_for_selected(
-                            selected_stations,
-                            graph,
-                            set_graph,
-                            pos,
-                            topology_cache,
-                        );
+                        selection.set_label_position(pos, topology_cache);
                     })
                 />
             </div>
@@ -2192,44 +1649,25 @@ pub fn InfrastructureView(
             <EditStation
                 editing_station=editing_station
                 on_close=Rc::new(move || set_editing_station.set(None))
-                on_save=handle_edit_station
                 on_delete=handle_delete_station
                 graph=graph
-                on_update_track_defaults=Rc::new(move |edge_idx: EdgeIndex, source_platform: Option<usize>, target_platform: Option<usize>| {
-                    let mut current_graph = graph.get();
-                    if let Some(track_segment) = current_graph.graph.edge_weight_mut(edge_idx) {
-                        if let Some(src) = source_platform {
-                            track_segment.default_platform_source = Some(src);
-                        }
-                        if let Some(tgt) = target_platform {
-                            track_segment.default_platform_target = Some(tgt);
-                        }
-                    }
-                    set_graph.legacy_set_graph(current_graph);
-                })
-                on_add_connection=Rc::new(move |from_station: NodeIndex, to_station: NodeIndex| {
-                    let mut current_graph = graph.get();
-                    current_graph.add_track(from_station, to_station, vec![Track { direction: TrackDirection::Bidirectional }], None);
-                    set_graph.legacy_set_graph(current_graph);
-                })
+                generations=generations
             />
 
             <EditJunction
                 editing_junction=editing_junction
                 on_close=Rc::new(move || set_editing_junction.set(None))
-                on_save=handle_edit_junction
-                on_delete=handle_delete_junction
                 graph=graph
+                generations=generations
             />
 
             <EditTrack
                 editing_track=editing_track
                 on_close=Rc::new(move || set_editing_track.set(None))
-                on_save=handle_edit_track
-                on_delete=handle_delete_track
                 graph=graph
                 lines=lines
                 settings=settings
+                generations=generations
             />
 
             <DeleteStationConfirmation
@@ -2250,14 +1688,7 @@ pub fn InfrastructureView(
                 })
                 on_cancel=Rc::new(move || set_show_multi_delete_confirmation.set(false))
                 on_confirm=Rc::new(move || {
-                    crate::components::multi_select_toolbar::delete_selected_stations(
-                        selected_stations,
-                        graph,
-                        set_graph,
-                        lines,
-                        set_lines,
-                        set_selected_stations,
-                    );
+                    selection.delete();
                     set_show_multi_delete_confirmation.set(false);
                 })
                 confirm_text="Delete".to_string()

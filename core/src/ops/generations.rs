@@ -73,6 +73,21 @@ fn node_identity(graph: &RailwayGraph, index: usize) -> NodeIdentity<'_> {
     }
 }
 
+/// Whether a station kept its slot and only took a name an op gave it.
+fn is_rename(
+    old: &NodeIdentity<'_>,
+    new: &NodeIdentity<'_>,
+    index: usize,
+    renamed: &[(NodeIndex, String)],
+) -> bool {
+    let (NodeIdentity::Station(_), NodeIdentity::Station(name)) = (old, new) else {
+        return false;
+    };
+    renamed
+        .iter()
+        .any(|(node, to)| node.index() == index && to == name)
+}
+
 fn edge_endpoints(graph: &RailwayGraph, index: usize) -> Option<(NodeIndex, NodeIndex)> {
     graph.graph.edge_endpoints(EdgeIndex::new(index))
 }
@@ -104,6 +119,17 @@ impl IdGenerations {
     #[must_use]
     pub fn edge_id(&self, index: EdgeIndex) -> ObjectId {
         ObjectId::Edge(to_u32(index.index()), self.edge_generation(index.index()))
+    }
+
+    /// `id` with the current generation of its index; other ids unchanged.
+    /// Use it for objects that exist after a commit, such as created ones.
+    #[must_use]
+    pub fn current(&self, id: ObjectId) -> ObjectId {
+        match id {
+            ObjectId::Node(index, _) => ObjectId::Node(index, self.node_generation(index as usize)),
+            ObjectId::Edge(index, _) => ObjectId::Edge(index, self.edge_generation(index as usize)),
+            other => other,
+        }
     }
 
     /// Resolve a node id against `graph`.
@@ -147,17 +173,21 @@ impl IdGenerations {
     /// Update the counters after a commit changed the graph from `before` to
     /// `after`. A node index is bumped when it was removed or added, or when
     /// it changed between station and junction or a station's name changed
-    /// (a slot reused within one write). An edge
-    /// index is bumped when it was removed or added, when its endpoints changed
-    /// (a slot reused by a bypass edge), or when either endpoint was bumped.
+    /// (a slot reused within one write), unless the commit's ops renamed that
+    /// station to its new name (`renamed`). An edge index is bumped when it
+    /// was removed or added, when its endpoints changed (a slot reused by a
+    /// bypass edge), or when either endpoint was bumped.
     pub fn observe_commit(
         &mut self,
         before: &RailwayGraph,
         after: &RailwayGraph,
+        renamed: &[(NodeIndex, String)],
     ) -> GenerationsDelta {
         let mut delta = GenerationsDelta::default();
         for index in 0..node_bound(before, after) {
-            if node_identity(before, index) != node_identity(after, index) {
+            let old = node_identity(before, index);
+            let new = node_identity(after, index);
+            if old != new && !is_rename(&old, &new, index, renamed) {
                 bump(&mut self.nodes, index, &mut delta.nodes);
             }
         }
@@ -287,7 +317,7 @@ mod tests {
 
         let before = graph.clone();
         graph.delete_station(b);
-        generations.observe_commit(&before, &graph);
+        generations.observe_commit(&before, &graph, &[]);
 
         assert!(matches!(
             generations.resolve_node(&graph, &old_b),
@@ -306,7 +336,7 @@ mod tests {
         let before = graph.clone();
         let d = graph.add_or_get_station("D".to_string());
         assert_eq!(d, b, "the new station reuses the freed slot");
-        generations.observe_commit(&before, &graph);
+        generations.observe_commit(&before, &graph, &[]);
         assert!(matches!(
             generations.resolve_node(&graph, &old_b),
             Err(OpError::StaleId(_))
@@ -328,11 +358,11 @@ mod tests {
         let mut current = graph;
         let before = current.clone();
         current.delete_station(b);
-        generations.observe_commit(&before, &current);
+        generations.observe_commit(&before, &current, &[]);
         let before = current.clone();
         let d = current.add_or_get_station("D".to_string());
         assert_eq!(d, b);
-        generations.observe_commit(&before, &current);
+        generations.observe_commit(&before, &current, &[]);
         let id_d = generations.node_id(d);
 
         // Undo both at once: B returns at the slot D held.
@@ -358,7 +388,7 @@ mod tests {
         graph.delete_station(b);
         let d = graph.add_or_get_station("D".to_string());
         assert_eq!(d, b);
-        generations.observe_commit(&before, &graph);
+        generations.observe_commit(&before, &graph, &[]);
         assert!(matches!(
             generations.resolve_node(&graph, &id_b),
             Err(OpError::StaleId(_))
@@ -372,9 +402,45 @@ mod tests {
         let id_a = generations.node_id(a);
         let before = graph.clone();
         graph.set_station_position(a, (10.0, 20.0));
-        let delta = generations.observe_commit(&before, &graph);
+        let delta = generations.observe_commit(&before, &graph, &[]);
         assert!(delta.is_empty());
         assert_eq!(generations.resolve_node(&graph, &id_a), Ok(a));
+    }
+
+    #[test]
+    fn renames_by_ops_keep_ids_and_other_name_changes_do_not() {
+        let (mut graph, [a, b, _]) = three_stations();
+        let mut generations = IdGenerations::default();
+        let id_a = generations.node_id(a);
+        let id_b = generations.node_id(b);
+        let rename = |graph: &mut RailwayGraph, node: NodeIndex, name: &str| {
+            if let Some(station) = graph.graph[node].as_station_mut() {
+                station.name = name.to_string();
+            }
+        };
+        let before = graph.clone();
+        rename(&mut graph, a, "A2");
+        rename(&mut graph, b, "B2");
+        generations.observe_commit(&before, &graph, &[(a, "A2".to_string())]);
+        assert_eq!(generations.resolve_node(&graph, &id_a), Ok(a));
+        assert!(matches!(
+            generations.resolve_node(&graph, &id_b),
+            Err(OpError::StaleId(_))
+        ));
+    }
+
+    #[test]
+    fn current_refreshes_graph_ids_only() {
+        let (mut graph, [_, b, _]) = three_stations();
+        let mut generations = IdGenerations::default();
+        let before = graph.clone();
+        graph.delete_station(b);
+        let d = graph.add_or_get_station("D".to_string());
+        generations.observe_commit(&before, &graph, &[]);
+        let stale = ObjectId::Node(to_u32(d.index()), 0);
+        assert_eq!(generations.current(stale), generations.node_id(d));
+        let line = ObjectId::Line(uuid::Uuid::nil());
+        assert_eq!(generations.current(line), line);
     }
 
     #[test]
@@ -399,7 +465,7 @@ mod tests {
         let mut window = IdGenerations::default();
         let before = graph.clone();
         graph.delete_station(b);
-        let delta = backend.observe_commit(&before, &graph);
+        let delta = backend.observe_commit(&before, &graph, &[]);
         window.apply_delta(&delta);
         assert_eq!(window, backend);
     }

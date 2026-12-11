@@ -13,12 +13,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use leptos::{
-    create_effect, create_signal, spawn_local, store_value, ReadSignal, SignalGet,
-    SignalGetUntracked, SignalSet, SignalUpdate, WriteSignal,
+    create_effect, create_signal, spawn_local, store_value, ReadSignal, RwSignal, Signal,
+    SignalGet, SignalGetUntracked, SignalSet, SignalUpdate, SignalWithUntracked, WriteSignal,
 };
 
 use crate::models::{GraphView, Legend, Line, LineFolder, Project, ProjectSettings, RailwayGraph};
 use logic::{FieldUpdate, ProjectChangedEvent, RevTracker, Step};
+use crate::tauri_bridge::CommitResult;
 use railgraph_core::ops::{IdGenerations, Op};
 
 /// Delay that merges rapid writes of one field into one backend call.
@@ -53,6 +54,9 @@ macro_rules! legacy_setters {
     };
 }
 
+// Graph writes go through ops; only the importer still writes the whole
+// graph. Lines are written whole by the importer and the line tree (folders
+// and manual sort order).
 legacy_setters!(RailwayGraph, legacy_set_graph, legacy_set_graph_with);
 legacy_setters!(Vec<Line>, legacy_set_lines, legacy_set_lines_with);
 legacy_setters!(Vec<GraphView>, legacy_set_views, legacy_set_views_with);
@@ -89,6 +93,9 @@ pub struct ProjectSignals {
     /// Counts backend changes to graph, lines or settings (the window's own
     /// legacy writes included) once the backend holds them.
     pub conflict_inputs_rev: ReadSignal<u64>,
+    /// Graph id generations as of the last applied event, for naming nodes
+    /// and edges in ops.
+    pub generations: ReadSignal<IdGenerations>,
 }
 
 /// Read-only project signals for a window that changes the project only
@@ -176,11 +183,23 @@ impl Writers {
 /// change reaches this window, like every other, as a `project-changed`
 /// event; failures are logged.
 pub fn dispatch(ops: Vec<Op>, label: impl Into<String>) {
+    dispatch_with(ops, label, |_| {});
+}
+
+/// Like [`dispatch`], then hand the commit's result (ids of created and
+/// touched objects, or the error) to `on_done`.
+pub fn dispatch_with(
+    ops: Vec<Op>,
+    label: impl Into<String>,
+    on_done: impl FnOnce(Result<CommitResult, String>) + 'static,
+) {
     let label = label.into();
     spawn_local(async move {
-        if let Err(e) = crate::tauri_bridge::apply_ops(&ops, &label).await {
+        let result = crate::tauri_bridge::apply_ops(&ops, &label).await;
+        if let Err(e) = &result {
             leptos::logging::error!("{label} failed: {e}");
         }
+        on_done(result);
     });
 }
 
@@ -386,6 +405,7 @@ pub fn create(window_label: &str, on_full_load: impl Fn(&Project, FullLoad) + 's
         legend: readers.legend,
         set_legend: LegacyWrite(writers.legend),
         conflict_inputs_rev: readers.conflict_inputs_rev,
+        generations: readers.generations,
     }
 }
 
@@ -400,4 +420,19 @@ pub fn mirror(window_label: &str) -> ProjectMirror {
         lines: readers.lines,
         generations: readers.generations,
     }
+}
+
+/// Keep a form field on the backend's value until the user edits it: when
+/// `backend` changes and the field still shows the previous backend value,
+/// the field takes the new one. `None` (not loaded, or gone) changes nothing.
+pub fn follow<T: Clone + PartialEq + 'static>(backend: Signal<Option<T>>, field: RwSignal<T>) {
+    let shown = store_value(field.get_untracked());
+    create_effect(move |_| {
+        let Some(value) = backend.get() else { return };
+        let untouched = shown.with_value(|shown| field.with_untracked(|current| current == shown));
+        shown.set_value(value.clone());
+        if untouched {
+            field.set(value);
+        }
+    });
 }

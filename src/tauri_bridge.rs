@@ -327,10 +327,12 @@ pub async fn save_project_as(name: &str) -> Result<String, String> {
 }
 
 /// The part of an `apply_ops` result windows use: the ids of the objects the
-/// commit created.
+/// commit created and of the objects it changed.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct CommitResult {
     pub created: Vec<railgraph_core::ops::ObjectId>,
+    #[serde(default)]
+    pub touched: Vec<railgraph_core::ops::ObjectId>,
 }
 
 /// Apply ops in the backend as one undoable step labelled `label`, with this

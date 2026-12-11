@@ -9,7 +9,7 @@ use crate::components::toast::{Toast, ToastNotification};
 use crate::conflict::Conflict;
 #[allow(unused_imports)]
 use crate::logging::log;
-use crate::models::{GraphView, Project, RailwayGraph, Routes, ViewportState};
+use crate::models::{GraphView, Project, ViewportState};
 use crate::state_sync::{self, FullLoad};
 use crate::user_settings_ext::UserSettingsStorage;
 use crate::sync::{self, SyncEnvelope, SyncKind};
@@ -134,39 +134,6 @@ fn handle_sync_event(
                 });
             });
         }
-    }
-}
-
-/// Update a single view based on its type and current state
-fn update_view(
-    view: &mut GraphView,
-    infrastructure_changed: bool,
-    current_lines: &[crate::models::Line],
-    current_graph: &RailwayGraph,
-) {
-    if let Some(source_line_id) = view.source_line_id {
-        let Some(source_line) = current_lines.iter().find(|line| line.id == source_line_id) else {
-            return;
-        };
-        view.update_from_line(source_line, current_graph);
-        return;
-    }
-
-    if !infrastructure_changed || view.name == "Main Line" {
-        return;
-    }
-
-    let Some((from, to)) = view.station_range else {
-        return;
-    };
-
-    let Some(edge_path) = current_graph.find_path_between_nodes(from, to) else {
-        return;
-    };
-
-    let edge_indices: Vec<usize> = edge_path.iter().map(|e| e.index()).collect();
-    if !edge_indices.is_empty() {
-        view.edge_path = Some(edge_indices);
     }
 }
 
@@ -328,7 +295,7 @@ pub fn App(
     let project_signals = state_sync::create(&window_label, on_full_load);
     let state_sync::ProjectSignals {
         graph, set_graph, lines, set_lines, views, set_views, folders, set_folders,
-        settings, set_settings, legend, set_legend, conflict_inputs_rev,
+        settings, set_settings, legend, set_legend, conflict_inputs_rev, generations,
     } = project_signals;
 
     // A project without views gets a generated main line view; store it so
@@ -344,65 +311,6 @@ pub fn App(
             });
         }
         true
-    });
-
-    // Regenerate "Main Line" view when infrastructure changes
-    create_effect(move |prev_counts: Option<(usize, usize)>| {
-        let current_graph = graph.get();
-        let node_count = current_graph.graph.node_count();
-        let edge_count = current_graph.graph.edge_count();
-
-        if !initial_load_complete.get() {
-            return (node_count, edge_count);
-        }
-
-        let counts_changed = prev_counts.is_some_and(|(prev_nodes, prev_edges)| {
-            node_count != prev_nodes || edge_count != prev_edges
-        });
-
-        if !counts_changed {
-            return (node_count, edge_count);
-        }
-
-        set_views.legacy_set_views_with(|v| {
-            for view in v.iter_mut() {
-                if view.name != "Main Line" {
-                    continue;
-                }
-                let regenerated = GraphView::default_main_line(&current_graph);
-                view.station_range = regenerated.station_range;
-                view.edge_path = regenerated.edge_path;
-                break;
-            }
-        });
-
-        (node_count, edge_count)
-    });
-
-    // Regenerate all views when infrastructure changes
-    create_effect(move |prev_counts: Option<(usize, usize)>| {
-        let current_graph = graph.get();
-        let node_count = current_graph.graph.node_count();
-        let edge_count = current_graph.graph.edge_count();
-
-        if !initial_load_complete.get() {
-            return (node_count, edge_count);
-        }
-
-        let infrastructure_changed = prev_counts.is_some_and(|(prev_nodes, prev_edges)| {
-            node_count != prev_nodes || edge_count != prev_edges
-        });
-
-        if infrastructure_changed {
-            let current_lines = lines.get_untracked();
-            set_views.legacy_set_views_with(|views_vec| {
-                for view in views_vec.iter_mut() {
-                    update_view(view, infrastructure_changed, &current_lines, &current_graph);
-                }
-            });
-        }
-
-        (node_count, edge_count)
     });
 
     let remote_layouts = store_value(HashMap::<String, crate::models::WindowLayout>::new());
@@ -1004,6 +912,7 @@ pub fn App(
                     AppTab::Infrastructure => view! {
                         <InfrastructureView
                             graph=graph
+                            generations=generations
                             set_graph=set_graph
                             lines=lines
                             set_lines=set_lines

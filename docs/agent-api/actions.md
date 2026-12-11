@@ -14,6 +14,14 @@ Op variants that are not built yet return `OpError::NotYetImplemented`. The pari
 Ops with no UI action of their own (agent-only):
 - `LineOp::ShiftLine`: moves a line's auto-schedule departures by a number of seconds, one direction or both; both directions also move its manual departures.
 
+Infrastructure and layout notes:
+- I8 is one op: `InsertJunctionOnEdge` with `connect_to` set to the selected node.
+- The station, track and junction editors save only the fields the user changed, as ops on the id the editor opened with; a save after the object was deleted fails as stale and the editor shows the error. Default platforms (I14), new connections (I15) and junction routing rules (I19) apply at once, each as one undo step.
+- Renaming a station (`EditStation` with a name) keeps its id.
+- Station drags (L2, L3) show a local preview and commit one `SetPositions` on release.
+- `auto_layout_enabled` (L1) is a project setting (`ProjectSettings.auto_layout_enabled`, default on).
+- The hooks `topology_relayout` (L10) and `view_regeneration` (V25) run inside the commit that changes the node or edge count, so they share its rev and undo step. They also run on the legacy graph writes the importer still makes.
+
 | id | action | kind | target |
 |---|---|---|---|
 | PM1 | Open Projects window (button / `manage_projects` Cmd/Ctrl+Shift+M) | app/window | UiAction::OpenProjectManager |
@@ -32,14 +40,14 @@ Ops with no UI action of their own (agent-only):
 | I5 | Add stations in batch (quick-entry rows: name, distance, passing loop; shared platforms and tracks; connect-to) | data-changing (graph) | InfraOp::AddStationsBatch |
 | I6 | Toggle Add Track mode (`add_track` Cmd/Ctrl+Shift+T) | view-only | UiAction::SetEditMode |
 | I7 | Add Track: click station A then station B | data-changing (graph) | InfraOp::AddTrack |
-| I8 | Add Track: click a track segment (inserts junction at midpoint, splits edge, connects selected node) | data-changing (graph + lines) | InfraOp::InsertJunctionOnEdge + InfraOp::AddTrack |
+| I8 | Add Track: click a track segment (inserts junction at midpoint, splits edge, connects selected node) | data-changing (graph + lines) | InfraOp::InsertJunctionOnEdge |
 | I9 | Toggle Add Junction mode (`add_junction` Cmd/Ctrl+Shift+J) | view-only | UiAction::SetEditMode |
 | I10 | Insert junction on clicked track (opens junction editor) | data-changing (graph + lines) | InfraOp::InsertJunctionOnEdge |
 | I11 | Open station/junction editor (double-click or right-click node/label) | view-only | UiAction::OpenNodeEditor |
 | I12 | Open track editor (double-click or right-click track, only in EditMode::None) | view-only | UiAction::OpenTrackEditor |
 | I13 | Save station: name, passing loop, platforms (add/rename/remove in `src/components/platform_editor.rs:55,68,83`) | data-changing (graph) | InfraOp::EditStation |
-| I14 | Station editor: set default arrival/departure platform per connected track | data-changing (graph), applied on Save | InfraOp::SetTrackDefaultPlatform |
-| I15 | Station editor: add connection to another station | data-changing (graph), applied on Save | InfraOp::AddTrack |
+| I14 | Station editor: set default arrival/departure platform per connected track | data-changing (graph), applied at once | InfraOp::SetTrackDefaultPlatform |
+| I15 | Station editor: add connection to another station | data-changing (graph), applied at once | InfraOp::AddTrack |
 | I16 | Delete station (editor Delete → confirmation with affected lines and bypass info) | destructive (graph + lines) | InfraOp::DeleteStation |
 | I17 | Save track: track count, per-track direction (`src/components/track_editor.rs:34,58,71`), distance (`edit_track_child.rs:120`) | data-changing (graph + lines) | InfraOp::EditTrack |
 | I18 | Delete track (no confirmation) | destructive (graph + lines) | InfraOp::DeleteTrack |

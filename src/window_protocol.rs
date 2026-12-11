@@ -4,12 +4,16 @@
 
 use crate::import::csv::CsvImportConfig;
 use crate::import::nimby::{NimbyImportConfig, NimbyImportData};
-use crate::models::{
-    Platform, ProjectSettings, RailwayGraph, RoutingRule, Track, TrackHandedness,
-};
+use crate::models::{Platform, ProjectSettings, RailwayGraph, Track, TrackHandedness};
+use railgraph_core::ops::ObjectId;
 use serde::{Deserialize, Serialize};
 
 // --- Edit Track ---
+//
+// The station, track and junction editors mirror the backend's project and
+// send their edits as field-level ops; `node` and `edge` are the ids of the
+// edited object when the editor opened, so a save after the object was
+// deleted is rejected as stale.
 
 #[derive(Serialize, Deserialize)]
 pub struct EditTrackInit {
@@ -20,18 +24,7 @@ pub struct EditTrackInit {
     pub to_station_name: String,
     pub affected_lines: Vec<String>,
     pub track_handedness: TrackHandedness,
-}
-
-#[derive(Serialize, Deserialize)]
-pub enum EditTrackResult {
-    Save {
-        edge_idx: usize,
-        tracks: Vec<Track>,
-        distance: Option<f64>,
-    },
-    Delete {
-        edge_idx: usize,
-    },
+    pub edge: ObjectId,
 }
 
 // --- Edit Junction ---
@@ -40,19 +33,7 @@ pub enum EditTrackResult {
 pub struct EditJunctionInit {
     pub junction_idx: usize,
     pub junction_name: String,
-    pub graph: RailwayGraph,
-}
-
-#[derive(Serialize, Deserialize)]
-pub enum EditJunctionResult {
-    Save {
-        junction_idx: usize,
-        name: Option<String>,
-        routing_rules: Vec<RoutingRule>,
-    },
-    Delete {
-        junction_idx: usize,
-    },
+    pub node: ObjectId,
 }
 
 // --- Edit Station ---
@@ -63,29 +44,14 @@ pub struct EditStationInit {
     pub station_name: String,
     pub is_passing_loop: bool,
     pub platforms: Vec<Platform>,
-    pub graph: RailwayGraph,
+    pub node: ObjectId,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-pub struct TrackDefaultChange {
-    pub edge_idx: usize,
-    pub default_platform_source: Option<usize>,
-    pub default_platform_target: Option<usize>,
-}
-
+/// The station editor asks the main window to confirm a delete, which shows
+/// the affected lines and the bypass first.
 #[derive(Serialize, Deserialize)]
 pub enum EditStationResult {
-    Save {
-        station_idx: usize,
-        name: String,
-        is_passing_loop: bool,
-        platforms: Vec<Platform>,
-        track_defaults: Vec<TrackDefaultChange>,
-        new_connections: Vec<usize>,
-    },
-    Delete {
-        station_idx: usize,
-    },
+    Delete { station_idx: usize, node: ObjectId },
 }
 
 // --- Line Editor ---

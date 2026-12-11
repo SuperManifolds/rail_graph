@@ -7,6 +7,7 @@
 mod data;
 mod folder;
 mod generations;
+mod hooks;
 mod id;
 mod import;
 mod infra;
@@ -25,10 +26,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub use data::{FieldSet, ProjectData, ProjectField};
 pub use folder::FolderOp;
 pub use generations::{GenerationsDelta, IdGenerations};
+pub use hooks::{run_commit_hooks, Topology};
 pub use id::{ObjectId, ObjectIdParseError};
 pub use import::ImportOp;
-pub use infra::{BatchStation, EdgeEnd, InfraOp, RoutingRuleSpec, StationField};
-pub use layout::{LayoutOp, LayoutScope, NodePosition};
+pub use infra::{BatchStation, DistanceChange, EdgeEnd, InfraOp, RoutingRuleSpec, StationField};
+pub use layout::{LayoutOp, LayoutScope, NodePosition, LAYOUT_CANVAS_HEIGHT};
 pub use legend::LegendOp;
 pub use line::{LineField, LineOp, PlatformEnd, RouteDirection, RouteEnd};
 pub use project::ProjectOp;
@@ -151,6 +153,9 @@ pub struct OpOutcome {
     /// Entries from the same source with the same key, close together in
     /// time, join one undo entry.
     pub coalesce_key: Option<String>,
+    /// Stations renamed by the op, with their new names. A rename keeps the
+    /// station's id.
+    pub renamed: Vec<(petgraph::stable_graph::NodeIndex, String)>,
 }
 
 impl OpOutcome {
@@ -173,6 +178,7 @@ impl OpOutcome {
         if self.coalesce_key != other.coalesce_key {
             self.coalesce_key = None;
         }
+        self.renamed.extend(other.renamed);
     }
 }
 
@@ -247,12 +253,11 @@ pub fn apply(project: &mut Project, op: &Op, ctx: &ApplyCtx) -> Result<OpOutcome
         Op::Legend(op) => Ok(legend::apply(project, op)),
         Op::Line(op) => line::apply(project, op, ctx),
         Op::Schedule(op) => schedule::apply(project, op, ctx),
-        Op::Infra(_)
-        | Op::Layout(_)
-        | Op::Folder(_)
-        | Op::View(_)
-        | Op::Project(_)
-        | Op::Import(_) => Err(OpError::NotYetImplemented(op.path())),
+        Op::Infra(op) => infra::apply(project, op, ctx),
+        Op::Layout(op) => layout::apply(project, op, ctx),
+        Op::Folder(_) | Op::View(_) | Op::Project(_) | Op::Import(_) => {
+            Err(OpError::NotYetImplemented(op.path()))
+        }
     }
 }
 
@@ -276,14 +281,20 @@ mod tests {
     #[test]
     fn unimplemented_ops_report_their_path() {
         let mut project = Project::empty();
-        let op = Op::Infra(InfraOp::DeleteStation {
-            node: ObjectId::Node(1, 0),
+        let op = Op::Folder(FolderOp::DeleteFolder {
+            folder: ObjectId::Folder(uuid::Uuid::nil()),
         });
         let generations = IdGenerations::default();
         assert_eq!(
-            apply(&mut project, &op, &ApplyCtx { generations: &generations }),
+            apply(
+                &mut project,
+                &op,
+                &ApplyCtx {
+                    generations: &generations
+                }
+            ),
             Err(OpError::NotYetImplemented(
-                "InfraOp::DeleteStation".to_string()
+                "FolderOp::DeleteFolder".to_string()
             ))
         );
     }

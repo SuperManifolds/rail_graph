@@ -20,7 +20,7 @@ pub enum EditMode {
 
 #[component]
 pub fn InfrastructureToolbar(
-    auto_layout_enabled: ReadSignal<bool>,
+    auto_layout_enabled: Signal<bool>,
     toggle_auto_layout: impl Fn(()) + 'static,
     show_lines: ReadSignal<bool>,
     set_show_lines: WriteSignal<bool>,

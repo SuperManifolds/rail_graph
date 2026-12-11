@@ -44,6 +44,14 @@ pub struct ProjectSettings {
     pub station_margin: Duration,
     #[serde(default)]
     pub ignore_same_direction_platform_conflicts: bool,
+    /// Whether nodes without a position are laid out automatically when the
+    /// topology changes, and dragged stations snap to the grid while moving.
+    #[serde(default = "default_auto_layout_enabled")]
+    pub auto_layout_enabled: bool,
+}
+
+fn default_auto_layout_enabled() -> bool {
+    true
 }
 
 fn default_node_distance() -> f64 {
@@ -67,6 +75,7 @@ impl Default for ProjectSettings {
             minimum_separation: default_minimum_separation(),
             station_margin: default_station_margin(),
             ignore_same_direction_platform_conflicts: false,
+            auto_layout_enabled: default_auto_layout_enabled(),
         }
     }
 }
@@ -327,6 +336,34 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_saved_before_auto_layout_enabled_load_with_it_on() {
+        #[derive(Serialize)]
+        struct OlderSettings {
+            track_handedness: TrackHandedness,
+            line_sort_mode: LineSortMode,
+            default_node_distance_grid_squares: f64,
+            #[serde(with = "crate::models::line::duration_serde")]
+            minimum_separation: Duration,
+            #[serde(with = "crate::models::line::duration_serde")]
+            station_margin: Duration,
+            ignore_same_direction_platform_conflicts: bool,
+        }
+        let older = OlderSettings {
+            track_handedness: TrackHandedness::default(),
+            line_sort_mode: LineSortMode::default(),
+            default_node_distance_grid_squares: 4.0,
+            minimum_separation: Duration::seconds(45),
+            station_margin: Duration::seconds(20),
+            ignore_same_direction_platform_conflicts: true,
+        };
+        let bytes = rmp_serde::to_vec(&older).expect("encode");
+        let settings: ProjectSettings = rmp_serde::from_slice(&bytes).expect("decode");
+        assert!(settings.auto_layout_enabled);
+        assert!(settings.ignore_same_direction_platform_conflicts);
+        assert!(ProjectSettings::default().auto_layout_enabled);
+    }
 
     #[test]
     fn test_project_empty() {

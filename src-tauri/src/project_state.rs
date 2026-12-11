@@ -16,8 +16,8 @@ use railgraph_core::models::{
     UndoManager, ViewportState, WindowLayout,
 };
 use railgraph_core::ops::{
-    self, ApplyCtx, FieldSet, GenerationsDelta, IdGenerations, ObjectId, Op, OpError, OpOutcome,
-    ProjectData, ProjectField, Source,
+    self, run_commit_hooks, ApplyCtx, FieldSet, GenerationsDelta, IdGenerations, ObjectId, Op,
+    OpError, OpOutcome, ProjectData, ProjectField, Source, Topology,
 };
 use serde::Serialize;
 
@@ -58,12 +58,25 @@ pub struct ProjectChanged {
     pub touched: Vec<String>,
 }
 
-/// Result of a successful commit: the project's rev after it and the ids of
-/// objects it created.
+/// Result of a successful commit: the project's rev after it, the ids of
+/// objects it created and of objects it changed, under the generations after
+/// the commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CommitResult {
     pub rev: u64,
     pub created: Vec<ObjectId>,
+    pub touched: Vec<ObjectId>,
+}
+
+impl CommitResult {
+    /// A commit that changed nothing.
+    fn unchanged(rev: u64) -> Self {
+        Self {
+            rev,
+            created: Vec::new(),
+            touched: Vec::new(),
+        }
+    }
 }
 
 /// A read-only view of the state, held under the lock.
@@ -240,9 +253,10 @@ fn legacy_label(field: ProjectField) -> &'static str {
     }
 }
 
-/// Apply `ops` in order, resolving graph ids against `generations`, and fold
-/// their outcomes. Stops at the first error, leaving `project` partly
-/// changed; callers restore or discard it.
+/// Apply `ops` in order, resolving graph ids against `generations`, fold
+/// their outcomes, then run the commit hooks (topology relayout and view
+/// regeneration) so their changes join the same commit. Stops at the first
+/// error, leaving `project` partly changed; callers restore or discard it.
 ///
 /// # Errors
 /// The first op error.
@@ -252,10 +266,12 @@ pub fn apply_all(
     ops: &[Op],
 ) -> Result<OpOutcome, OpError> {
     let ctx = ApplyCtx { generations };
+    let topology = Topology::of(&project.graph);
     let mut outcome = OpOutcome::default();
     for op in ops {
         outcome.merge(ops::apply(project, op, &ctx)?);
     }
+    outcome.changed |= run_commit_hooks(project, topology);
     Ok(outcome)
 }
 
@@ -355,12 +371,22 @@ impl ProjectState {
         };
         let before = before.only(outcome.changed);
         let graph_generations = before.graph.as_ref().map(|_| inner.generations.clone());
-        let generations_delta = before
-            .graph
-            .as_ref()
-            .map_or_else(GenerationsDelta::default, |old| {
-                inner.generations.observe_commit(old, &inner.project.graph)
-            });
+        let generations_delta =
+            before
+                .graph
+                .as_ref()
+                .map_or_else(GenerationsDelta::default, |old| {
+                    inner
+                        .generations
+                        .observe_commit(old, &inner.project.graph, &outcome.renamed)
+                });
+        let current = |ids: Vec<ObjectId>| -> Vec<ObjectId> {
+            ids.into_iter()
+                .map(|id| inner.generations.current(id))
+                .collect()
+        };
+        let created = current(outcome.created);
+        let touched = current(outcome.touched);
         if outcome.undoable {
             let entry =
                 UndoEntry::new(label.to_string(), source.clone(), before, graph_generations);
@@ -375,12 +401,13 @@ impl ProjectState {
             label: label.to_string(),
             fields,
             generations_delta,
-            touched: outcome.touched.iter().map(ToString::to_string).collect(),
+            touched: touched.iter().map(ToString::to_string).collect(),
         });
         self.saver.queue(&inner.project);
         Ok(CommitResult {
             rev: inner.rev,
-            created: outcome.created,
+            created,
+            touched,
         })
     }
 
@@ -406,10 +433,7 @@ impl ProjectState {
             }
         };
         if outcome.changed.is_empty() {
-            return Ok(CommitResult {
-                rev: inner.rev,
-                created: outcome.created,
-            });
+            return Ok(CommitResult::unchanged(inner.rev));
         }
         self.finish(inner, source, label, ChangeKind::Op, before, outcome)
             .map_err(OpError::Internal)
@@ -456,18 +480,18 @@ impl ProjectState {
                 let inner = self.lock();
                 (inner.rev, inner.project.clone(), inner.generations.clone())
             };
-            let outcome = apply(&mut working, &ApplyCtx {
-                generations: &generations,
-            })?;
+            let outcome = apply(
+                &mut working,
+                &ApplyCtx {
+                    generations: &generations,
+                },
+            )?;
             let mut inner = self.lock();
             if inner.rev != start_rev {
                 continue;
             }
             if outcome.changed.is_empty() {
-                return Ok(CommitResult {
-                    rev: inner.rev,
-                    created: outcome.created,
-                });
+                return Ok(CommitResult::unchanged(inner.rev));
             }
             let before = ProjectData::capture(&inner.project, outcome.changed);
             ProjectData::capture(&working, outcome.changed).restore_into(&mut inner.project);
@@ -481,7 +505,8 @@ impl ProjectState {
     /// Legacy whole-field write from a window. Undoable except for the legend;
     /// writes from one source within the coalesce window join one undo entry
     /// whatever the field, so a graph write and a lines write for one action
-    /// undo together.
+    /// undo together. A graph write runs the commit hooks; when they change
+    /// anything the event is kind `op`, so the writing window applies it too.
     ///
     /// # Errors
     /// When the bytes do not decode as the field.
@@ -493,23 +518,33 @@ impl ProjectState {
     ) -> Result<u64, String> {
         let value = FieldValue::decode(field, bytes)?;
         let mut inner = self.lock();
-        let before = ProjectData::capture(&inner.project, field.flag());
+        let hooked = field == ProjectField::Graph;
+        let captured = if hooked {
+            FieldSet::GRAPH | FieldSet::VIEWS
+        } else {
+            field.flag()
+        };
+        let before = ProjectData::capture(&inner.project, captured);
+        let topology = Topology::of(&inner.project.graph);
         value.write_into(&mut inner.project);
+        let hook_changes = if hooked {
+            run_commit_hooks(&mut inner.project, topology)
+        } else {
+            FieldSet::empty()
+        };
         let outcome = OpOutcome {
             undoable: field != ProjectField::Legend,
             coalesce_key: Some(format!("{LEGACY_KEY_PREFIX}{source}")),
-            ..OpOutcome::changed(field.flag())
+            ..OpOutcome::changed(field.flag() | hook_changes)
+        };
+        let kind = if hook_changes.is_empty() {
+            ChangeKind::FieldWrite
+        } else {
+            ChangeKind::Op
         };
         let label = legacy_label(field);
-        self.finish(
-            &mut inner,
-            source,
-            label,
-            ChangeKind::FieldWrite,
-            before,
-            outcome,
-        )
-        .map(|result| result.rev)
+        self.finish(&mut inner, source, label, kind, before, outcome)
+            .map(|result| result.rev)
     }
 
     /// Undo the newest entry. Returns its label, or `None` when there is
@@ -731,8 +766,8 @@ pub(crate) mod tests {
         let (state, _events) = state_with_events(Project::empty());
         let ops = [
             margin(45),
-            Op::Infra(railgraph_core::ops::InfraOp::DeleteStation {
-                node: ObjectId::Node(0, 0),
+            Op::Folder(railgraph_core::ops::FolderOp::DeleteFolder {
+                folder: ObjectId::Folder(uuid::Uuid::nil()),
             }),
         ];
         let error = state
@@ -1035,8 +1070,12 @@ pub(crate) mod tests {
             line,
             field: LineField::Name("R10 Vossebanen".to_string()),
         });
-        state.commit(&agent, "agent: shift R10", &[shift]).expect("shift");
-        state.commit(&window(), "Rename line", &[rename]).expect("rename");
+        state
+            .commit(&agent, "agent: shift R10", &[shift])
+            .expect("shift");
+        state
+            .commit(&window(), "Rename line", &[rename])
+            .expect("rename");
         let shifted = first_departure + chrono::Duration::seconds(240);
         let read = |state: &ProjectState| {
             state.read(|view| {
@@ -1046,7 +1085,10 @@ pub(crate) mod tests {
         };
         assert_eq!(read(&state), ("R10 Vossebanen".to_string(), shifted));
 
-        assert_eq!(state.undo(&window()).expect("undo").as_deref(), Some("Rename line"));
+        assert_eq!(
+            state.undo(&window()).expect("undo").as_deref(),
+            Some("Rename line")
+        );
         assert_eq!(read(&state), ("R10".to_string(), shifted));
         assert_eq!(
             state.undo(&window()).expect("undo").as_deref(),
@@ -1070,8 +1112,235 @@ pub(crate) mod tests {
                 line,
                 field: LineField::Name(name.to_string()),
             });
-            state.commit(&agent, "agent: rename", &[op]).expect("rename");
+            state
+                .commit(&agent, "agent: rename", &[op])
+                .expect("rename");
         }
         state.read(|view| assert_eq!(view.undo.undo_entries().count(), 2));
+    }
+
+    /// Bergen - Arna - Voss, positioned, with a "Main Line" view over it.
+    fn positioned_corridor() -> Project {
+        let mut project = Project::empty();
+        let names = ["Bergen", "Arna", "Voss"];
+        let nodes: Vec<_> = names
+            .iter()
+            .map(|name| project.graph.add_or_get_station((*name).to_string()))
+            .collect();
+        for (step, node) in nodes.iter().enumerate() {
+            let x = f64::from(u32::try_from(step).expect("small")) * 90.0;
+            project.graph.set_station_position(*node, (x, 0.0));
+        }
+        project
+            .graph
+            .add_track(nodes[0], nodes[1], single_track(), Some(8.0));
+        project
+            .graph
+            .add_track(nodes[1], nodes[2], single_track(), Some(60.0));
+        project.views = vec![railgraph_core::models::GraphView::default_main_line(
+            &project.graph,
+        )];
+        project
+    }
+
+    fn node_id(state: &ProjectState, name: &str) -> ObjectId {
+        state.read(|view| {
+            let index = view.project.graph.get_station_index(name).expect("station");
+            view.generations.node_id(index)
+        })
+    }
+
+    fn add_station(name: &str, connect_to: Option<ObjectId>) -> Op {
+        Op::Infra(railgraph_core::ops::InfraOp::AddStation {
+            name: name.to_string(),
+            passing_loop: false,
+            platforms: Vec::new(),
+            position: None,
+            connect_to,
+            split_edge: None,
+        })
+    }
+
+    #[test]
+    fn commit_hooks_join_the_commit_and_undo_with_it() {
+        let project = positioned_corridor();
+        let main_line_before = project.views[0].clone();
+        let (state, events) = state_with_events(project);
+        let voss = node_id(&state, "Voss");
+        // Myrdal extends the main line; Finse has no position or neighbour.
+        let ops = [
+            add_station("Myrdal", Some(voss)),
+            add_station("Finse", None),
+        ];
+        let result = state
+            .commit(&window(), "Add stations", &ops)
+            .expect("commit");
+        assert_eq!(result.rev, 1);
+
+        let event = events.recv_timeout(EVENT_TIMEOUT).expect("event");
+        assert_eq!(event.rev, 1);
+        assert!(event.fields.contains_key("graph"));
+        assert!(
+            event.fields.contains_key("views"),
+            "fields: {:?}",
+            event.fields.keys()
+        );
+        assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
+        state.read(|view| {
+            let graph = &view.project.graph;
+            let finse = graph.get_station_index("Finse").expect("finse");
+            assert!(
+                graph.get_station_position(finse).is_some(),
+                "relayout placed Finse"
+            );
+            assert_ne!(
+                view.project.views[0], main_line_before,
+                "main line regenerated"
+            );
+            assert_eq!(view.undo.undo_entries().count(), 1);
+        });
+
+        state.undo(&window()).expect("undo");
+        state.read(|view| {
+            assert_eq!(view.project.graph.graph.node_count(), 3);
+            assert_eq!(view.project.views[0], main_line_before);
+            assert!(!view.undo.can_undo());
+        });
+    }
+
+    #[test]
+    fn hooks_leave_positioned_graphs_and_views_alone_without_topology_changes() {
+        let project = positioned_corridor();
+        let views_before = project.views.clone();
+        let (state, events) = state_with_events(project);
+        let arna = node_id(&state, "Arna");
+        let rename = Op::Infra(railgraph_core::ops::InfraOp::EditStation {
+            node: arna,
+            field: railgraph_core::ops::StationField::Name("Arna stasjon".to_string()),
+        });
+        state
+            .commit(&window(), "Rename station", &[rename])
+            .expect("rename");
+        let event = events.recv_timeout(EVENT_TIMEOUT).expect("event");
+        assert_eq!(event.fields.keys().collect::<Vec<_>>(), vec!["graph"]);
+        state.read(|view| assert_eq!(view.project.views, views_before));
+    }
+
+    #[test]
+    fn legacy_graph_writes_run_hooks_and_reach_the_writing_window() {
+        let project = positioned_corridor();
+        let mut graph = project.graph.clone();
+        let (state, events) = state_with_events(project);
+        graph.add_or_get_station("Finse".to_string());
+        state
+            .write_field(&window(), ProjectField::Graph, &graph_bytes(&graph))
+            .expect("write");
+        let event = events.recv_timeout(EVENT_TIMEOUT).expect("event");
+        assert_eq!(event.kind, ChangeKind::Op, "hook changes reach the writer");
+        state.read(|view| {
+            let finse = view
+                .project
+                .graph
+                .get_station_index("Finse")
+                .expect("finse");
+            assert!(view.project.graph.get_station_position(finse).is_some());
+        });
+
+        // A write that leaves the topology alone stays a field write.
+        let moved = state.read(|view| view.project.graph.clone());
+        state
+            .write_field(&window(), ProjectField::Graph, &graph_bytes(&moved))
+            .expect("write");
+        let event = events.recv_timeout(EVENT_TIMEOUT).expect("event");
+        assert_eq!(event.kind, ChangeKind::FieldWrite);
+    }
+
+    /// An editor opened on a station keeps its id. After the agent deletes
+    /// the station (and adds another into the freed slot), the editor's save
+    /// is rejected as stale instead of editing the new station.
+    #[test]
+    fn editor_save_with_a_stale_station_id_is_rejected() {
+        let (state, _events) = state_with_events(positioned_corridor());
+        let editor_id = node_id(&state, "Arna");
+        let agent = Source::Agent("claude-code".to_string());
+        let delete = Op::Infra(railgraph_core::ops::InfraOp::DeleteStation { node: editor_id });
+        state
+            .commit(&agent, "agent: delete Arna", &[delete])
+            .expect("delete");
+        let added = state
+            .commit(&agent, "agent: add Dale", &[add_station("Dale", None)])
+            .expect("add");
+        let ObjectId::Node(dale_index, _) = added.created[0] else {
+            panic!("created station id");
+        };
+        let ObjectId::Node(editor_index, _) = editor_id else {
+            panic!("node id");
+        };
+        assert_eq!(dale_index, editor_index, "Dale reuses Arna's slot");
+
+        let save = Op::Infra(railgraph_core::ops::InfraOp::EditStation {
+            node: editor_id,
+            field: railgraph_core::ops::StationField::Name("Arna stasjon".to_string()),
+        });
+        let error = state
+            .commit(&window(), "Edit station", &[save])
+            .expect_err("stale");
+        assert!(matches!(error, OpError::StaleId(_)), "got {error:?}");
+        state.read(|view| {
+            assert!(view.project.graph.get_station_index("Dale").is_some());
+            assert!(view
+                .project
+                .graph
+                .get_station_index("Arna stasjon")
+                .is_none());
+        });
+        // The created id carries the generation after the commit.
+        state.read(|view| {
+            let dale = view.project.graph.get_station_index("Dale").expect("dale");
+            assert_eq!(added.created[0], view.generations.node_id(dale));
+        });
+    }
+
+    #[test]
+    fn renaming_a_station_keeps_its_id() {
+        let (state, events) = state_with_events(positioned_corridor());
+        let arna = node_id(&state, "Arna");
+        for name in ["Arna stasjon", "Arna"] {
+            let rename = Op::Infra(railgraph_core::ops::InfraOp::EditStation {
+                node: arna,
+                field: railgraph_core::ops::StationField::Name(name.to_string()),
+            });
+            state
+                .commit(&window(), "Rename station", &[rename])
+                .expect("rename");
+            let event = events.recv_timeout(EVENT_TIMEOUT).expect("event");
+            assert!(event.generations_delta.is_empty());
+        }
+        assert_eq!(node_id(&state, "Arna"), arna);
+    }
+
+    #[test]
+    fn auto_layout_runs_on_a_clone_as_one_commit() {
+        let mut project = positioned_corridor();
+        let finse = project.graph.add_or_get_station("Finse".to_string());
+        let (state, _events) = state_with_events(project);
+        let ops = vec![
+            Op::Layout(railgraph_core::ops::LayoutOp::SetAutoLayoutEnabled { enabled: true }),
+            Op::Layout(railgraph_core::ops::LayoutOp::AutoLayout {
+                scope: railgraph_core::ops::LayoutScope::All,
+            }),
+        ];
+        assert!(ops.iter().any(is_heavy));
+        let result = tauri::async_runtime::block_on(Arc::clone(&state).commit_ops(
+            window(),
+            "Auto layout".to_string(),
+            ops,
+        ))
+        .expect("layout");
+        assert_eq!(result.rev, 1);
+        state.read(|view| {
+            assert!(view.project.graph.get_station_position(finse).is_some());
+            assert_eq!(view.undo.undo_entries().count(), 1);
+        });
     }
 }

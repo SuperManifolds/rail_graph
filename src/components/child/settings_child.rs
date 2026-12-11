@@ -261,6 +261,7 @@ pub fn SettingsChild(init: SettingsInit, session: String) -> impl IntoView {
             station_margin: current.station_margin,
             ignore_same_direction_platform_conflicts: current
                 .ignore_same_direction_platform_conflicts,
+            auto_layout_enabled: current.auto_layout_enabled,
         });
     };
 
@@ -275,6 +276,7 @@ pub fn SettingsChild(init: SettingsInit, session: String) -> impl IntoView {
             station_margin: current.station_margin,
             ignore_same_direction_platform_conflicts: current
                 .ignore_same_direction_platform_conflicts,
+            auto_layout_enabled: current.auto_layout_enabled,
         });
     };
 
@@ -288,6 +290,7 @@ pub fn SettingsChild(init: SettingsInit, session: String) -> impl IntoView {
             station_margin: current.station_margin,
             ignore_same_direction_platform_conflicts: current
                 .ignore_same_direction_platform_conflicts,
+            auto_layout_enabled: current.auto_layout_enabled,
         });
     };
 
@@ -301,6 +304,7 @@ pub fn SettingsChild(init: SettingsInit, session: String) -> impl IntoView {
             station_margin: duration,
             ignore_same_direction_platform_conflicts: current
                 .ignore_same_direction_platform_conflicts,
+            auto_layout_enabled: current.auto_layout_enabled,
         });
     };
 
@@ -313,6 +317,7 @@ pub fn SettingsChild(init: SettingsInit, session: String) -> impl IntoView {
             minimum_separation: current.minimum_separation,
             station_margin: current.station_margin,
             ignore_same_direction_platform_conflicts: checked,
+            auto_layout_enabled: current.auto_layout_enabled,
         });
     };
 
