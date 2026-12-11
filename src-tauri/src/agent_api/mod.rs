@@ -244,7 +244,7 @@ pub fn agent_api_mcp_command(app: AppHandle) -> Result<String, String> {
     let token = stored_token(&app)?;
     let url = endpoint_url(stored_port(&app));
     Ok(format!(
-        "claude mcp add --transport http {MCP_SERVER_NAME} {url} --header \"Authorization: Bearer {token}\""
+        "claude mcp add --scope user --transport http {MCP_SERVER_NAME} {url} --header \"Authorization: Bearer {token}\""
     ))
 }
 
