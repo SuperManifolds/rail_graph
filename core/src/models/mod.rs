@@ -24,7 +24,7 @@ pub use project::{Project, ProjectMetadata, Legend, SpacingMode, ProjectSettings
 pub use railway_graph::{RailwayGraph, Stations, Tracks, Routes, Junctions};
 pub use station::{StationNode, Platform, LabelPosition};
 pub use track::{TrackSegment, Track, TrackDirection};
-pub use undo::{UndoManager, UndoSnapshot};
+pub use undo::{Capture, UndoEntry, UndoManager, UNDO_COALESCE_MS, UNDO_DEPTH};
 pub use user_settings::UserSettings;
 pub use view::{GraphView, ViewportState};
 

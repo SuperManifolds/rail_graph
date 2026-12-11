@@ -1,3 +1,4 @@
+use crate::state_sync::LegacyWrite;
 use leptos::{component, view, IntoView, ReadSignal, WriteSignal, Callback, SignalGet, SignalSet, SignalWith, Callable, use_context, create_signal, Signal};
 use petgraph::stable_graph::NodeIndex;
 use crate::models::{RailwayGraph, Line, Stations, ProjectSettings, UserSettings};
@@ -8,9 +9,9 @@ const SELECTION_PADDING: f64 = 20.0;
 pub fn delete_selected_stations(
     selected_stations: ReadSignal<Vec<NodeIndex>>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     set_selected_stations: WriteSignal<Vec<NodeIndex>>,
 ) {
     let stations = selected_stations.get();
@@ -29,15 +30,15 @@ pub fn delete_selected_stations(
         }
     }
 
-    set_graph.set(current_graph);
-    set_lines.set(current_lines);
+    set_graph.legacy_set_graph(current_graph);
+    set_lines.legacy_set_lines(current_lines);
     set_selected_stations.set(Vec::new());
 }
 
 pub fn add_platform_to_selected(
     selected_stations: ReadSignal<Vec<NodeIndex>>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
 ) {
     let stations = selected_stations.get();
     if stations.is_empty() {
@@ -57,13 +58,13 @@ pub fn add_platform_to_selected(
         }
     }
 
-    set_graph.set(current_graph);
+    set_graph.legacy_set_graph(current_graph);
 }
 
 pub fn remove_platform_from_selected(
     selected_stations: ReadSignal<Vec<NodeIndex>>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
 ) {
     let stations = selected_stations.get();
     if stations.is_empty() {
@@ -82,7 +83,7 @@ pub fn remove_platform_from_selected(
         }
     }
 
-    set_graph.set(current_graph);
+    set_graph.legacy_set_graph(current_graph);
 }
 
 fn add_track_to_edge(
@@ -109,9 +110,9 @@ fn add_track_to_edge(
 pub fn add_tracks_between_selected(
     selected_stations: ReadSignal<Vec<NodeIndex>>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     settings: ReadSignal<ProjectSettings>,
 ) {
     let stations = selected_stations.get();
@@ -135,8 +136,8 @@ pub fn add_tracks_between_selected(
         }
     }
 
-    set_graph.set(current_graph);
-    set_lines.set(current_lines);
+    set_graph.legacy_set_graph(current_graph);
+    set_lines.legacy_set_lines(current_lines);
 }
 
 fn remove_last_track_from_edge(
@@ -165,9 +166,9 @@ fn remove_last_track_from_edge(
 pub fn remove_tracks_between_selected(
     selected_stations: ReadSignal<Vec<NodeIndex>>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     settings: ReadSignal<ProjectSettings>,
 ) {
     let stations = selected_stations.get();
@@ -191,8 +192,8 @@ pub fn remove_tracks_between_selected(
         }
     }
 
-    set_graph.set(current_graph);
-    set_lines.set(current_lines);
+    set_graph.legacy_set_graph(current_graph);
+    set_lines.legacy_set_lines(current_lines);
 }
 
 /// Recalculate selection bounds based on current station positions
@@ -241,7 +242,7 @@ pub fn update_selection_bounds(
 pub fn align_selected_stations(
     selected_stations: ReadSignal<Vec<NodeIndex>>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     set_selection_bounds: WriteSignal<Option<(f64, f64, f64, f64)>>,
     settings: ReadSignal<crate::models::ProjectSettings>,
 ) {
@@ -404,7 +405,7 @@ pub fn align_selected_stations(
         }
     }
 
-    set_graph.set(current_graph.clone());
+    set_graph.legacy_set_graph(current_graph.clone());
 
     // Recalculate bounds after alignment
     update_selection_bounds(&current_graph, &stations, set_selection_bounds);
@@ -418,7 +419,7 @@ pub fn adjust_station_spacing(
     selected_stations: ReadSignal<Vec<NodeIndex>>,
     anchor_station: ReadSignal<Option<NodeIndex>>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     set_selection_bounds: WriteSignal<Option<(f64, f64, f64, f64)>>,
     delta_grid_squares: f64,
 ) {
@@ -571,7 +572,7 @@ pub fn adjust_station_spacing(
         }
     }
 
-    set_graph.set(current_graph.clone());
+    set_graph.legacy_set_graph(current_graph.clone());
     update_selection_bounds(&current_graph, &stations, set_selection_bounds);
 }
 
@@ -580,7 +581,7 @@ pub fn increase_station_spacing(
     selected_stations: ReadSignal<Vec<NodeIndex>>,
     anchor_station: ReadSignal<Option<NodeIndex>>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     set_selection_bounds: WriteSignal<Option<(f64, f64, f64, f64)>>,
 ) {
     adjust_station_spacing(selected_stations, anchor_station, graph, set_graph, set_selection_bounds, 1.0);
@@ -591,7 +592,7 @@ pub fn decrease_station_spacing(
     selected_stations: ReadSignal<Vec<NodeIndex>>,
     anchor_station: ReadSignal<Option<NodeIndex>>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     set_selection_bounds: WriteSignal<Option<(f64, f64, f64, f64)>>,
 ) {
     adjust_station_spacing(selected_stations, anchor_station, graph, set_graph, set_selection_bounds, -1.0);
@@ -817,7 +818,7 @@ pub fn rotate_selected_stations_clockwise(
     selected_stations: ReadSignal<Vec<NodeIndex>>,
     anchor_station: ReadSignal<Option<NodeIndex>>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     set_selection_bounds: WriteSignal<Option<(f64, f64, f64, f64)>>,
 ) {
     let stations = selected_stations.get();
@@ -828,7 +829,7 @@ pub fn rotate_selected_stations_clockwise(
     // Recalculate bounds after rotation
     update_selection_bounds(&current_graph, &stations, set_selection_bounds);
 
-    set_graph.set(current_graph);
+    set_graph.legacy_set_graph(current_graph);
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -836,7 +837,7 @@ pub fn rotate_selected_stations_counterclockwise(
     selected_stations: ReadSignal<Vec<NodeIndex>>,
     anchor_station: ReadSignal<Option<NodeIndex>>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     set_selection_bounds: WriteSignal<Option<(f64, f64, f64, f64)>>,
 ) {
     let stations = selected_stations.get();
@@ -847,13 +848,13 @@ pub fn rotate_selected_stations_counterclockwise(
     // Recalculate bounds after rotation
     update_selection_bounds(&current_graph, &stations, set_selection_bounds);
 
-    set_graph.set(current_graph);
+    set_graph.legacy_set_graph(current_graph);
 }
 
 pub fn set_label_position_for_selected(
     selected_nodes: ReadSignal<Vec<NodeIndex>>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     label_position: Option<crate::models::LabelPosition>,
     topology_cache: leptos::StoredValue<std::cell::RefCell<crate::components::infrastructure_canvas::renderer::TopologyCache>>,
 ) {
@@ -887,7 +888,7 @@ pub fn set_label_position_for_selected(
         }
     });
 
-    set_graph.set(current_graph);
+    set_graph.legacy_set_graph(current_graph);
 }
 
 #[component]

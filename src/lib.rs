@@ -13,6 +13,7 @@ pub mod user_settings_ext;
 pub mod time_ext;
 
 pub mod tauri_bridge;
+pub mod state_sync;
 pub mod window_protocol;
 pub mod sync;
 

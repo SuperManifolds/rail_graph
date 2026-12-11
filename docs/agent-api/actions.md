@@ -1,0 +1,199 @@
+# Agent API action catalogue
+
+Every user action in Rail Graph, with the agent-side target that covers it. The rows come from the action inventory (`thoughts/plans/agent-mcp-api/action-inventory.md`), which gives the source location of each action.
+
+Target forms:
+- `<Group>Op::<Variant>`: a data op in `core/src/ops/`, applied through `project_state::commit`. `A + B` means one batch with both ops.
+- `UiAction::<Variant>`: a view or app action forwarded to a window (`core/src/ui_actions.rs`).
+- `hook:<name>`: an automatic effect that runs as a commit hook.
+- `tool:<name>`: a read-only or history tool with no op of its own.
+- `limit: <reason>`: not exposed to the agent, with the reason.
+
+Op variants that are not built yet return `OpError::NotYetImplemented`. The parity test rejects any that remain.
+
+| id | action | kind | target |
+|---|---|---|---|
+| PM1 | Open Projects window (button / `manage_projects` Cmd/Ctrl+Shift+M) | app/window | UiAction::OpenProjectManager |
+| PM2 | List saved projects (on open) | view-only (read) | tool:list_projects |
+| PM3 | New project (name dialog → Create) | data-changing (replaces project) | ProjectOp::New |
+| PM4 | Load project (row folder icon; disabled for active) | data-changing (replaces project) | ProjectOp::Load |
+| PM5 | Save As (copy current project under new name + new id, then switch to it) | data-changing | ProjectOp::SaveAs |
+| PM6 | Duplicate a saved project | app/window (file-level, current project untouched) | ProjectOp::Duplicate |
+| PM7 | Import `.rgproject` file into library | app/window (file-level) | ProjectOp::ImportProjectFile |
+| PM8 | Delete project (confirm dialog; disabled for active) | destructive, app/window (file) | ProjectOp::DeleteProject |
+| EX1 | Export a saved project as `.rgproject` download | app/window (no state change) | ProjectOp::ExportProjectFile |
+| I1 | Open Add Station window (toolbar / `add_station` Cmd/Ctrl+Shift+S) | view-only | UiAction::OpenAddStation |
+| I2 | While Add Station open: click canvas/track to set placement point/segment | view-only | UiAction::SetStationPlacement |
+| I3 | Right-click placement preview to clear it | view-only | UiAction::ClearStationPlacement |
+| I4 | Add single station (name, passing loop, platforms, optional connect-to) | data-changing (graph, maybe lines) | InfraOp::AddStation |
+| I5 | Add stations in batch (quick-entry rows: name, distance, passing loop; shared platforms and tracks; connect-to) | data-changing (graph) | InfraOp::AddStationsBatch |
+| I6 | Toggle Add Track mode (`add_track` Cmd/Ctrl+Shift+T) | view-only | UiAction::SetEditMode |
+| I7 | Add Track: click station A then station B | data-changing (graph) | InfraOp::AddTrack |
+| I8 | Add Track: click a track segment (inserts junction at midpoint, splits edge, connects selected node) | data-changing (graph + lines) | InfraOp::InsertJunctionOnEdge + InfraOp::AddTrack |
+| I9 | Toggle Add Junction mode (`add_junction` Cmd/Ctrl+Shift+J) | view-only | UiAction::SetEditMode |
+| I10 | Insert junction on clicked track (opens junction editor) | data-changing (graph + lines) | InfraOp::InsertJunctionOnEdge |
+| I11 | Open station/junction editor (double-click or right-click node/label) | view-only | UiAction::OpenNodeEditor |
+| I12 | Open track editor (double-click or right-click track, only in EditMode::None) | view-only | UiAction::OpenTrackEditor |
+| I13 | Save station: name, passing loop, platforms (add/rename/remove in `src/components/platform_editor.rs:55,68,83`) | data-changing (graph) | InfraOp::EditStation |
+| I14 | Station editor: set default arrival/departure platform per connected track | data-changing (graph), applied on Save | InfraOp::SetTrackDefaultPlatform |
+| I15 | Station editor: add connection to another station | data-changing (graph), applied on Save | InfraOp::AddTrack |
+| I16 | Delete station (editor Delete → confirmation with affected lines and bypass info) | destructive (graph + lines) | InfraOp::DeleteStation |
+| I17 | Save track: track count, per-track direction (`src/components/track_editor.rs:34,58,71`), distance (`edit_track_child.rs:120`) | data-changing (graph + lines) | InfraOp::EditTrack |
+| I18 | Delete track (no confirmation) | destructive (graph + lines) | InfraOp::DeleteTrack |
+| I19 | Save junction: name, routing rules (toggle allowed/forbidden per from→to pair, `src/components/routing_rule_editor.rs:108`) | data-changing (graph) | InfraOp::EditJunction |
+| I20 | Delete junction (no confirmation) | destructive (graph + lines) | InfraOp::DeleteJunction |
+| I21 | Select nodes: click to toggle, drag box-select, click empty to clear | view-only | UiAction::SelectNodes |
+| I22 | Add platform to each selected station (toolbar / `multi_select_add_platform`, unbound by default) | data-changing (graph) | InfraOp::AddPlatformToNodes |
+| I23 | Remove last platform from each selected station (keeps ≥1) | data-changing (graph) | InfraOp::RemovePlatformFromNodes |
+| I24 | Add one track to every existing edge between selected stations | data-changing (graph + lines) | InfraOp::AddTrackBetween |
+| I25 | Remove one track from every edge between selected stations (keeps ≥1) | data-changing (graph + lines) | InfraOp::RemoveTrackBetween |
+| I26 | Delete selected stations (toolbar / `multi_select_delete` Backspace → confirm) | destructive (graph + lines) | InfraOp::DeleteNodes |
+| L1 | Toggle Auto Layout. Turning it on relayouts the whole graph | data-changing (graph positions) | LayoutOp::SetAutoLayoutEnabled + LayoutOp::AutoLayout |
+| L2 | Drag a single station (only while its editor is open). Grid snap on release | data-changing (graph) | LayoutOp::SetPositions |
+| L3 | Drag the multi-selection | data-changing (graph) | LayoutOp::SetPositions |
+| L4 | Rotate selection clockwise (`multi_select_rotate_cw` `.`) | data-changing (graph) | LayoutOp::RotateNodes |
+| L5 | Rotate selection counter-clockwise (`,`) | data-changing (graph) | LayoutOp::RotateNodes |
+| L6 | Align selected stations (`/`) | data-changing (graph) | LayoutOp::AlignNodes |
+| L7 | Increase spacing (`]`) | data-changing (graph) | LayoutOp::AdjustSpacing |
+| L8 | Decrease spacing (`[`) | data-changing (graph) | LayoutOp::AdjustSpacing |
+| L9 | Set label position for selected nodes (8 directions or Auto) | data-changing (graph) | LayoutOp::SetLabelPosition |
+| L10 | (automatic) Relayout when topology changes and Auto Layout is on | data-changing (graph) | hook:topology_relayout |
+| L11 | (automatic) MIP layout after a NIMBY import with infrastructure creation | data-changing (graph) | hook:post_import_layout |
+| S1 | Create line (button / `create_line` Cmd/Ctrl+Shift+L). Opens editor with a "Line N" draft. The line is added on the first save | data-changing (lines) | LineOp::CreateLine |
+| S2 | Open line editor (double-click line header or menu "Edit") | view-only | UiAction::OpenLineEditor |
+| S3 | Open line editor on the Schedule tab by double-clicking a train path in a graph view | view-only | UiAction::OpenLineEditor |
+| S4 | Toggle line visibility | data-changing (lines) | LineOp::SetLineVisible |
+| S5 | Duplicate line | data-changing (lines) | LineOp::DuplicateLine |
+| S6 | Delete line (confirm; dialog says "cannot be undone") | destructive (lines) | LineOp::DeleteLine |
+| S7 | Create folder (name + colour; Enter or Create) | data-changing (folders) | FolderOp::CreateFolder |
+| S8 | Edit folder (name, colour) | data-changing (folders) | FolderOp::EditFolder |
+| S9 | Delete folder (confirm; child lines and subfolders move to parent) | destructive (folders + lines) | FolderOp::DeleteFolder |
+| S10 | Collapse/expand folder (persisted in `LineFolder.collapsed`) | data-changing (folders) | FolderOp::SetFolderCollapsed |
+| S11 | Set line sort mode: Added Order / Alphabetical / Manual | data-changing (settings) | SettingsOp::SetLineSortMode |
+| S12 | Drag line/folder onto a folder header (move into folder) | data-changing (lines or folders) | FolderOp::MoveItem |
+| S13 | Drag line/folder before/after an item (reorder) | data-changing (lines/folders + settings) | FolderOp::ReorderItem |
+| S14 | Drag line/folder to the empty list area (move to root) | data-changing | FolderOp::MoveItem |
+| S15 | Start dragging a line/folder (switches sort mode to Manual even if the drop is cancelled) | data-changing (settings) | SettingsOp::SetLineSortMode |
+| S16 | (automatic) Assign `sort_index` to every unsorted item when mode becomes Manual | data-changing (lines, folders) | hook:sort_index_init |
+| S17 | Rename line | data-changing (lines) | LineOp::SetLineField |
+| S18 | Set line code | data-changing | LineOp::SetLineField |
+| S19 | Set colour | data-changing | LineOp::SetLineField |
+| S20 | Set thickness | data-changing | LineOp::SetLineField |
+| S21 | Set line style (Solid, …) | data-changing | LineOp::SetLineField |
+| S22 | Set default wait time | data-changing | LineOp::SetLineField |
+| S23 | Toggle "sync routes" (return route mirrors forward) | data-changing | LineOp::SetLineField |
+| S24 | Switch Forward/Return route being edited | view-only (editor UI) | limit: editor display state; route ops take the direction as a parameter |
+| S25 | Toggle time display Δt / Σt | view-only (editor UI) | limit: editor display state; time ops take segment or cumulative times directly |
+| S26 | Empty route: pick first stop | view-only (form state) | limit: form step; LineOp::CreateRouteBetween takes both stops |
+| S27 | Empty route: pick second stop → build initial route | data-changing (lines) | LineOp::CreateRouteBetween |
+| S28 | Empty route: clear first-stop pick | view-only | limit: form step; LineOp::CreateRouteBetween takes both stops |
+| S29 | Extend route: add station at start | data-changing | LineOp::ExtendRoute |
+| S30 | Extend route: add station at end | data-changing | LineOp::ExtendRoute |
+| S31 | Remove first or last stop | data-changing | LineOp::RemoveEndStop |
+| S32 | Set segment travel time (Δt mode) | data-changing | LineOp::SetSegmentDuration |
+| S33 | Set cumulative time at stop (Σt mode) | data-changing | LineOp::SetCumulativeTime |
+| S34 | Set wait time at stop (incl. first stop) | data-changing | LineOp::SetWaitTime |
+| S35 | Choose track on segment (when >1) | data-changing | LineOp::SetTrack |
+| S36 | Choose platform (origin / destination / both) | data-changing | LineOp::SetPlatform |
+| S37 | Toggle turnaround at route end (forward or return) | data-changing | LineOp::SetLineField |
+| S38 | Schedule mode Auto / Manual | data-changing | ScheduleOp::SetScheduleMode |
+| S39 | Auto: train number format | data-changing | ScheduleOp::SetAutoSchedule |
+| S40 | Auto: days of week (per day / "all") | data-changing | ScheduleOp::SetAutoSchedule |
+| S41 | Auto: frequency | data-changing | ScheduleOp::SetAutoSchedule |
+| S42 | Auto: first departure (forward) | data-changing | ScheduleOp::SetAutoSchedule |
+| S43 | Auto: toggle sync departure offsets | data-changing | ScheduleOp::SetAutoSchedule |
+| S44 | Auto: return first departure | data-changing | ScheduleOp::SetAutoSchedule |
+| S45 | Auto: last departure | data-changing | ScheduleOp::SetAutoSchedule |
+| S46 | Auto: return last departure | data-changing | ScheduleOp::SetAutoSchedule |
+| S47 | Manual: add departure (defaults to the forward route's endpoints, all days) | data-changing | ScheduleOp::AddManualDeparture |
+| S48 | Manual: edit departure time | data-changing | ScheduleOp::UpdateManualDeparture |
+| S49 | Manual: from station | data-changing | ScheduleOp::UpdateManualDeparture |
+| S50 | Manual: to station | data-changing | ScheduleOp::UpdateManualDeparture |
+| S51 | Manual: days of week | data-changing | ScheduleOp::UpdateManualDeparture |
+| S52 | Manual: train number | data-changing | ScheduleOp::UpdateManualDeparture |
+| S53 | Manual: repeat interval | data-changing | ScheduleOp::UpdateManualDeparture |
+| S54 | Manual: repeat until | data-changing | ScheduleOp::UpdateManualDeparture |
+| S55 | Manual: remove departure | data-changing (destructive in part) | ScheduleOp::RemoveManualDeparture |
+| M1 | Open import file picker (button / `import_data` Cmd/Ctrl+Shift+O) | view-only | limit: file picker; the agent passes a path under an owner-listed file root to the ImportOp |
+| M2 | Import JTrainGraph `.fpl`. Immediate, no dialog | data-changing (graph + lines) | ImportOp::ImportJTrainGraph |
+| M3 | Import NIMBY `.json` → open "Import NIMBY Rails Schedules" window | view-only | limit: parse step that opens the selector; ImportOp::ImportNimby parses the file itself |
+| M4 | NIMBY: Create infrastructure vs Use existing | form | limit: form field; a parameter of ImportOp::ImportNimby |
+| M5 | NIMBY: "update existing lines" (only shown with Use existing) | form | limit: form field; a parameter of ImportOp::ImportNimby |
+| M6 | NIMBY: select all lines | form | limit: form field; a parameter of ImportOp::ImportNimby |
+| M7 | NIMBY: select none | form | limit: form field; a parameter of ImportOp::ImportNimby |
+| M8 | NIMBY: toggle one line | form | limit: form field; a parameter of ImportOp::ImportNimby |
+| M9 | NIMBY: Import (disabled until ≥1 line selected) | data-changing (graph + lines) | ImportOp::ImportNimby |
+| M10 | NIMBY: Cancel | view-only | limit: cancels a form; no state change |
+| M11 | Import CSV (any other extension) → open "CSV Column Mapping" window | view-only | tool:analyze_csv |
+| M12 | CSV: pattern repeat (grouped multi-line format) | form | limit: form field; a parameter of ImportOp::ImportCsv |
+| M13 | CSV: "use existing infrastructure only" | form | limit: form field; a parameter of ImportOp::ImportCsv |
+| M14 | CSV: set column type (Station Name, Platform, Track Distance, Distance Offset, Track Number, Arrival, Departure, Travel Time, Wait Time, Offset, Skip; `csv.rs:8-20`) | form | limit: form field; a parameter of ImportOp::ImportCsv |
+| M15 | CSV: per-group line name | form | limit: form field; a parameter of ImportOp::ImportCsv |
+| M16 | CSV: per-line default wait time | form | limit: form field; a parameter of ImportOp::ImportCsv |
+| M17 | CSV: Import (validates ≥1 Station Name column) | data-changing (graph + lines) | ImportOp::ImportCsv |
+| M18 | CSV: Cancel | view-only | limit: cancels a form; no state change |
+| P1 | Open Settings window (button / `open_settings` Ctrl+,) | view-only | UiAction::OpenSettings |
+| P2 | Track handedness Right/Left | data-changing (settings), live | SettingsOp::SetTrackHandedness |
+| P3 | Default node distance (1-20 grid squares) | data-changing (settings), live | SettingsOp::SetDefaultNodeDistance |
+| P4 | Minimum separation (conflicts) | data-changing (settings), live | SettingsOp::SetMinimumSeparation |
+| P5 | Station crossing margin (conflicts) | data-changing (settings), live | SettingsOp::SetStationMargin |
+| P6 | Ignore same-direction platform conflicts | data-changing (settings), live | SettingsOp::SetIgnoreSameDirectionPlatformConflicts |
+| P7 | Open Display Options popover (graph view) | view-only | UiAction::OpenDisplayOptions |
+| P8 | Legend: show conflict markers | data-changing (legend) | LegendOp::SetShowConflicts |
+| P9 | Legend: block occupancy on hover | data-changing (legend) | LegendOp::SetShowLineBlocks |
+| P10 | Legend: distance-based spacing | data-changing (legend) | LegendOp::SetSpacingMode |
+| P11 | Rebind a shortcut (click, then press keys. Conflicts are rejected and browser-conflict risk is warned) | app/window (user settings) | UiAction::SetShortcut |
+| P12 | Clear a shortcut | app/window | UiAction::ClearShortcut |
+| P13 | Reset a shortcut to default | app/window | UiAction::ResetShortcut |
+| P14 | Reset all shortcuts | app/window | UiAction::ResetAllShortcuts |
+| P15 | Check for updates on launch | app/window | UiAction::SetCheckForUpdates |
+| P16 | Send automatic crash reports (takes effect next launch) | app/window | UiAction::SetCrashReporting |
+| V1 | Switch tab (click) | view-only | UiAction::SwitchTab |
+| V2 | Switch tab by digit 1-0 (no modifiers; indexes `views` order, not the window's tab strip) | view-only | UiAction::SwitchTab |
+| V3 | Add a tab for an existing view / infrastructure ("+" select) | view-only (window layout) | UiAction::AddTab |
+| V4 | Close tab (the view itself is kept) | view-only (window layout) | UiAction::CloseTab |
+| V5 | Reorder tabs by drag within a window | view-only (window layout) | UiAction::ReorderTabs |
+| V6 | Rename view (double-click tab, Enter/blur commits, Esc cancels) | data-changing (views) | ViewOp::RenameView |
+| V7 | Toggle Create View mode (`create_view` Cmd/Ctrl+Shift+N) | view-only | UiAction::SetEditMode |
+| V8 | Add view waypoint (click node on canvas, or dropdown) | view-only (form) | UiAction::AddViewWaypoint |
+| V9 | Remove view waypoint | view-only (form) | UiAction::RemoveViewWaypoint |
+| V10 | Create view from waypoints (name + Create) | data-changing (views) | ViewOp::CreateViewFromWaypoints |
+| V11 | Open line in a new view ("Open in View") | data-changing (views) | ViewOp::OpenLineInView |
+| V12 | Pan: hold Space and drag, or WASD | view-only | UiAction::Pan |
+| V13 | Zoom: mouse wheel or `=`/`-` | view-only | UiAction::Zoom |
+| V14 | Horizontal time scale `]`/`[` (graph); wheel over time header | view-only | UiAction::SetTimeScale |
+| V15 | Reset view `R` | view-only | UiAction::ResetView |
+| V16 | Filter by day (All / Mon…Sun). Also filters journeys and conflicts | view-only | UiAction::SetDayFilter |
+| V17 | Scrub visualisation time (click/drag on graph) | view-only | UiAction::SetVisualizationTime |
+| V18 | Resize station label column (graph view) | view-only (persisted via viewport) | UiAction::SetStationLabelWidth |
+| V19 | Resize sidebar | view-only (persisted via viewport) | UiAction::SetSidebarWidth |
+| V20 | Toggle sidebar | view-only | UiAction::ToggleSidebar |
+| V21 | Infrastructure "Show Lines" toggle (only if localStorage `enable_line_view` is set) | view-only | UiAction::SetShowLines |
+| V22 | Line mode: hide unscheduled | view-only | UiAction::SetHideUnscheduled |
+| V23 | Line mode: line gap width | view-only | UiAction::SetLineGapWidth |
+| V24 | Hover tooltips (conflict, station label, journey block highlight) | view-only (passive) | limit: passive hover; the read tools return the same data |
+| V25 | (automatic) Regenerate "Main Line" view and the edge paths of station-range views when node/edge count changes. Line-sourced views follow their line | data-changing (views) | hook:view_regeneration |
+| C1 | Open conflict list popover | view-only | UiAction::OpenConflictList |
+| C2 | Click a conflict to zoom (×8) and pan the graph to it | view-only | UiAction::GoToConflict |
+| C3 | Scroll to load more conflicts (pages) | view-only | UiAction::LoadMoreConflicts |
+| C4 | (automatic) Detect conflicts after changes to lines, settings, day filter or active tab (300 ms debounce; visible lines only; view edge filter) | none (computed) | tool:get_conflicts |
+| U1 | Undo (`undo`: Cmd+Z on mac, Ctrl+Z elsewhere; shows "Undoing last change" / "Nothing to undo" toast) | data-changing (graph + lines only) | tool:undo |
+| U2 | Redo (`redo`: Cmd+Shift+Z on mac, Ctrl+Y elsewhere) | data-changing (graph + lines only) | tool:redo |
+| U3 | Edit menu Undo/Redo (predefined native items) | app/window | limit: native Edit menu items act on focused text fields, not on project undo |
+| A1 | New main window (Cmd/Ctrl+Shift+N, hard-coded) | app/window | UiAction::NewWindow |
+| A2 | Tear a view tab off into a new window (drag outside, >1 tab) | app/window | UiAction::MoveTabToWindow |
+| A3 | Drag a tab into another RailGraph window | app/window | UiAction::MoveTabToWindow |
+| A4 | (automatic) Restore secondary windows from saved layouts on launch | app/window | limit: automatic on launch; no user action |
+| A5 | Check for Updates… (menu) | app/window | UiAction::CheckForUpdates |
+| A6 | (automatic) Update check on startup (gated by P15) | app/window | limit: automatic on launch; no user action |
+| A7 | Report issue (opens GitHub issues URL) | app/window | UiAction::ReportIssue |
+| A8 | Accept alpha disclaimer (first run) | app/window | limit: first-run alpha disclaimer; the owner accepts it once |
+| A9 | Close changelog popup (auto-opens after a version change) | app/window | limit: changelog popup after an update; the owner closes it |
+| A10 | Menu: About, Services, Hide, Hide Others, Show All, Quit | app/window | limit: OS-standard menu item |
+| A11 | Menu: Window → Minimize, Close Window | app/window | limit: OS-standard menu item |
+| A12 | Menu: Edit → Cut/Copy/Paste/Select All | app/window | limit: OS-standard text editing |
+| A13 | Second app launch focuses the existing main window | app/window | limit: OS single-instance handling |
+| P17 | Agent API toggle (Settings > Application, or the "Agent API" menu checkbox) | app/window | limit: owner-only access control; the agent cannot change its own access |
+| P18 | Agent API port | app/window | limit: owner-only access control; the agent cannot change its own access |
+| P19 | Copy the `claude mcp add` command | app/window | limit: owner-only access control; the command carries the token |
+| P20 | Agent file roots (add or remove a folder) | app/window | limit: owner-only access control; the roots bound the agent's file access |

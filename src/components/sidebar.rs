@@ -1,4 +1,5 @@
-use leptos::{component, view, IntoView, ReadSignal, WriteSignal, create_signal, create_effect, SignalGet, SignalGetUntracked, SignalSet, SignalUpdate, SignalWith, Callable, Fragment, Signal};
+use crate::state_sync::LegacyWrite;
+use leptos::{component, view, IntoView, ReadSignal, WriteSignal, create_signal, create_effect, SignalGet, SignalGetUntracked, SignalSet, SignalWith, Callable, Fragment, Signal};
 use crate::components::line_controls::LineControls;
 use crate::components::line_editor::LineEditor;
 use crate::components::button::Button;
@@ -16,13 +17,13 @@ type ViewFn = Box<dyn Fn() -> Fragment>;
 #[allow(clippy::too_many_lines)]
 pub fn Sidebar(
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     folders: ReadSignal<Vec<LineFolder>>,
-    set_folders: WriteSignal<Vec<LineFolder>>,
+    set_folders: LegacyWrite<Vec<LineFolder>>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     settings: ReadSignal<ProjectSettings>,
-    set_settings: WriteSignal<ProjectSettings>,
+    set_settings: LegacyWrite<ProjectSettings>,
     on_create_view: leptos::Callback<GraphView>,
     on_line_editor_opened: leptos::Callback<uuid::Uuid>,
     on_line_editor_closed: leptos::Callback<uuid::Uuid>,
@@ -185,7 +186,7 @@ pub fn Sidebar(
                 {footer_children.as_ref().map(|f| f())}
                 <Settings
                     settings=leptos::Signal::derive(move || settings.get())
-                    set_settings=move |s| set_settings.set(s)
+                    set_settings=move |s| set_settings.legacy_set_settings(s)
                     on_open_changelog=move || {
                         if let Some(callback) = on_open_changelog {
                             callback.call(());
@@ -227,7 +228,7 @@ pub fn Sidebar(
                 }
                 graph=graph
                 on_save=move |mut new_line: Line| {
-                    set_lines.update(|lines_vec| {
+                    set_lines.legacy_set_lines_with(|lines_vec| {
                         // Check if this is a new line or an existing one
                         if let Some(existing) = lines_vec.iter_mut().find(|l| l.id == new_line.id) {
                             // Update existing line

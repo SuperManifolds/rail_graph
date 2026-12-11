@@ -1,4 +1,5 @@
-use leptos::{component, view, ReadSignal, WriteSignal, IntoView, create_memo, Signal, SignalGet, SignalGetUntracked, SignalUpdate, SignalSet, SignalWith, For, store_value, Callback, Callable};
+use crate::state_sync::LegacyWrite;
+use leptos::{component, view, ReadSignal, WriteSignal, IntoView, create_memo, Signal, SignalGet, SignalGetUntracked, SignalSet, SignalWith, For, store_value, Callback, Callable};
 use crate::models::{Line, LineFolder, RailwayGraph, GraphView, ViewportState, LineSortMode, Routes};
 use crate::components::dropdown_menu::{DropdownMenu, MenuItem};
 use crate::components::line_controls::{handle_drop_into_folder, handle_drop_in_zone};
@@ -265,9 +266,9 @@ pub fn find_item_context(
 pub fn LineControl(
     line_id: uuid::Uuid,
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     graph: ReadSignal<RailwayGraph>,
-    set_settings: WriteSignal<crate::models::ProjectSettings>,
+    set_settings: LegacyWrite<crate::models::ProjectSettings>,
     dragged_item: ReadSignal<Option<DraggedItem>>,
     set_dragged_item: WriteSignal<Option<DraggedItem>>,
     set_drag_over_id: WriteSignal<Option<uuid::Uuid>>,
@@ -306,7 +307,7 @@ pub fn LineControl(
                                 dt.set_effect_allowed("move");
                             }
                             set_dragged_item.set(Some(DraggedItem::Line(line_id)));
-                            set_settings.update(|s| s.line_sort_mode = LineSortMode::Manual);
+                            set_settings.legacy_set_settings_with(|s| s.line_sort_mode = LineSortMode::Manual);
                         }
                         on:dragend=move |_| {
                             set_dragged_item.set(None);
@@ -326,7 +327,7 @@ pub fn LineControl(
                                     class="visibility-toggle"
                                     on:click={
                                         move |_| {
-                                            set_lines.update(|lines_vec| {
+                                            set_lines.legacy_set_lines_with(|lines_vec| {
                                                 if let Some(line) = lines_vec.iter_mut().find(|l| l.id == line_id) {
                                                     line.visible = !line.visible;
                                                 }
@@ -397,12 +398,12 @@ pub fn TreeItem(
     is_last: bool,
     tree: leptos::Memo<Vec<TreeItem>>,
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     folders: ReadSignal<Vec<LineFolder>>,
-    set_folders: WriteSignal<Vec<LineFolder>>,
+    set_folders: LegacyWrite<Vec<LineFolder>>,
     graph: ReadSignal<RailwayGraph>,
     settings: ReadSignal<crate::models::ProjectSettings>,
-    set_settings: WriteSignal<crate::models::ProjectSettings>,
+    set_settings: LegacyWrite<crate::models::ProjectSettings>,
     dragged_item: ReadSignal<Option<DraggedItem>>,
     set_dragged_item: WriteSignal<Option<DraggedItem>>,
     drag_over_id: ReadSignal<Option<uuid::Uuid>>,
@@ -501,7 +502,7 @@ pub fn TreeItem(
                             set_lines,
                             set_folders,
                         );
-                        set_settings.update(|s| s.line_sort_mode = LineSortMode::Manual);
+                        set_settings.legacy_set_settings_with(|s| s.line_sort_mode = LineSortMode::Manual);
                     }
                     set_dragged_item.set(None);
                     set_drag_over_id.set(None);
@@ -541,7 +542,7 @@ pub fn TreeItem(
                                 set_lines,
                                 set_folders,
                             );
-                            set_settings.update(|s| s.line_sort_mode = LineSortMode::Manual);
+                            set_settings.legacy_set_settings_with(|s| s.line_sort_mode = LineSortMode::Manual);
                         }
                         set_dragged_item.set(None);
                         set_drag_over_id.set(None);
@@ -559,12 +560,12 @@ pub fn TreeItem(
 pub fn FolderControl(
     folder_id: uuid::Uuid,
     folders: ReadSignal<Vec<LineFolder>>,
-    set_folders: WriteSignal<Vec<LineFolder>>,
+    set_folders: LegacyWrite<Vec<LineFolder>>,
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     graph: ReadSignal<RailwayGraph>,
     settings: ReadSignal<crate::models::ProjectSettings>,
-    set_settings: WriteSignal<crate::models::ProjectSettings>,
+    set_settings: LegacyWrite<crate::models::ProjectSettings>,
     dragged_item: ReadSignal<Option<DraggedItem>>,
     set_dragged_item: WriteSignal<Option<DraggedItem>>,
     drag_over_id: ReadSignal<Option<uuid::Uuid>>,
@@ -616,7 +617,7 @@ pub fn FolderControl(
                                     dt.set_effect_allowed("move");
                                 }
                                 set_dragged_item.set(Some(DraggedItem::Folder(folder_id)));
-                                set_settings.update(|s| s.line_sort_mode = LineSortMode::Manual);
+                                set_settings.legacy_set_settings_with(|s| s.line_sort_mode = LineSortMode::Manual);
                             }
                             on:dragover=move |ev| {
                                 ev.prevent_default();
@@ -647,7 +648,7 @@ pub fn FolderControl(
                             <button
                                 class="folder-toggle"
                                 on:click=move |_| {
-                                    set_folders.update(|folders_vec| {
+                                    set_folders.legacy_set_folders_with(|folders_vec| {
                                         if let Some(f) = folders_vec.iter_mut().find(|f| f.id == folder_id) {
                                             f.collapsed = !f.collapsed;
                                         }

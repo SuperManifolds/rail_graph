@@ -14,6 +14,7 @@ pub struct ProjectMetadata {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum TrackHandedness {
     #[default]
     RightHand,
@@ -21,6 +22,7 @@ pub enum TrackHandedness {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum LineSortMode {
     #[default]
     AddedOrder,
@@ -70,6 +72,7 @@ impl Default for ProjectSettings {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum SpacingMode {
     #[default]
     Equal,

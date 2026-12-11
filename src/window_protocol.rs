@@ -221,11 +221,12 @@ pub struct CreateViewUpdate {
 #[derive(Serialize, Deserialize)]
 pub struct ProjectManagerInit {
     pub current_project_id: String,
-    pub current_project_bytes: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub enum ProjectManagerResult {
     LoadProject(Vec<u8>),
     CreateProject(Vec<u8>),
+    /// The backend saved the project under a new name and switched to it.
+    SavedAs,
 }

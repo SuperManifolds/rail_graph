@@ -1,4 +1,5 @@
-use leptos::{component, view, ReadSignal, WriteSignal, IntoView, create_signal, create_memo, create_effect, SignalGet, SignalUpdate, SignalSet, For, Signal, Callback, Callable, SignalWith, SignalGetUntracked, event_target_value};
+use crate::state_sync::LegacyWrite;
+use leptos::{component, view, ReadSignal, IntoView, create_signal, create_memo, create_effect, SignalGet, SignalUpdate, SignalSet, For, Signal, Callback, Callable, SignalWith, SignalGetUntracked, event_target_value};
 use crate::models::{Line, LineFolder, RailwayGraph, GraphView, LineSortMode};
 use crate::components::line_editor::LineEditor;
 use crate::components::confirmation_dialog::ConfirmationDialog;
@@ -13,8 +14,8 @@ use std::rc::Rc;
 
 fn initialize_sort_indices_recursive(
     items: &[TreeItem],
-    set_lines: WriteSignal<Vec<Line>>,
-    set_folders: WriteSignal<Vec<LineFolder>>,
+    set_lines: LegacyWrite<Vec<Line>>,
+    set_folders: LegacyWrite<Vec<LineFolder>>,
 ) {
     #[allow(clippy::cast_precision_loss)]
     #[allow(clippy::excessive_nesting)]
@@ -24,7 +25,7 @@ fn initialize_sort_indices_recursive(
         match item {
             TreeItem::Line(line) if line.sort_index.is_none() => {
                 let line_id = line.id;
-                set_lines.update(|lines_vec| {
+                set_lines.legacy_set_lines_with(|lines_vec| {
                     let Some(l) = lines_vec.iter_mut().find(|l| l.id == line_id) else { return };
                     l.sort_index = Some(new_index);
                 });
@@ -32,7 +33,7 @@ fn initialize_sort_indices_recursive(
             TreeItem::Folder { folder, children } => {
                 if folder.sort_index.is_none() {
                     let folder_id = folder.id;
-                    set_folders.update(move |folders_vec| {
+                    set_folders.legacy_set_folders_with(move |folders_vec| {
                         if let Some(f) = folders_vec.iter_mut().find(|f| f.id == folder_id) {
                             f.sort_index = Some(new_index);
                         }
@@ -75,12 +76,12 @@ fn is_ancestor(
 pub fn handle_drop_into_folder(
     dragged: DraggedItem,
     folder_id: uuid::Uuid,
-    set_lines: WriteSignal<Vec<Line>>,
-    set_folders: WriteSignal<Vec<LineFolder>>,
+    set_lines: LegacyWrite<Vec<Line>>,
+    set_folders: LegacyWrite<Vec<LineFolder>>,
 ) {
     match dragged {
         DraggedItem::Line(dragged_line_id) => {
-            set_lines.update(|lines_vec| {
+            set_lines.legacy_set_lines_with(|lines_vec| {
                 if let Some(line) = lines_vec.iter_mut().find(|l| l.id == dragged_line_id) {
                     line.folder_id = Some(folder_id);
                     line.sort_index = None;
@@ -92,7 +93,7 @@ pub fn handle_drop_into_folder(
                 return;
             }
 
-            set_folders.update(|folders_vec| {
+            set_folders.legacy_set_folders_with(|folders_vec| {
                 // Check if target folder is a descendant of dragged folder
                 if is_ancestor(folder_id, dragged_folder_id, folders_vec) {
                     return;
@@ -111,8 +112,8 @@ pub fn handle_drop_in_zone(
     dragged: DraggedItem,
     drop_zone: DropZone,
     tree_items: Vec<TreeItem>,
-    set_lines: WriteSignal<Vec<Line>>,
-    set_folders: WriteSignal<Vec<LineFolder>>,
+    set_lines: LegacyWrite<Vec<Line>>,
+    set_folders: LegacyWrite<Vec<LineFolder>>,
 ) {
     let reference_id = match drop_zone {
         DropZone::Before(id) | DropZone::After(id) => id,
@@ -161,7 +162,7 @@ pub fn handle_drop_in_zone(
     // Update the dragged item
     match dragged {
         DraggedItem::Line(dragged_line_id) => {
-            set_lines.update(|lines_vec| {
+            set_lines.legacy_set_lines_with(|lines_vec| {
                 if let Some(line) = lines_vec.iter_mut().find(|l| l.id == dragged_line_id) {
                     line.folder_id = folder_id;
                     line.sort_index = new_sort_index;
@@ -169,7 +170,7 @@ pub fn handle_drop_in_zone(
             });
         }
         DraggedItem::Folder(dragged_folder_id) => {
-            set_folders.update(|folders_vec| {
+            set_folders.legacy_set_folders_with(|folders_vec| {
                 // If target has a folder, check if it's a descendant of dragged folder
                 if let Some(target_folder_id) = folder_id {
                     if is_ancestor(target_folder_id, dragged_folder_id, folders_vec) {
@@ -191,14 +192,14 @@ pub fn handle_drop_in_zone(
 #[allow(clippy::too_many_lines)]
 pub fn LineControls(
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     #[allow(unused_variables)]
     folders: ReadSignal<Vec<LineFolder>>,
-    set_folders: WriteSignal<Vec<LineFolder>>,
+    set_folders: LegacyWrite<Vec<LineFolder>>,
     graph: ReadSignal<RailwayGraph>,
     on_create_view: Callback<GraphView>,
     settings: ReadSignal<crate::models::ProjectSettings>,
-    set_settings: WriteSignal<crate::models::ProjectSettings>,
+    set_settings: LegacyWrite<crate::models::ProjectSettings>,
     on_line_editor_opened: Callback<uuid::Uuid>,
     on_line_editor_closed: Callback<uuid::Uuid>,
     #[prop(default = None)] open_editor_request: Option<ReadSignal<Option<(uuid::Uuid, String)>>>,
@@ -274,7 +275,7 @@ pub fn LineControls(
                     if let Some(dragged) = dragged_item.get_untracked() {
                         match dragged {
                             DraggedItem::Line(dragged_line_id) => {
-                                set_lines.update(|lines_vec| {
+                                set_lines.legacy_set_lines_with(|lines_vec| {
                                     if let Some(line) = lines_vec.iter_mut().find(|l| l.id == dragged_line_id) {
                                         line.folder_id = None;
                                         line.sort_index = None;
@@ -282,7 +283,7 @@ pub fn LineControls(
                                 });
                             }
                             DraggedItem::Folder(dragged_folder_id) => {
-                                set_folders.update(|folders_vec| {
+                                set_folders.legacy_set_folders_with(|folders_vec| {
                                     if let Some(f) = folders_vec.iter_mut().find(|f| f.id == dragged_folder_id) {
                                         f.parent_folder_id = None;
                                         f.sort_index = None;
@@ -331,7 +332,7 @@ pub fn LineControls(
                                     set_delete_pending.set(Some(id));
                                 }
                                 on_duplicate=move |id: uuid::Uuid| {
-                                    set_lines.update(|lines_vec| {
+                                    set_lines.legacy_set_lines_with(|lines_vec| {
                                         if let Some(line) = lines_vec.iter().find(|l| l.id == id) {
                                             let mut duplicated = line.duplicate();
                                             // Assign sort_index if in Manual mode
@@ -398,7 +399,7 @@ pub fn LineControls(
                         graph=graph
                         on_save={
                             move |edited_line: Line| {
-                                set_lines.update(|lines_vec| {
+                                set_lines.legacy_set_lines_with(|lines_vec| {
                                     if let Some(line) = lines_vec.iter_mut().find(|l| l.id == edited_line.id) {
                                         *line = edited_line;
                                     }
@@ -423,7 +424,7 @@ pub fn LineControls(
             })
             on_confirm=Rc::new(move || {
                 if let Some(id) = delete_pending.get() {
-                    set_lines.update(|lines_vec| {
+                    set_lines.legacy_set_lines_with(|lines_vec| {
                         lines_vec.retain(|l| l.id != id);
                     });
                     set_open_editors.update(|editors| {
@@ -456,7 +457,7 @@ pub fn LineControls(
                         on:keydown=move |ev| {
                             if ev.key() == "Enter" && !folder_name.get().trim().is_empty() {
                                 let mut new_folder = LineFolder::new(folder_name.get(), folder_color.get());
-                                set_folders.update(|folders_vec| {
+                                set_folders.legacy_set_folders_with(|folders_vec| {
                                     // Assign sort_index if in Manual mode
                                     if settings.with(|s| s.line_sort_mode == LineSortMode::Manual) {
                                         #[allow(clippy::cast_precision_loss)]
@@ -496,7 +497,7 @@ pub fn LineControls(
                         on:click=move |_| {
                             if !folder_name.get().trim().is_empty() {
                                 let mut new_folder = LineFolder::new(folder_name.get(), folder_color.get());
-                                set_folders.update(|folders_vec| {
+                                set_folders.legacy_set_folders_with(|folders_vec| {
                                     // Assign sort_index if in Manual mode
                                     if settings.with(|s| s.line_sort_mode == LineSortMode::Manual) {
                                         #[allow(clippy::cast_precision_loss)]

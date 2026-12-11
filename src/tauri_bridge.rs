@@ -123,43 +123,31 @@ pub async fn set_current_project_id(id: &str) -> Result<(), String> {
 
 // --- Compute wrappers ---
 
+/// Detect conflicts in the backend's project between the given lines. The
+/// backend reads graph, lines and settings from its canonical state.
+///
 /// # Errors
 /// Returns an error if the Tauri command fails or deserialization fails.
 pub async fn detect_conflicts_remote(
-    project_bytes: &[u8],
     visible_line_ids: &[uuid::Uuid],
-    settings: &crate::models::ProjectSettings,
     day_filter: Option<chrono::Weekday>,
     view_edge_filter: Option<&[usize]>,
 ) -> Result<Vec<Conflict>, String> {
-    let line_ids_json =
-        serde_json::to_string(visible_line_ids).map_err(|e| format!("JSON error: {e}"))?;
-
-    let mut headers = vec![
-        ("visible-line-ids", line_ids_json.as_str()),
-    ];
-
-    let margin_str = settings.station_margin.num_milliseconds().to_string();
-    headers.push(("station-margin-ms", &margin_str));
-
-    let sep_str = settings.minimum_separation.num_milliseconds().to_string();
-    headers.push(("minimum-separation-ms", &sep_str));
-
-    if settings.ignore_same_direction_platform_conflicts {
-        headers.push(("ignore-same-dir", "true"));
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args<'a> {
+        visible_line_ids: &'a [uuid::Uuid],
+        day_filter: Option<String>,
+        view_edge_filter: Option<&'a [usize]>,
     }
-
-    let day_str = day_filter.map(|d| format!("{d}"));
-    if let Some(ref d) = day_str {
-        headers.push(("day-filter", d));
-    }
-
-    let edge_str = view_edge_filter.map(|e| serde_json::to_string(e).unwrap_or_default());
-    if let Some(ref e) = edge_str {
-        headers.push(("view-edge-filter", e));
-    }
-
-    let result_bytes = invoke_binary("detect_conflicts", project_bytes, &headers).await?;
+    let args = Args {
+        visible_line_ids,
+        day_filter: day_filter.map(|d| d.to_string()),
+        view_edge_filter,
+    };
+    let args = serde_wasm_bindgen::to_value(&args).map_err(|e| format!("Serialize args: {e}"))?;
+    let result = invoke_json("detect_conflicts", &args).await?;
+    let result_bytes = js_sys::Uint8Array::new(&result).to_vec();
     rmp_serde::from_slice(&result_bytes).map_err(|e| format!("Failed to deserialize conflicts: {e}"))
 }
 
@@ -182,17 +170,12 @@ impl ConflictDetector {
         }
     }
 
-    #[allow(clippy::needless_pass_by_value)]
     pub fn detect(
         &mut self,
-        project_bytes: Vec<u8>,
-        lines: Vec<crate::models::Line>,
-        settings: crate::models::ProjectSettings,
+        visible_line_ids: Vec<uuid::Uuid>,
         day_filter: Option<chrono::Weekday>,
         view_edge_filter: Option<Vec<usize>>,
     ) {
-        let visible_line_ids: Vec<uuid::Uuid> = lines.iter().map(|l| l.id).collect();
-
         if visible_line_ids.is_empty() {
             self.set_conflicts.set(vec![]);
             self.set_is_calculating.set(false);
@@ -206,9 +189,7 @@ impl ConflictDetector {
 
         leptos::spawn_local(async move {
             let result = detect_conflicts_remote(
-                &project_bytes,
                 &visible_line_ids,
-                &settings,
                 day_filter,
                 view_edge_filter.as_deref(),
             )
@@ -291,7 +272,8 @@ pub async fn update_field(field: &str, bytes: &[u8], source_window: &str) -> Res
     Ok(())
 }
 
-/// Load the full project state from the backend (for window initialization).
+/// Load the full project state from the backend (for window initialization):
+/// the rev as 8 little-endian bytes, then the versioned project bytes.
 ///
 /// # Errors
 /// Returns an error if the Tauri command fails.
@@ -310,22 +292,37 @@ pub async fn replace_project(bytes: &[u8], source_window: &str) -> Result<(), St
     Ok(())
 }
 
-/// Request an undo from the backend. Returns true if undo was performed.
+/// Request an undo from the backend. Returns the undone step's label, or
+/// `None` when there was nothing to undo.
 ///
 /// # Errors
 /// Returns an error if the Tauri command fails.
-pub async fn backend_undo() -> Result<bool, String> {
+pub async fn backend_undo() -> Result<Option<String>, String> {
     let result = invoke_json("undo", &JsValue::UNDEFINED).await?;
-    Ok(result.as_bool().unwrap_or(false))
+    Ok(result.as_string())
 }
 
-/// Request a redo from the backend. Returns true if redo was performed.
+/// Request a redo from the backend. Returns the redone step's label, or
+/// `None` when there was nothing to redo.
 ///
 /// # Errors
 /// Returns an error if the Tauri command fails.
-pub async fn backend_redo() -> Result<bool, String> {
+pub async fn backend_redo() -> Result<Option<String>, String> {
     let result = invoke_json("redo", &JsValue::UNDEFINED).await?;
-    Ok(result.as_bool().unwrap_or(false))
+    Ok(result.as_string())
+}
+
+/// Save a copy of the backend's project under `name` and switch to it.
+/// Returns the new project id.
+///
+/// # Errors
+/// Returns an error if the Tauri command fails.
+pub async fn save_project_as(name: &str) -> Result<String, String> {
+    let args = js_sys::Object::new();
+    js_sys::Reflect::set(&args, &"name".into(), &name.into())
+        .map_err(|_| "Failed to set name")?;
+    let result = invoke_json("save_project_as", &args.into()).await?;
+    result.as_string().ok_or_else(|| "Save As returned no project id".to_string())
 }
 
 /// Save per-window metadata (viewport states, window layouts) to the backend.
@@ -382,70 +379,18 @@ async fn listen_event_object(
         .map_err(|e| format!("listen rejected: {e:?}"))
 }
 
-/// Listen for `field-updated` events from the backend.
-/// Callback receives (`field_name`, `decoded_bytes`, `source_window`).
+/// Listen for `project-changed` events from the backend.
 ///
 /// # Errors
 /// Returns an error if the listener cannot be registered.
-pub async fn listen_field_updated(
-    callback: impl Fn(String, Vec<u8>, String) + 'static,
+pub async fn listen_project_changed(
+    callback: impl Fn(crate::state_sync::logic::ProjectChangedEvent) + 'static,
 ) -> Result<JsValue, String> {
-    use base64::Engine;
-
-    listen_event_object("field-updated", move |json| {
-        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&json) else {
-            return;
-        };
-        let Some(field) = parsed.get("field").and_then(|v| v.as_str()) else {
-            return;
-        };
-        let Some(data_b64) = parsed.get("data").and_then(|v| v.as_str()) else {
-            return;
-        };
-        let source = parsed
-            .get("source")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
-
-        let Ok(data) = base64::engine::general_purpose::STANDARD.decode(data_b64) else {
-            leptos::logging::error!("Failed to decode base64 field data");
-            return;
-        };
-
-        callback(field.to_string(), data, source.to_string());
-    })
-    .await
-}
-
-/// Listen for `project-replaced` events from the backend.
-/// Callback receives (decoded project bytes, source window label).
-///
-/// # Errors
-/// Returns an error if the listener cannot be registered.
-pub async fn listen_project_replaced(
-    callback: impl Fn(Vec<u8>, String) + 'static,
-) -> Result<JsValue, String> {
-    use base64::Engine;
-
-    listen_event_object("project-replaced", move |json| {
-        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&json) else {
-            return;
-        };
-        let Some(data_b64) = parsed.get("data").and_then(|v| v.as_str()) else {
-            return;
-        };
-        let source = parsed
-            .get("source")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown")
-            .to_string();
-
-        let Ok(data) = base64::engine::general_purpose::STANDARD.decode(data_b64) else {
-            leptos::logging::error!("Failed to decode base64 project data");
-            return;
-        };
-
-        callback(data, source);
+    listen_event_object("project-changed", move |json| {
+        match serde_json::from_str(&json) {
+            Ok(event) => callback(event),
+            Err(e) => leptos::logging::error!("Malformed project-changed event: {e}"),
+        }
     })
     .await
 }
@@ -853,5 +798,96 @@ pub fn listen_window_close(
             callback();
         }).await;
     });
+    Ok(())
+}
+
+// --- Agent API (Settings > Application) ---
+
+/// Agent API state as the backend reports it.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct AgentApiStatus {
+    pub enabled: bool,
+    pub running: bool,
+    pub port: u16,
+    pub url: String,
+    pub error: Option<String>,
+}
+
+fn parse_agent_status(value: JsValue) -> Result<AgentApiStatus, String> {
+    serde_wasm_bindgen::from_value(value).map_err(|e| format!("Failed to read agent API status: {e}"))
+}
+
+fn parse_string_list(value: JsValue) -> Result<Vec<String>, String> {
+    serde_wasm_bindgen::from_value(value).map_err(|e| format!("Failed to read folder list: {e}"))
+}
+
+/// # Errors
+/// Returns an error if the Tauri command fails.
+pub async fn agent_api_status() -> Result<AgentApiStatus, String> {
+    parse_agent_status(invoke_json("agent_api_status", &JsValue::UNDEFINED).await?)
+}
+
+/// # Errors
+/// Returns an error if the Tauri command fails.
+pub async fn agent_api_set_enabled(enabled: bool) -> Result<AgentApiStatus, String> {
+    let args = js_sys::Object::new();
+    js_sys::Reflect::set(&args, &"enabled".into(), &JsValue::from_bool(enabled))
+        .map_err(|_| "Failed to set enabled")?;
+    parse_agent_status(invoke_json("agent_api_set_enabled", &args.into()).await?)
+}
+
+/// # Errors
+/// Returns an error if the Tauri command fails or the port is invalid.
+pub async fn agent_api_set_port(port: u16) -> Result<AgentApiStatus, String> {
+    let args = js_sys::Object::new();
+    js_sys::Reflect::set(&args, &"port".into(), &JsValue::from(port))
+        .map_err(|_| "Failed to set port")?;
+    parse_agent_status(invoke_json("agent_api_set_port", &args.into()).await?)
+}
+
+/// The `claude mcp add` command, token included. Never log it.
+///
+/// # Errors
+/// Returns an error if the Tauri command fails.
+pub async fn agent_api_mcp_command() -> Result<String, String> {
+    invoke_json("agent_api_mcp_command", &JsValue::UNDEFINED)
+        .await?
+        .as_string()
+        .ok_or_else(|| "No command returned".to_string())
+}
+
+/// # Errors
+/// Returns an error if the Tauri command fails.
+pub async fn agent_file_roots() -> Result<Vec<String>, String> {
+    parse_string_list(invoke_json("agent_file_roots", &JsValue::UNDEFINED).await?)
+}
+
+/// Ask the owner for a folder and add it to the agent file roots.
+///
+/// # Errors
+/// Returns an error if the Tauri command fails.
+pub async fn agent_file_roots_add() -> Result<Vec<String>, String> {
+    parse_string_list(invoke_json("agent_file_roots_add", &JsValue::UNDEFINED).await?)
+}
+
+/// # Errors
+/// Returns an error if the Tauri command fails.
+pub async fn agent_file_roots_remove(path: String) -> Result<Vec<String>, String> {
+    let args = js_sys::Object::new();
+    js_sys::Reflect::set(&args, &"path".into(), &JsValue::from(path)).map_err(|_| "Failed to set path")?;
+    parse_string_list(invoke_json("agent_file_roots_remove", &args.into()).await?)
+}
+
+/// Write `text` to the system clipboard.
+///
+/// # Errors
+/// Returns an error if the clipboard is unavailable or refuses the write.
+pub async fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    let window = web_sys::window().ok_or("No window")?;
+    let navigator = js_sys::Reflect::get(&window, &"navigator".into())
+        .map_err(|_| "navigator not available")?;
+    let clipboard = js_sys::Reflect::get(&navigator, &"clipboard".into())
+        .map_err(|_| "clipboard not available")?;
+    call_js_method(&clipboard, "writeText", &[text.into()]).await?;
     Ok(())
 }

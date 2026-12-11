@@ -2,11 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use railgraph_core::auto_layout;
-use railgraph_core::conflict::{detect_line_conflicts, SerializableConflictContext};
 use railgraph_core::models::{Project, ProjectMetadata};
-use railgraph_core::train_journey::TrainJourney;
+use railgraph_core::ops::{Op, ProjectField, Source};
 use tauri::ipc::{InvokeBody, Request, Response};
-use tauri::{Emitter, Manager};
+use tauri::Manager;
+
+use crate::conflicts::{self, ConflictInput};
+use crate::project_state;
 
 /// Get the projects directory, creating it if needed.
 fn projects_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -18,6 +20,13 @@ fn projects_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed to create projects dir: {e}"))?;
     Ok(dir)
+}
+
+/// Path of a project file. The id must be a UUID, so it cannot leave the
+/// projects directory.
+fn project_path(app: &tauri::AppHandle, id: &str) -> Result<PathBuf, String> {
+    let id = uuid::Uuid::parse_str(id).map_err(|_| format!("Invalid project id: {id}"))?;
+    Ok(projects_dir(app)?.join(format!("{id}.rgproject")))
 }
 
 fn config_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -68,8 +77,7 @@ pub fn save_project(app: tauri::AppHandle, request: Request<'_>) -> Result<(), S
         .and_then(|v| v.to_str().ok())
         .ok_or("Missing project ID header")?;
 
-    let dir = projects_dir(&app)?;
-    let path = dir.join(format!("{id}.rgproject"));
+    let path = project_path(&app, id)?;
     std::fs::write(path, bytes).map_err(|e| format!("Failed to write project: {e}"))
 }
 
@@ -77,8 +85,7 @@ pub fn save_project(app: tauri::AppHandle, request: Request<'_>) -> Result<(), S
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 pub fn load_project(app: tauri::AppHandle, id: String) -> Result<Response, String> {
-    let dir = projects_dir(&app)?;
-    let path = dir.join(format!("{id}.rgproject"));
+    let path = project_path(&app, &id)?;
     let bytes = std::fs::read(path).map_err(|e| format!("Failed to read project: {e}"))?;
     Ok(Response::new(bytes))
 }
@@ -87,8 +94,7 @@ pub fn load_project(app: tauri::AppHandle, id: String) -> Result<Response, Strin
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 pub fn delete_project(app: tauri::AppHandle, id: String) -> Result<(), String> {
-    let dir = projects_dir(&app)?;
-    let path = dir.join(format!("{id}.rgproject"));
+    let path = project_path(&app, &id)?;
     if path.exists() {
         std::fs::remove_file(path).map_err(|e| format!("Failed to delete project: {e}"))?;
     }
@@ -172,169 +178,39 @@ pub fn get_current_project_id_internal(app: &tauri::AppHandle) -> Option<String>
 
 // --- Compute Commands ---
 
-/// Detect conflicts in the project.
-/// Expects raw msgpack project bytes in request body.
-/// Parameters passed as headers.
+/// Detect conflicts in the canonical project between the given lines.
+/// Returns raw msgpack `Vec<Conflict>`. The project is cloned under the lock
+/// and the detection runs after it is released.
+#[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
-pub async fn detect_conflicts(request: Request<'_>) -> Result<Response, String> {
-    let InvokeBody::Raw(project_bytes) = request.body() else {
-        return Err("Expected raw binary body".into());
+pub async fn detect_conflicts(
+    state: tauri::State<'_, crate::AppState>,
+    visible_line_ids: Vec<uuid::Uuid>,
+    day_filter: Option<String>,
+    view_edge_filter: Option<Vec<usize>>,
+) -> Result<Response, String> {
+    let day_filter: Option<chrono::Weekday> = match day_filter {
+        Some(day) => Some(day.parse().map_err(|_| format!("Invalid day: {day}"))?),
+        None => None,
     };
-    let project_bytes = project_bytes.clone();
-
-    let headers = request.headers();
-    let visible_line_ids: Vec<uuid::Uuid> = headers
-        .get("visible-line-ids")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
-
-    let station_margin_ms: i64 = headers
-        .get("station-margin-ms")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(30_000);
-
-    let minimum_separation_ms: i64 = headers
-        .get("minimum-separation-ms")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(30_000);
-
-    let ignore_same_dir: bool = headers
-        .get("ignore-same-dir")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s == "true");
-
-    let day_filter: Option<chrono::Weekday> = headers
-        .get("day-filter")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse().ok());
-
-    let view_edge_filter: Option<Vec<usize>> = headers
-        .get("view-edge-filter")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| serde_json::from_str(s).ok());
+    let input = state.project.read(|view| ConflictInput::from_project(view.project));
+    let line_ids: HashSet<uuid::Uuid> = visible_line_ids.into_iter().collect();
 
     let result = tauri::async_runtime::spawn_blocking(move || {
-        compute_conflicts(
-            &project_bytes,
-            &visible_line_ids,
-            station_margin_ms,
-            minimum_separation_ms,
-            ignore_same_dir,
+        let report = conflicts::detect(
+            &input,
+            &line_ids,
             day_filter,
             view_edge_filter.as_deref(),
-        )
+            conflicts::JourneyOrder::AsGenerated,
+        );
+        rmp_serde::to_vec(&report.conflicts)
+            .map_err(|e| format!("Failed to serialize conflicts: {e}"))
     })
     .await
     .map_err(|e| format!("Task join error: {e}"))??;
 
     Ok(Response::new(result))
-}
-
-fn compute_conflicts(
-    project_bytes: &[u8],
-    visible_line_ids: &[uuid::Uuid],
-    station_margin_ms: i64,
-    minimum_separation_ms: i64,
-    ignore_same_dir: bool,
-    day_filter: Option<chrono::Weekday>,
-    view_edge_filter: Option<&[usize]>,
-) -> Result<Vec<u8>, String> {
-    let project = Project::from_bytes(project_bytes)
-        .map_err(|e| format!("Failed to deserialize project: {e}"))?;
-
-    let visible_set: HashSet<_> = visible_line_ids.iter().collect();
-
-    let visible_lines: Vec<_> = if let Some(view_edges) = view_edge_filter {
-        filter_lines_by_view(&project, &visible_set, view_edges)
-    } else {
-        project
-            .lines
-            .iter()
-            .filter(|line| visible_set.contains(&line.id))
-            .cloned()
-            .collect()
-    };
-
-    let journeys = TrainJourney::generate_journeys(&visible_lines, &project.graph, day_filter);
-    let journeys_vec: Vec<_> = journeys.values().cloned().collect();
-
-    let station_indices = project
-        .graph
-        .graph
-        .node_indices()
-        .enumerate()
-        .map(|(idx, node_idx)| (node_idx, idx))
-        .collect();
-
-    let context = SerializableConflictContext::from_graph(
-        &project.graph,
-        station_indices,
-        chrono::Duration::milliseconds(station_margin_ms),
-        chrono::Duration::milliseconds(minimum_separation_ms),
-        ignore_same_dir,
-    );
-
-    let (conflicts, _) = detect_line_conflicts(&journeys_vec, &context);
-
-    rmp_serde::to_vec(&conflicts).map_err(|e| format!("Failed to serialize conflicts: {e}"))
-}
-
-fn filter_lines_by_view(
-    project: &Project,
-    visible_set: &HashSet<&uuid::Uuid>,
-    view_edges: &[usize],
-) -> Vec<railgraph_core::models::Line> {
-    let view_edge_set: HashSet<usize> = view_edges.iter().copied().collect();
-    let mut view_station_set: HashSet<petgraph::stable_graph::NodeIndex> = HashSet::new();
-    for &edge_idx in view_edges {
-        let edge_index = petgraph::stable_graph::EdgeIndex::new(edge_idx);
-        if let Some((a, b)) = project.graph.graph.edge_endpoints(edge_index) {
-            view_station_set.insert(a);
-            view_station_set.insert(b);
-        }
-    }
-
-    project
-        .lines
-        .iter()
-        .filter(|line| visible_set.contains(&line.id))
-        .filter(|line| {
-            line_touches_view(line, &project.graph, &view_edge_set, &view_station_set)
-        })
-        .cloned()
-        .collect()
-}
-
-fn line_touches_view(
-    line: &railgraph_core::models::Line,
-    graph: &railgraph_core::models::RailwayGraph,
-    view_edge_set: &HashSet<usize>,
-    view_station_set: &HashSet<petgraph::stable_graph::NodeIndex>,
-) -> bool {
-    line.forward_route
-        .iter()
-        .chain(line.return_route.iter())
-        .any(|seg| {
-            if view_edge_set.contains(&seg.edge_index) {
-                return true;
-            }
-            let edge_index = petgraph::stable_graph::EdgeIndex::new(seg.edge_index);
-            project_graph_touches_view(graph, edge_index, view_station_set)
-        })
-}
-
-fn project_graph_touches_view(
-    graph: &railgraph_core::models::RailwayGraph,
-    edge_index: petgraph::stable_graph::EdgeIndex,
-    view_station_set: &HashSet<petgraph::stable_graph::NodeIndex>,
-) -> bool {
-    if let Some((a, b)) = graph.graph.edge_endpoints(edge_index) {
-        return view_station_set.contains(&a) || view_station_set.contains(&b);
-    }
-    false
 }
 
 /// Compute auto-layout positions for the graph.
@@ -390,70 +266,19 @@ pub async fn compute_auto_layout(request: Request<'_>) -> Result<Response, Strin
 
 // --- Backend-Managed Project State ---
 
-use base64::Engine;
-use railgraph_core::models::UndoSnapshot;
-
-static SAVE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-const DEBOUNCE_SAVE_MS: u64 = 500;
-const UNDO_COALESCE_MS: u128 = 300;
-
-fn emit_field(
-    app: &tauri::AppHandle,
-    field: &str,
-    data: &[u8],
-    source: &str,
-) -> Result<(), String> {
-    let payload = serde_json::json!({
-        "field": field,
-        "data": base64::engine::general_purpose::STANDARD.encode(data),
-        "source": source,
-    });
-    app.emit("field-updated", payload)
-        .map_err(|e| format!("Emit failed: {e}"))
+fn source_header(request: &Request<'_>) -> Source {
+    let label = request
+        .headers()
+        .get("source")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown");
+    Source::parse(label)
 }
 
-fn queue_debounced_save(app: &tauri::AppHandle, state: &crate::AppState) {
-    let gen = SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-
-    let (id, bytes) = {
-        let project = state.project.lock().expect("project lock");
-        let id = project.metadata.id.clone();
-        let bytes = match project.serialize_to_bytes() {
-            Ok(b) => b,
-            Err(e) => {
-                log::error!("Failed to serialize project for save: {e}");
-                return;
-            }
-        };
-        (id, bytes)
-    };
-
-    let app = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(DEBOUNCE_SAVE_MS));
-        if SAVE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != gen {
-            return;
-        }
-        let dir = match projects_dir(&app) {
-            Ok(d) => d,
-            Err(e) => {
-                log::error!("Failed to get projects dir: {e}");
-                return;
-            }
-        };
-        let path = dir.join(format!("{id}.rgproject"));
-        if let Err(e) = std::fs::write(&path, &bytes) {
-            log::error!("Failed to save project: {e}");
-        }
-    });
-}
-
-/// Update a single field of the canonical project state.
+/// Legacy whole-field write from a window (kind `field-write`).
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 pub fn update_field(
-    app: tauri::AppHandle,
     state: tauri::State<'_, crate::AppState>,
     request: Request<'_>,
 ) -> Result<(), String> {
@@ -465,87 +290,37 @@ pub fn update_field(
         .get("field")
         .and_then(|v| v.to_str().ok())
         .ok_or("Missing field header")?;
-    let source = request
-        .headers()
-        .get("source")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("unknown");
-
-    let mut project = state
+    let field = ProjectField::from_name(field).ok_or_else(|| format!("Unknown field: {field}"))?;
+    state
         .project
-        .lock()
-        .map_err(|e| format!("Lock poisoned: {e}"))?;
-
-    if field == "graph" || field == "lines" {
-        let should_coalesce = {
-            let mut last_time = state.last_snapshot_time.lock().map_err(|e| format!("Lock: {e}"))?;
-            let mut last_field = state.last_snapshot_field.lock().map_err(|e| format!("Lock: {e}"))?;
-            let now = std::time::Instant::now();
-            let elapsed = now.duration_since(*last_time);
-            let same_field = *last_field == field;
-            *last_time = now;
-            *last_field = field.to_string();
-            same_field && elapsed.as_millis() < UNDO_COALESCE_MS
-        };
-
-        if !should_coalesce {
-            let snapshot = UndoSnapshot::new(project.graph.clone(), project.lines.clone());
-            if let Ok(mut mgr) = state.undo_manager.lock() {
-                mgr.push_snapshot(snapshot);
-            }
-        }
-    }
-
-    match field {
-        "graph" => {
-            project.graph = rmp_serde::from_slice(bytes)
-                .map_err(|e| format!("Deserialize graph: {e}"))?;
-        }
-        "lines" => {
-            project.lines = rmp_serde::from_slice(bytes)
-                .map_err(|e| format!("Deserialize lines: {e}"))?;
-        }
-        "views" => {
-            project.views = rmp_serde::from_slice(bytes)
-                .map_err(|e| format!("Deserialize views: {e}"))?;
-        }
-        "folders" => {
-            project.folders = rmp_serde::from_slice(bytes)
-                .map_err(|e| format!("Deserialize folders: {e}"))?;
-        }
-        "settings" => {
-            project.settings = rmp_serde::from_slice(bytes)
-                .map_err(|e| format!("Deserialize settings: {e}"))?;
-        }
-        "legend" => {
-            project.legend = rmp_serde::from_slice(bytes)
-                .map_err(|e| format!("Deserialize legend: {e}"))?;
-        }
-        _ => return Err(format!("Unknown field: {field}")),
-    }
-
-    project.touch_updated_at();
-    drop(project);
-
-    emit_field(&app, field, bytes, source)?;
-    queue_debounced_save(&app, &state);
-    Ok(())
+        .write_field(&source_header(&request), field, bytes)
+        .map(|_| ())
 }
 
-/// Return the full serialized project state for window initialization.
+/// The full project state for window start-up: the current rev as 8
+/// little-endian bytes, then the versioned project bytes.
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
-pub fn load_project_state(
-    state: tauri::State<'_, crate::AppState>,
-) -> Result<Response, String> {
-    let project = state
-        .project
-        .lock()
-        .map_err(|e| format!("Lock poisoned: {e}"))?;
-    let bytes = project
-        .serialize_to_bytes()
-        .map_err(|e| format!("Serialize: {e}"))?;
+pub fn load_project_state(state: tauri::State<'_, crate::AppState>) -> Result<Response, String> {
+    let (rev, project_bytes) = state.project.snapshot_bytes()?;
+    let mut bytes = Vec::with_capacity(project_bytes.len() + std::mem::size_of::<u64>());
+    bytes.extend_from_slice(&rev.to_le_bytes());
+    bytes.extend_from_slice(&project_bytes);
     Ok(Response::new(bytes))
+}
+
+/// Replace the canonical project and make it the current project.
+fn replace_and_select(
+    app: &tauri::AppHandle,
+    state: &crate::AppState,
+    source: &Source,
+    project: Project,
+) -> Result<(), String> {
+    let id = project.metadata.id.clone();
+    state.project.replace(source, project)?;
+    let mut config = load_config(app);
+    config.current_project_id = Some(id);
+    save_config(app, &config)
 }
 
 /// Replace the entire project (for project load/import).
@@ -559,114 +334,93 @@ pub fn replace_project(
     let InvokeBody::Raw(bytes) = request.body() else {
         return Err("Expected raw binary body".into());
     };
-    let source = request
-        .headers()
-        .get("source")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("unknown");
-
-    let new_project = Project::from_bytes(bytes)
-        .map_err(|e| format!("Deserialize: {e}"))?;
-
-    let id = new_project.metadata.id.clone();
-
-    let mut project = state
-        .project
-        .lock()
-        .map_err(|e| format!("Lock poisoned: {e}"))?;
-    *project = new_project;
-    drop(project);
-
-    if let Ok(mut mgr) = state.undo_manager.lock() {
-        mgr.clear();
-    }
-
-    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-    let payload = serde_json::json!({ "data": encoded, "source": source });
-    app.emit("project-replaced", payload)
-        .map_err(|e| format!("Emit: {e}"))?;
-
-    let mut config = load_config(&app);
-    config.current_project_id = Some(id);
-    save_config(&app, &config)?;
-    queue_debounced_save(&app, &state);
-    Ok(())
+    let project = Project::from_bytes(bytes).map_err(|e| format!("Deserialize: {e}"))?;
+    replace_and_select(&app, &state, &source_header(&request), project)
 }
 
-/// Undo the last graph/lines change.
+/// Save a copy of the canonical project under a new name and id, then switch
+/// to it. Returns the new project id.
+#[allow(clippy::needless_pass_by_value)]
+#[tauri::command]
+pub fn save_project_as(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, crate::AppState>,
+    name: String,
+) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Project name cannot be empty".to_string());
+    }
+    let mut project = state.project.read(|view| view.project.clone());
+    project.metadata.name = name.to_string();
+    project.metadata.id = uuid::Uuid::new_v4().to_string();
+    project.metadata.created_at = chrono::Utc::now().to_rfc3339();
+    project.metadata.updated_at.clone_from(&project.metadata.created_at);
+    let id = project.metadata.id.clone();
+    let bytes = project.serialize_to_bytes()?;
+    std::fs::write(project_path(&app, &id)?, bytes)
+        .map_err(|e| format!("Failed to write project: {e}"))?;
+    replace_and_select(&app, &state, &Source::parse(window.label()), project)?;
+    Ok(id)
+}
+
+/// Result of `apply_ops`.
+#[derive(serde::Serialize)]
+pub struct CommitResultDto {
+    rev: u64,
+    created: Vec<String>,
+}
+
+/// Apply a batch of ops atomically as one undo step labelled `label`. Heavy
+/// ops run on a clone in a blocking task, outside the project lock.
+#[allow(clippy::needless_pass_by_value)]
+#[tauri::command]
+pub async fn apply_ops(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, crate::AppState>,
+    ops: Vec<Op>,
+    label: String,
+) -> Result<CommitResultDto, String> {
+    let source = Source::parse(window.label());
+    let project_state = std::sync::Arc::clone(&state.project);
+    let result = if ops.iter().any(project_state::is_heavy) {
+        tauri::async_runtime::spawn_blocking(move || {
+            project_state.commit_on_clone(&source, &label, |project| {
+                project_state::apply_all(project, &ops)
+            })
+        })
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+    } else {
+        project_state.commit(&source, &label, &ops)
+    };
+    let result = result.map_err(|e| e.to_string())?;
+    Ok(CommitResultDto {
+        rev: result.rev,
+        created: result.created.iter().map(ToString::to_string).collect(),
+    })
+}
+
+/// Undo the newest change. Returns its label, or `None` when there is
+/// nothing to undo.
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 pub fn undo(
-    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, crate::AppState>,
-) -> Result<bool, String> {
-    let mut project = state
-        .project
-        .lock()
-        .map_err(|e| format!("Lock: {e}"))?;
-    let mut mgr = state
-        .undo_manager
-        .lock()
-        .map_err(|e| format!("Lock: {e}"))?;
-
-    let current = UndoSnapshot::new(project.graph.clone(), project.lines.clone());
-    let Some(snapshot) = mgr.undo(current) else {
-        return Ok(false);
-    };
-
-    project.graph = snapshot.graph;
-    project.lines = snapshot.lines;
-    project.touch_updated_at();
-
-    let graph_bytes = rmp_serde::to_vec(&project.graph)
-        .map_err(|e| format!("Serialize graph: {e}"))?;
-    let lines_bytes = rmp_serde::to_vec(&project.lines)
-        .map_err(|e| format!("Serialize lines: {e}"))?;
-    drop(project);
-    drop(mgr);
-
-    emit_field(&app, "graph", &graph_bytes, "backend")?;
-    emit_field(&app, "lines", &lines_bytes, "backend")?;
-    queue_debounced_save(&app, &state);
-    Ok(true)
+) -> Result<Option<String>, String> {
+    state.project.undo(&Source::parse(window.label()))
 }
 
-/// Redo the last undone graph/lines change.
+/// Redo the newest undone change. Returns its label, or `None`.
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 pub fn redo(
-    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, crate::AppState>,
-) -> Result<bool, String> {
-    let mut project = state
-        .project
-        .lock()
-        .map_err(|e| format!("Lock: {e}"))?;
-    let mut mgr = state
-        .undo_manager
-        .lock()
-        .map_err(|e| format!("Lock: {e}"))?;
-
-    let current = UndoSnapshot::new(project.graph.clone(), project.lines.clone());
-    let Some(snapshot) = mgr.redo(current) else {
-        return Ok(false);
-    };
-
-    project.graph = snapshot.graph;
-    project.lines = snapshot.lines;
-    project.touch_updated_at();
-
-    let graph_bytes = rmp_serde::to_vec(&project.graph)
-        .map_err(|e| format!("Serialize graph: {e}"))?;
-    let lines_bytes = rmp_serde::to_vec(&project.lines)
-        .map_err(|e| format!("Serialize lines: {e}"))?;
-    drop(project);
-    drop(mgr);
-
-    emit_field(&app, "graph", &graph_bytes, "backend")?;
-    emit_field(&app, "lines", &lines_bytes, "backend")?;
-    queue_debounced_save(&app, &state);
-    Ok(true)
+) -> Result<Option<String>, String> {
+    state.project.redo(&Source::parse(window.label()))
 }
 
 /// Save per-window metadata (viewport states, window layouts) into the project.
@@ -683,30 +437,6 @@ pub fn save_window_metadata(
     let viewports: HashMap<String, railgraph_core::models::ViewportState> =
         serde_json::from_str(&viewport_states)
             .map_err(|e| format!("Deserialize viewports: {e}"))?;
-
-    let mut project = state
-        .project
-        .lock()
-        .map_err(|e| format!("Lock: {e}"))?;
-
-    // Merge layouts by window_id (upsert, don't replace)
-    for incoming in layouts {
-        if let Some(existing) = project
-            .window_layouts
-            .iter_mut()
-            .find(|l| l.window_id == incoming.window_id)
-        {
-            *existing = incoming;
-        } else {
-            project.window_layouts.push(incoming);
-        }
-    }
-
-    for view in &mut project.views {
-        if let Some(vp) = viewports.get(&view.id.to_string()) {
-            view.viewport_state = vp.clone();
-        }
-    }
-
+    state.project.update_window_metadata(layouts, &viewports);
     Ok(())
 }

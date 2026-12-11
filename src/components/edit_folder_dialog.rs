@@ -1,6 +1,7 @@
+use crate::state_sync::LegacyWrite;
 use crate::components::window::Window;
 use crate::models::LineFolder;
-use leptos::{ReadSignal, Signal, SignalGet, SignalSet, SignalUpdate, WriteSignal, component, view, IntoView, create_signal, event_target_value};
+use leptos::{ReadSignal, Signal, SignalGet, SignalSet, WriteSignal, component, view, IntoView, create_signal, event_target_value};
 
 #[component]
 #[must_use]
@@ -8,7 +9,7 @@ pub fn EditFolderDialog(
     folder_edit_pending: ReadSignal<Option<uuid::Uuid>>,
     set_folder_edit_pending: WriteSignal<Option<uuid::Uuid>>,
     folders: ReadSignal<Vec<LineFolder>>,
-    set_folders: WriteSignal<Vec<LineFolder>>,
+    set_folders: LegacyWrite<Vec<LineFolder>>,
 ) -> impl IntoView {
     view! {
         <Window
@@ -36,7 +37,7 @@ pub fn EditFolderDialog(
                                     on:input=move |ev| set_edit_name.set(event_target_value(&ev))
                                     on:keydown=move |ev| {
                                         if ev.key() == "Enter" && !edit_name.get().trim().is_empty() {
-                                            set_folders.update(|folders_vec| {
+                                            set_folders.legacy_set_folders_with(|folders_vec| {
                                                 if let Some(f) = folders_vec.iter_mut().find(|f| f.id == edit_folder_id) {
                                                     f.name = edit_name.get();
                                                     f.color = edit_color.get();
@@ -66,7 +67,7 @@ pub fn EditFolderDialog(
                                     class="primary"
                                     on:click=move |_| {
                                         if !edit_name.get().trim().is_empty() {
-                                            set_folders.update(|folders_vec| {
+                                            set_folders.legacy_set_folders_with(|folders_vec| {
                                                 if let Some(f) = folders_vec.iter_mut().find(|f| f.id == edit_folder_id) {
                                                     f.name = edit_name.get();
                                                     f.color = edit_color.get();

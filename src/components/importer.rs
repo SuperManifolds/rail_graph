@@ -1,3 +1,4 @@
+use crate::state_sync::LegacyWrite;
 use crate::import::jtraingraph::{parse_jtraingraph, import_jtraingraph};
 use crate::import::nimby::{parse_nimby_json, import_nimby_lines, NimbyImportData, NimbyImportConfig};
 use crate::models::{Line, RailwayGraph, Stations};
@@ -5,7 +6,7 @@ use crate::components::button::Button;
 use crate::components::native_window::NativeWindow;
 use crate::import::csv::{analyze_csv, parse_csv_with_mapping, parse_csv_with_existing_infrastructure, CsvImportConfig};
 use crate::window_protocol::{ImporterCsvInit, ImporterCsvResult, ImporterCsvUpdate, ImporterNimbyInit, ImporterNimbyResult, ImporterNimbyUpdate};
-use leptos::{component, view, WriteSignal, ReadSignal, IntoView, create_node_ref, create_signal, SignalGet, SignalGetUntracked, web_sys, spawn_local, SignalSet, Signal, SignalUpdate, Callback};
+use leptos::{component, view, WriteSignal, ReadSignal, IntoView, create_node_ref, create_signal, SignalGet, SignalGetUntracked, web_sys, spawn_local, SignalSet, Signal, Callback};
 
 const GRID_SIZE: f64 = 30.0;
 
@@ -14,7 +15,7 @@ fn trigger_mip_layout(
     graph: &RailwayGraph,
     data: &NimbyImportData,
     settings: crate::models::ProjectSettings,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
 ) {
     let geo_hints = crate::import::nimby::build_geographic_hints(graph, data);
     if geo_hints.is_empty() {
@@ -31,7 +32,7 @@ fn trigger_mip_layout(
         .await
         {
             Ok(positions) => {
-                set_graph.update(|g| {
+                set_graph.legacy_set_graph_with(|g| {
                     for (idx, (x, y)) in &positions {
                         let node_idx = petgraph::stable_graph::NodeIndex::new(*idx);
                         g.set_station_position(node_idx, (*x, *y));
@@ -48,8 +49,8 @@ fn trigger_mip_layout(
 
 fn handle_fpl_import(
     text: &str,
-    set_graph: WriteSignal<RailwayGraph>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_graph: LegacyWrite<RailwayGraph>,
+    set_lines: LegacyWrite<Vec<Line>>,
     lines: ReadSignal<Vec<Line>>,
     handedness: crate::models::TrackHandedness,
 ) {
@@ -68,7 +69,7 @@ fn handle_fpl_import(
     let mut after_stations = 0;
 
     // Update graph and get new lines to add
-    set_graph.update(|graph| {
+    set_graph.legacy_set_graph_with(|graph| {
         before_stations = graph.graph.node_count();
 
         match import_jtraingraph(&timetable, graph, before_lines_count, &existing_line_ids, handedness) {
@@ -85,7 +86,7 @@ fn handle_fpl_import(
 
     // Add new lines if import succeeded
     if let Some(lines_to_add) = new_lines {
-        set_lines.update(|lines| lines.extend(lines_to_add));
+        set_lines.legacy_set_lines_with(|lines| lines.extend(lines_to_add));
     }
 }
 
@@ -121,9 +122,9 @@ fn handle_csv_analysis(
 #[allow(clippy::too_many_lines)]
 pub fn Importer(
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     settings: ReadSignal<crate::models::ProjectSettings>,
 ) -> impl IntoView {
     let file_input_ref = create_node_ref::<leptos::html::Input>();
@@ -237,11 +238,11 @@ pub fn Importer(
         }
 
         // Set modified graph back to signal
-        set_graph.set(current_graph);
+        set_graph.legacy_set_graph(current_graph);
 
         // Add new lines to existing lines
         if let Some(lines) = new_lines {
-            set_lines.update(|existing_lines| {
+            set_lines.legacy_set_lines_with(|existing_lines| {
                 existing_lines.extend(lines);
             });
         }
@@ -274,9 +275,9 @@ pub fn Importer(
                     if config.create_infrastructure {
                         trigger_mip_layout(&current_graph, &data, settings.get(), set_graph);
                     }
-                    set_graph.set(current_graph);
+                    set_graph.legacy_set_graph(current_graph);
                     current_lines.extend(new_lines);
-                    set_lines.set(current_lines);
+                    set_lines.legacy_set_lines(current_lines);
                     set_show_nimby_selector.set(false);
                     set_nimby_data.set(None);
                     if let Some(input) = file_input_ref.get() {
@@ -296,8 +297,8 @@ pub fn Importer(
                     if config.create_infrastructure {
                         trigger_mip_layout(&current_graph, &data, settings.get(), set_graph);
                     }
-                    set_graph.set(current_graph);
-                    set_lines.update(|existing| existing.extend(imported_lines));
+                    set_graph.legacy_set_graph(current_graph);
+                    set_lines.legacy_set_lines_with(|existing| existing.extend(imported_lines));
                     set_show_nimby_selector.set(false);
                     set_nimby_data.set(None);
                     if let Some(input) = file_input_ref.get() {

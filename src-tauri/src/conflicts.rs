@@ -1,0 +1,149 @@
+//! Conflict detection over the canonical project.
+//!
+//! Callers clone the inputs under the project lock and compute here after the
+//! lock is released.
+
+use std::collections::HashSet;
+
+use petgraph::stable_graph::{EdgeIndex, NodeIndex};
+use railgraph_core::conflict::{
+    detect_line_conflicts, Conflict, SerializableConflictContext, StationCrossing,
+};
+use railgraph_core::models::{Line, Project, ProjectSettings, RailwayGraph};
+use railgraph_core::train_journey::TrainJourney;
+
+/// The project fields conflict detection reads.
+pub struct ConflictInput {
+    pub graph: RailwayGraph,
+    pub lines: Vec<Line>,
+    pub settings: ProjectSettings,
+}
+
+impl ConflictInput {
+    #[must_use]
+    pub fn from_project(project: &Project) -> Self {
+        Self {
+            graph: project.graph.clone(),
+            lines: project.lines.clone(),
+            settings: project.settings.clone(),
+        }
+    }
+}
+
+/// Detected conflicts, with the map from the detector's station positions back
+/// to graph nodes.
+pub struct ConflictReport {
+    pub conflicts: Vec<Conflict>,
+    pub crossings: Vec<StationCrossing>,
+    /// `station_nodes[i]` is the node the detector calls station `i`.
+    pub station_nodes: Vec<NodeIndex>,
+}
+
+/// Lines to check: `line_ids`, narrowed to lines that touch `view_edges` when
+/// given.
+fn select_lines(
+    input: &ConflictInput,
+    line_ids: &HashSet<uuid::Uuid>,
+    view_edges: Option<&[usize]>,
+) -> Vec<Line> {
+    let selected = input
+        .lines
+        .iter()
+        .filter(|line| line_ids.contains(&line.id));
+    let Some(view_edges) = view_edges else {
+        return selected.cloned().collect();
+    };
+    let view_edge_set: HashSet<usize> = view_edges.iter().copied().collect();
+    let view_station_set: HashSet<NodeIndex> = view_edges
+        .iter()
+        .filter_map(|&edge| input.graph.graph.edge_endpoints(EdgeIndex::new(edge)))
+        .flat_map(|(a, b)| [a, b])
+        .collect();
+    selected
+        .filter(|line| line_touches_view(line, &input.graph, &view_edge_set, &view_station_set))
+        .cloned()
+        .collect()
+}
+
+fn line_touches_view(
+    line: &Line,
+    graph: &RailwayGraph,
+    view_edge_set: &HashSet<usize>,
+    view_station_set: &HashSet<NodeIndex>,
+) -> bool {
+    line.forward_route
+        .iter()
+        .chain(line.return_route.iter())
+        .any(|seg| {
+            if view_edge_set.contains(&seg.edge_index) {
+                return true;
+            }
+            graph
+                .graph
+                .edge_endpoints(EdgeIndex::new(seg.edge_index))
+                .is_some_and(|(a, b)| {
+                    view_station_set.contains(&a) || view_station_set.contains(&b)
+                })
+        })
+}
+
+/// Generate journeys for `lines` on `day` (all days when `None`).
+#[must_use]
+pub fn journeys(
+    graph: &RailwayGraph,
+    lines: &[Line],
+    day: Option<chrono::Weekday>,
+) -> Vec<TrainJourney> {
+    TrainJourney::generate_journeys(lines, graph, day)
+        .into_values()
+        .collect()
+}
+
+/// Order of journeys handed to the detector. Detection stops at
+/// `MAX_CONFLICTS`, so only a fixed order gives the same truncated list on
+/// every call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JourneyOrder {
+    /// As generated: fastest, but a truncated list may differ between calls.
+    AsGenerated,
+    /// Sorted by departure time, train number and id.
+    Stable,
+}
+
+/// Detect conflicts between the lines in `line_ids`, using the project's
+/// conflict settings.
+#[must_use]
+pub fn detect(
+    input: &ConflictInput,
+    line_ids: &HashSet<uuid::Uuid>,
+    day: Option<chrono::Weekday>,
+    view_edges: Option<&[usize]>,
+    order: JourneyOrder,
+) -> ConflictReport {
+    let lines = select_lines(input, line_ids, view_edges);
+    let mut journeys = journeys(&input.graph, &lines, day);
+    if order == JourneyOrder::Stable {
+        journeys.sort_by(|a, b| {
+            (a.departure_time, &a.train_number, a.id).cmp(&(b.departure_time, &b.train_number, b.id))
+        });
+    }
+    let station_nodes: Vec<NodeIndex> = input.graph.graph.node_indices().collect();
+    let station_indices = station_nodes
+        .iter()
+        .enumerate()
+        .map(|(position, &node)| (node, position))
+        .collect();
+    let context = SerializableConflictContext::from_graph(
+        &input.graph,
+        station_indices,
+        input.settings.station_margin,
+        input.settings.minimum_separation,
+        input.settings.ignore_same_direction_platform_conflicts,
+    );
+    let (conflicts, crossings) = detect_line_conflicts(&journeys, &context);
+    ConflictReport {
+        conflicts,
+        crossings,
+        station_nodes,
+    }
+}

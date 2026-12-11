@@ -1,0 +1,165 @@
+//! End-to-end checks of the agent API server over HTTP on 127.0.0.1.
+
+use std::fmt::Write as _;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+use railgraph_core::models::{Line, Project, Stations, Track, TrackDirection, Tracks};
+
+use super::server;
+use crate::project_state::tests::state_with_events;
+
+const TOKEN: &str = "known-test-token-for-the-agent-api";
+const IO_TIMEOUT: Duration = Duration::from_secs(20);
+const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"railgraph-test","version":"1.0"}}}"#;
+const TOOLS_LIST: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
+const SUMMARY_CALL: &str = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_project_summary","arguments":{}}}"#;
+const READ_TOOLS: [&str; 13] = [
+    "get_project_summary",
+    "list_nodes",
+    "list_sections",
+    "list_lines",
+    "get_line",
+    "list_views",
+    "list_folders",
+    "get_settings",
+    "get_legend",
+    "get_undo_history",
+    "get_journeys",
+    "get_conflicts",
+    "get_station_crossings",
+];
+
+fn fixture() -> Project {
+    let mut project = Project::empty();
+    let single = || {
+        vec![Track {
+            direction: TrackDirection::Bidirectional,
+        }]
+    };
+    let a = project.graph.add_or_get_station("Bergen".to_string());
+    let b = project.graph.add_or_get_station("Arna".to_string());
+    let c = project.graph.add_or_get_station("Voss".to_string());
+    project.graph.add_track(a, b, single(), Some(8.0));
+    project.graph.add_track(b, c, single(), Some(60.0));
+    project.lines = Line::create_from_ids(&["L1".to_string()], 0);
+    project
+}
+
+struct HttpResponse {
+    status: u16,
+    body: String,
+}
+
+fn decode_chunked(mut body: &str) -> String {
+    let mut out = String::new();
+    while let Some((size, rest)) = body.split_once("\r\n") {
+        let Ok(size) = usize::from_str_radix(size.trim(), 16) else {
+            break;
+        };
+        if size == 0 || rest.len() < size {
+            break;
+        }
+        out.push_str(&rest[..size]);
+        body = rest[size..].trim_start_matches("\r\n");
+    }
+    out
+}
+
+fn post(addr: SocketAddr, body: &str, extra_headers: &[(&str, &str)]) -> HttpResponse {
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream.set_read_timeout(Some(IO_TIMEOUT)).expect("timeout");
+    let mut request = format!(
+        "POST {} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
+        server::MCP_PATH,
+        body.len()
+    );
+    for (name, value) in extra_headers {
+        write!(request, "{name}: {value}\r\n").expect("format header");
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    stream.write_all(request.as_bytes()).expect("write");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read");
+    let (head, payload) = raw.split_once("\r\n\r\n").expect("http response");
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .expect("status");
+    let chunked = head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    let body = if chunked {
+        decode_chunked(payload)
+    } else {
+        payload.to_string()
+    };
+    HttpResponse { status, body }
+}
+
+fn authorized() -> (&'static str, String) {
+    ("Authorization", format!("Bearer {TOKEN}"))
+}
+
+fn json(response: &HttpResponse) -> serde_json::Value {
+    assert_eq!(response.status, 200, "body: {}", response.body);
+    serde_json::from_str(&response.body).expect("json body")
+}
+
+#[test]
+fn server_requires_token_rejects_browsers_and_serves_read_tools() {
+    let project = fixture();
+    let node_count = project.graph.graph.node_count();
+    let (state, _events) = state_with_events(project);
+    let handle = tauri::async_runtime::block_on(server::start(state, 0, TOKEN)).expect("start");
+    let addr = handle.addr;
+    assert!(addr.ip().is_loopback());
+    let (auth_name, auth_value) = authorized();
+    let auth = [(auth_name, auth_value.as_str())];
+
+    // (a) no token
+    assert_eq!(post(addr, INITIALIZE, &[]).status, 401);
+    // (b) wrong token
+    assert_eq!(
+        post(
+            addr,
+            INITIALIZE,
+            &[("Authorization", "Bearer not-the-token")]
+        )
+        .status,
+        401
+    );
+    // (c) browser Origin, even with the token
+    let with_origin = [
+        (auth_name, auth_value.as_str()),
+        ("Origin", "https://example.com"),
+    ];
+    assert_eq!(post(addr, INITIALIZE, &with_origin).status, 403);
+
+    // (d) initialize and tools/list
+    let init = json(&post(addr, INITIALIZE, &auth));
+    assert_eq!(init["result"]["serverInfo"]["name"], "railgraph");
+    let tools = json(&post(addr, TOOLS_LIST, &auth));
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for tool in READ_TOOLS {
+        assert!(names.contains(&tool), "{tool} missing from {names:?}");
+    }
+
+    // (e) get_project_summary reports the fixture
+    let summary = json(&post(addr, SUMMARY_CALL, &auth));
+    let content = &summary["result"]["structuredContent"];
+    assert_eq!(content["nodes"], node_count, "summary: {summary}");
+    assert_eq!(content["stations"], 3);
+    assert_eq!(content["sections"], 2);
+    assert_eq!(content["lines"], 1);
+
+    handle.stop();
+}

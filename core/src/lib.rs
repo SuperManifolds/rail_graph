@@ -4,5 +4,6 @@ pub mod constants;
 pub mod geometry;
 pub mod import;
 pub mod models;
+pub mod ops;
 pub mod time;
 pub mod train_journey;

@@ -14,6 +14,9 @@ const CHECK_FOR_UPDATES_KEY: &str = "check_for_updates";
 /// Store key gating crash reporting (read by the backend before Tauri starts).
 const CRASH_REPORTING_KEY: &str = "crash_reporting";
 
+/// How long the "Copied" confirmation stays on the copy button.
+const COPIED_NOTICE_MS: u32 = 2000;
+
 /// Persist an application toggle to the shared settings store.
 fn save_app_toggle(key: &'static str, setter: WriteSignal<bool>, checked: bool) {
     setter.set(checked);
@@ -22,6 +25,165 @@ fn save_app_toggle(key: &'static str, setter: WriteSignal<bool>, checked: bool) 
             leptos::logging::error!("failed to save {key}: {e}");
         }
     });
+}
+
+/// Status line for the agent API.
+fn agent_api_status_text(status: &crate::tauri_bridge::AgentApiStatus) -> String {
+    if let Some(error) = &status.error {
+        return error.clone();
+    }
+    if status.running {
+        return format!("Listening on {}", status.url);
+    }
+    "Off".to_string()
+}
+
+/// Run an agent API call and show its status or error.
+fn apply_agent_status(
+    call: impl std::future::Future<Output = Result<crate::tauri_bridge::AgentApiStatus, String>> + 'static,
+    set_status: WriteSignal<Option<crate::tauri_bridge::AgentApiStatus>>,
+    set_error: WriteSignal<Option<String>>,
+) {
+    leptos::spawn_local(async move {
+        match call.await {
+            Ok(status) => {
+                set_error.set(None);
+                set_status.set(Some(status));
+            }
+            Err(e) => set_error.set(Some(e)),
+        }
+    });
+}
+
+/// Run a file-roots call and show the resulting list or error.
+fn apply_file_roots(
+    call: impl std::future::Future<Output = Result<Vec<String>, String>> + 'static,
+    set_roots: WriteSignal<Vec<String>>,
+    set_error: WriteSignal<Option<String>>,
+) {
+    leptos::spawn_local(async move {
+        match call.await {
+            Ok(roots) => set_roots.set(roots),
+            Err(e) => set_error.set(Some(e)),
+        }
+    });
+}
+
+/// Save a port typed into the port field.
+fn set_port(
+    text: &str,
+    set_status: WriteSignal<Option<crate::tauri_bridge::AgentApiStatus>>,
+    set_error: WriteSignal<Option<String>>,
+) {
+    match text.trim().parse::<u16>() {
+        Ok(port) => apply_agent_status(crate::tauri_bridge::agent_api_set_port(port), set_status, set_error),
+        Err(_) => set_error.set(Some("Port must be a number from 1 to 65535".to_string())),
+    }
+}
+
+/// Copy the `claude mcp add` command, which carries the token, to the clipboard.
+fn copy_mcp_command(set_copied: WriteSignal<bool>, set_error: WriteSignal<Option<String>>) {
+    leptos::spawn_local(async move {
+        let copied = match crate::tauri_bridge::agent_api_mcp_command().await {
+            Ok(command) => crate::tauri_bridge::copy_to_clipboard(&command).await,
+            Err(e) => Err(e),
+        };
+        match copied {
+            Ok(()) => {
+                set_copied.set(true);
+                gloo_timers::future::TimeoutFuture::new(COPIED_NOTICE_MS).await;
+                set_copied.set(false);
+            }
+            Err(e) => set_error.set(Some(e)),
+        }
+    });
+}
+
+/// Agent API controls: on/off, port, the `claude mcp add` command, and the
+/// folders the agent may use for imports and exports.
+#[component]
+fn AgentApiSettings() -> impl IntoView {
+    let (status, set_status) = create_signal(None::<crate::tauri_bridge::AgentApiStatus>);
+    let (roots, set_roots) = create_signal(Vec::<String>::new());
+    let (error, set_error) = create_signal(None::<String>);
+    let (copied, set_copied) = create_signal(false);
+
+    apply_agent_status(crate::tauri_bridge::agent_api_status(), set_status, set_error);
+    apply_file_roots(crate::tauri_bridge::agent_file_roots(), set_roots, set_error);
+
+    let enabled = move || status.get().is_some_and(|s| s.enabled);
+    let port = move || status.get().map(|s| s.port.to_string()).unwrap_or_default();
+
+    view! {
+        <section class="settings-section">
+            <h3>"Agent API"</h3>
+            <label class="checkbox-label">
+                <input
+                    type="checkbox"
+                    checked=enabled
+                    on:change=move |ev| apply_agent_status(
+                        crate::tauri_bridge::agent_api_set_enabled(leptos::event_target_checked(&ev)),
+                        set_status,
+                        set_error,
+                    )
+                />
+                <span>"Let AI agents (MCP clients) read and edit this project"</span>
+            </label>
+            <p class="help-text">
+                {move || status.get().map(|s| agent_api_status_text(&s)).unwrap_or_default()}
+            </p>
+            <label>
+                <span>"Port "</span>
+                <input
+                    type="number"
+                    min="1"
+                    max="65535"
+                    prop:value=port
+                    on:change=move |ev| set_port(&leptos::event_target_value(&ev), set_status, set_error)
+                />
+            </label>
+            <p>
+                <button class="reset-all-button" on:click=move |_| copy_mcp_command(set_copied, set_error)>
+                    {move || if copied.get() { "Copied" } else { "Copy claude mcp add command" }}
+                </button>
+            </p>
+            <p class="help-text">
+                "The command includes the access token. Only programs on this computer can connect."
+            </p>
+            <h4>"Agent file folders"</h4>
+            <p class="help-text">
+                "Agents may only import from and export to these folders. With none, file access is off."
+            </p>
+            <ul>
+                {move || roots.get().into_iter().map(|root| {
+                    let remove_path = root.clone();
+                    view! {
+                        <li>
+                            <span>{root}</span>
+                            <button
+                                class="shortcut-clear"
+                                title="Remove folder"
+                                on:click=move |_| apply_file_roots(
+                                    crate::tauri_bridge::agent_file_roots_remove(remove_path.clone()),
+                                    set_roots,
+                                    set_error,
+                                )
+                            >
+                                <i class="fa-solid fa-times"></i>
+                            </button>
+                        </li>
+                    }
+                }).collect::<Vec<_>>()}
+            </ul>
+            <button
+                class="reset-all-button"
+                on:click=move |_| apply_file_roots(crate::tauri_bridge::agent_file_roots_add(), set_roots, set_error)
+            >
+                "Add folder..."
+            </button>
+            {move || error.get().map(|e| view! { <p class="help-text">{e}</p> })}
+        </section>
+    }
 }
 
 /// Application-level settings backed by the Tauri store (not project data).
@@ -76,6 +238,8 @@ fn ApplicationSettings() -> impl IntoView {
                     "Crash diagnostics only — no personal data or project contents. Takes effect on next launch."
                 </p>
             </div>
+
+            <AgentApiSettings />
         </div>
     }
 }

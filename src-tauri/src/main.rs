@@ -1,16 +1,36 @@
+mod agent_api;
 mod commands;
+mod conflicts;
 mod crash_reporting;
 mod menu;
+mod project_state;
 mod updates;
 
-use railgraph_core::models::{Project, UndoManager};
+use std::sync::Arc;
+
+use railgraph_core::models::Project;
 use tauri::{Emitter, Manager};
 
 pub struct AppState {
-    pub project: std::sync::Mutex<Project>,
-    pub undo_manager: std::sync::Mutex<UndoManager>,
-    pub last_snapshot_time: std::sync::Mutex<std::time::Instant>,
-    pub last_snapshot_field: std::sync::Mutex<String>,
+    pub project: Arc<project_state::ProjectState>,
+    pub agent_api: agent_api::AgentApi,
+}
+
+/// The canonical project state, broadcasting every change to all windows.
+fn create_project_state(app: &tauri::AppHandle, project: Project) -> Arc<project_state::ProjectState> {
+    let emitter = app.clone();
+    let save_dir = commands::projects_dir_internal(app)
+        .map_err(|e| log::error!("Project saving disabled: {e}"))
+        .ok();
+    project_state::ProjectState::new(
+        project,
+        move |event| {
+            if let Err(e) = emitter.emit(project_state::PROJECT_CHANGED_EVENT, event) {
+                log::error!("Failed to emit project change: {e}");
+            }
+        },
+        save_dir,
+    )
 }
 
 fn load_initial_project(app: &tauri::AppHandle) -> Project {
@@ -154,12 +174,13 @@ fn main() {
         .setup(|app| {
             let project = load_initial_project(app.handle());
             app.manage(AppState {
-                project: std::sync::Mutex::new(project),
-                undo_manager: std::sync::Mutex::new(UndoManager::default()),
-                last_snapshot_time: std::sync::Mutex::new(std::time::Instant::now()),
-                last_snapshot_field: std::sync::Mutex::new(String::new()),
+                project: create_project_state(app.handle(), project),
+                agent_api: agent_api::AgentApi::default(),
             });
-            menu::setup(app.handle())?;
+            let agent_api_item =
+                menu::setup(app.handle(), agent_api::enabled_at_launch(app.handle()))?;
+            app.state::<AppState>().agent_api.set_menu_item(agent_api_item);
+            agent_api::start_if_enabled(app.handle());
             // Persist this launch's version + run count for the next startup's
             // install/update fingerprint (see crash_reporting::attach_release_scope).
             crash_reporting::record_launch(app.handle());
@@ -172,6 +193,8 @@ fn main() {
                 tauri::async_runtime::spawn(async move {
                     updates::check_interactive(&app).await;
                 });
+            } else if event.id() == menu::AGENT_API_ID {
+                agent_api::toggle_from_menu(app);
             }
         })
         .on_window_event(|window, event| {
@@ -197,6 +220,15 @@ fn main() {
             commands::undo,
             commands::redo,
             commands::save_window_metadata,
+            commands::save_project_as,
+            commands::apply_ops,
+            agent_api::agent_api_status,
+            agent_api::agent_api_set_enabled,
+            agent_api::agent_api_set_port,
+            agent_api::agent_api_mcp_command,
+            agent_api::agent_file_roots,
+            agent_api::agent_file_roots_add,
+            agent_api::agent_file_roots_remove,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

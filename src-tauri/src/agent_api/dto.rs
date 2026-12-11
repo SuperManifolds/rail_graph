@@ -1,0 +1,570 @@
+//! JSON shapes returned by the agent API read tools. Graph objects are named
+//! by `ObjectId` strings (`node:12@3`, `edge:57@1`); lines, views and folders
+//! by `line:<uuid>`, `view:<uuid>` and `folder:<uuid>`.
+
+use chrono::{NaiveDateTime, Weekday};
+use petgraph::stable_graph::{EdgeIndex, NodeIndex};
+use railgraph_core::conflict::{Conflict, ConflictType, StationCrossing};
+use railgraph_core::models::{
+    DaysOfWeek, GraphView, Legend, Line, LineFolder, ManualDeparture, Node, ProjectSettings, RailwayGraph,
+    RouteSegment, TrackDirection,
+};
+use railgraph_core::ops::{IdGenerations, ObjectId};
+use railgraph_core::train_journey::TrainJourney;
+use serde::Serialize;
+
+/// Format of times of day on lines.
+const TIME_OF_DAY_FORMAT: &str = "%H:%M:%S";
+/// Format of event times (journeys, conflicts): weekday and time of day.
+const EVENT_TIME_FORMAT: &str = "%a %H:%M:%S";
+
+pub fn time_of_day(time: NaiveDateTime) -> String {
+    time.format(TIME_OF_DAY_FORMAT).to_string()
+}
+
+pub fn event_time(time: NaiveDateTime) -> String {
+    time.format(EVENT_TIME_FORMAT).to_string()
+}
+
+fn duration_s(duration: chrono::Duration) -> i64 {
+    duration.num_seconds()
+}
+
+/// Ids for graph objects under the current generations.
+pub struct Ids<'a> {
+    pub generations: &'a IdGenerations,
+    pub graph: &'a RailwayGraph,
+}
+
+impl Ids<'_> {
+    pub fn node(&self, index: NodeIndex) -> String {
+        self.generations.node_id(index).to_string()
+    }
+
+    pub fn edge(&self, index: usize) -> String {
+        self.generations.edge_id(EdgeIndex::new(index)).to_string()
+    }
+
+    pub fn node_name(&self, index: NodeIndex) -> String {
+        self.graph
+            .graph
+            .node_weight(index)
+            .map(Node::display_name)
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProjectSummary {
+    pub id: String,
+    pub name: String,
+    pub rev: u64,
+    pub nodes: usize,
+    pub stations: usize,
+    pub junctions: usize,
+    pub sections: usize,
+    pub lines: usize,
+    pub views: usize,
+    pub folders: usize,
+    pub can_undo: bool,
+    pub can_redo: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NodeDto {
+    pub id: String,
+    pub kind: &'static str,
+    pub name: String,
+    pub passing_loop: bool,
+    pub platforms: Vec<String>,
+    pub position: Option<(f64, f64)>,
+    pub external_id: Option<String>,
+}
+
+impl NodeDto {
+    pub fn new(ids: &Ids, index: NodeIndex, node: &Node) -> Self {
+        let id = ids.node(index);
+        match node {
+            Node::Station(station) => Self {
+                id,
+                kind: "station",
+                name: station.name.clone(),
+                passing_loop: station.passing_loop,
+                platforms: station.platforms.iter().map(|p| p.name.clone()).collect(),
+                position: station.position,
+                external_id: station.external_id.clone(),
+            },
+            Node::Junction(junction) => Self {
+                id,
+                kind: "junction",
+                name: node.display_name(),
+                passing_loop: false,
+                platforms: Vec::new(),
+                position: junction.position,
+                external_id: junction.external_id.clone(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct SectionDto {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub from_name: String,
+    pub to_name: String,
+    /// Direction of each track: `both`, `forward` (from to to) or `backward`.
+    pub tracks: Vec<&'static str>,
+    pub distance: Option<f64>,
+    pub default_platform_from: Option<usize>,
+    pub default_platform_to: Option<usize>,
+}
+
+pub fn track_direction(direction: TrackDirection) -> &'static str {
+    match direction {
+        TrackDirection::Bidirectional => "both",
+        TrackDirection::Forward => "forward",
+        TrackDirection::Backward => "backward",
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct LineSummaryDto {
+    pub id: String,
+    pub name: String,
+    pub code: String,
+    pub color: String,
+    pub visible: bool,
+    pub folder: Option<String>,
+    pub schedule_mode: String,
+    pub forward_segments: usize,
+    pub return_segments: usize,
+    pub frequency_s: i64,
+    pub first_departure: String,
+    pub last_departure: String,
+    pub manual_departures: usize,
+}
+
+fn schedule_mode(line: &Line) -> String {
+    format!("{:?}", line.schedule_mode)
+}
+
+impl LineSummaryDto {
+    pub fn new(line: &Line) -> Self {
+        Self {
+            id: ObjectId::Line(line.id).to_string(),
+            name: line.name.clone(),
+            code: line.code.clone(),
+            color: line.color.clone(),
+            visible: line.visible,
+            folder: line.folder_id.map(|id| ObjectId::Folder(id).to_string()),
+            schedule_mode: schedule_mode(line),
+            forward_segments: line.forward_route.len(),
+            return_segments: line.return_route.len(),
+            frequency_s: duration_s(line.frequency),
+            first_departure: time_of_day(line.first_departure),
+            last_departure: time_of_day(line.last_departure),
+            manual_departures: line.manual_departures.len(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct SegmentDto {
+    pub edge: String,
+    pub track: usize,
+    pub origin_platform: usize,
+    pub destination_platform: usize,
+    pub duration_s: Option<i64>,
+    pub wait_s: i64,
+}
+
+impl SegmentDto {
+    fn new(ids: &Ids, segment: &RouteSegment) -> Self {
+        Self {
+            edge: ids.edge(segment.edge_index),
+            track: segment.track_index,
+            origin_platform: segment.origin_platform,
+            destination_platform: segment.destination_platform,
+            duration_s: segment.duration.map(duration_s),
+            wait_s: duration_s(segment.wait_time),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ManualDepartureDto {
+    pub id: String,
+    pub time: String,
+    pub from: String,
+    pub to: String,
+    pub days: Vec<String>,
+    pub train_number: Option<String>,
+    pub repeat_interval_s: Option<i64>,
+    pub repeat_until: Option<String>,
+}
+
+const WEEKDAYS: [(Weekday, DaysOfWeek); 7] = [
+    (Weekday::Mon, DaysOfWeek::MONDAY),
+    (Weekday::Tue, DaysOfWeek::TUESDAY),
+    (Weekday::Wed, DaysOfWeek::WEDNESDAY),
+    (Weekday::Thu, DaysOfWeek::THURSDAY),
+    (Weekday::Fri, DaysOfWeek::FRIDAY),
+    (Weekday::Sat, DaysOfWeek::SATURDAY),
+    (Weekday::Sun, DaysOfWeek::SUNDAY),
+];
+
+fn day_names(days: DaysOfWeek) -> Vec<String> {
+    WEEKDAYS
+        .into_iter()
+        .filter(|(_, flag)| days.contains(*flag))
+        .map(|(day, _)| day.to_string())
+        .collect()
+}
+
+impl ManualDepartureDto {
+    fn new(ids: &Ids, departure: &ManualDeparture) -> Self {
+        Self {
+            id: departure.id.to_string(),
+            time: time_of_day(departure.time),
+            from: ids.node(departure.from_station),
+            to: ids.node(departure.to_station),
+            days: day_names(departure.days_of_week),
+            train_number: departure.train_number.clone(),
+            repeat_interval_s: departure.repeat_interval.map(duration_s),
+            repeat_until: departure.repeat_until.map(time_of_day),
+        }
+    }
+}
+
+/// Whether the return route mirrors the forward route, and whether return
+/// departures follow forward departure changes.
+#[derive(Debug, Serialize)]
+pub struct SyncDto {
+    pub routes: bool,
+    pub departure_offsets: bool,
+}
+
+/// Whether trains turn around at the end of each route.
+#[derive(Debug, Serialize)]
+pub struct TurnaroundDto {
+    pub forward: bool,
+    #[serde(rename = "return")]
+    pub return_route: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LineDto {
+    pub id: String,
+    pub name: String,
+    pub code: String,
+    pub color: String,
+    pub thickness: f64,
+    pub style: String,
+    pub visible: bool,
+    pub folder: Option<String>,
+    pub sort_index: Option<f64>,
+    pub schedule_mode: String,
+    pub days: Vec<String>,
+    pub frequency_s: i64,
+    pub first_departure: String,
+    pub last_departure: String,
+    pub return_first_departure: String,
+    pub return_last_departure: String,
+    pub train_number_format: String,
+    pub default_wait_s: i64,
+    pub first_stop_wait_s: i64,
+    pub return_first_stop_wait_s: i64,
+    pub sync: SyncDto,
+    pub turnaround: TurnaroundDto,
+    pub forward_route: Vec<SegmentDto>,
+    pub return_route: Vec<SegmentDto>,
+    pub manual_departures: Vec<ManualDepartureDto>,
+}
+
+impl LineDto {
+    pub fn new(ids: &Ids, line: &Line) -> Self {
+        Self {
+            id: ObjectId::Line(line.id).to_string(),
+            name: line.name.clone(),
+            code: line.code.clone(),
+            color: line.color.clone(),
+            thickness: line.thickness,
+            style: format!("{:?}", line.style),
+            visible: line.visible,
+            folder: line.folder_id.map(|id| ObjectId::Folder(id).to_string()),
+            sort_index: line.sort_index,
+            schedule_mode: schedule_mode(line),
+            days: day_names(line.days_of_week),
+            frequency_s: duration_s(line.frequency),
+            first_departure: time_of_day(line.first_departure),
+            last_departure: time_of_day(line.last_departure),
+            return_first_departure: time_of_day(line.return_first_departure),
+            return_last_departure: time_of_day(line.return_last_departure),
+            train_number_format: line.auto_train_number_format.clone(),
+            default_wait_s: duration_s(line.default_wait_time),
+            first_stop_wait_s: duration_s(line.first_stop_wait_time),
+            return_first_stop_wait_s: duration_s(line.return_first_stop_wait_time),
+            sync: SyncDto {
+                routes: line.sync_routes,
+                departure_offsets: line.sync_departure_offsets,
+            },
+            turnaround: TurnaroundDto {
+                forward: line.forward_turnaround,
+                return_route: line.return_turnaround,
+            },
+            forward_route: line
+                .forward_route
+                .iter()
+                .map(|s| SegmentDto::new(ids, s))
+                .collect(),
+            return_route: line
+                .return_route
+                .iter()
+                .map(|s| SegmentDto::new(ids, s))
+                .collect(),
+            manual_departures: line
+                .manual_departures
+                .iter()
+                .map(|d| ManualDepartureDto::new(ids, d))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ViewDto {
+    pub id: String,
+    pub name: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub edges: Vec<String>,
+    pub source_line: Option<String>,
+}
+
+impl ViewDto {
+    pub fn new(ids: &Ids, view: &GraphView) -> Self {
+        Self {
+            id: ObjectId::View(view.id).to_string(),
+            name: view.name.clone(),
+            from: view.station_range.map(|(from, _)| ids.node(from)),
+            to: view.station_range.map(|(_, to)| ids.node(to)),
+            edges: view
+                .edge_path
+                .iter()
+                .flatten()
+                .map(|&edge| ids.edge(edge))
+                .collect(),
+            source_line: view.source_line_id.map(|id| ObjectId::Line(id).to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct FolderDto {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub parent: Option<String>,
+    pub collapsed: bool,
+    pub sort_index: Option<f64>,
+}
+
+impl FolderDto {
+    pub fn new(folder: &LineFolder) -> Self {
+        Self {
+            id: ObjectId::Folder(folder.id).to_string(),
+            name: folder.name.clone(),
+            color: folder.color.clone(),
+            parent: folder
+                .parent_folder_id
+                .map(|id| ObjectId::Folder(id).to_string()),
+            collapsed: folder.collapsed,
+            sort_index: folder.sort_index,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct SettingsDto {
+    pub track_handedness: String,
+    pub line_sort_mode: String,
+    pub default_node_distance_grid_squares: f64,
+    pub minimum_separation_s: i64,
+    pub station_margin_s: i64,
+    pub ignore_same_direction_platform_conflicts: bool,
+}
+
+impl SettingsDto {
+    pub fn new(settings: &ProjectSettings) -> Self {
+        Self {
+            track_handedness: format!("{:?}", settings.track_handedness),
+            line_sort_mode: format!("{:?}", settings.line_sort_mode),
+            default_node_distance_grid_squares: settings.default_node_distance_grid_squares,
+            minimum_separation_s: duration_s(settings.minimum_separation),
+            station_margin_s: duration_s(settings.station_margin),
+            ignore_same_direction_platform_conflicts: settings
+                .ignore_same_direction_platform_conflicts,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct LegendDto {
+    pub show_conflicts: bool,
+    pub show_line_blocks: bool,
+    pub spacing_mode: String,
+}
+
+impl LegendDto {
+    pub fn new(legend: &Legend) -> Self {
+        Self {
+            show_conflicts: legend.show_conflicts,
+            show_line_blocks: legend.show_line_blocks,
+            spacing_mode: format!("{:?}", legend.spacing_mode),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct HistoryEntryDto {
+    pub label: String,
+    pub source: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UndoHistoryDto {
+    /// Newest first: the first entry is what undo reverts next.
+    pub undo: Vec<HistoryEntryDto>,
+    /// Newest first: the first entry is what redo applies next.
+    pub redo: Vec<HistoryEntryDto>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StopDto {
+    pub node: String,
+    pub name: String,
+    pub arrival: String,
+    pub departure: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JourneyDto {
+    pub id: String,
+    pub line: String,
+    pub train_number: String,
+    pub direction: &'static str,
+    pub departure: String,
+    pub stops: Vec<StopDto>,
+}
+
+impl JourneyDto {
+    pub fn new(ids: &Ids, journey: &TrainJourney) -> Self {
+        Self {
+            id: journey.id.to_string(),
+            line: ObjectId::Line(journey.line_id).to_string(),
+            train_number: journey.train_number.clone(),
+            direction: if journey.is_forward {
+                "forward"
+            } else {
+                "return"
+            },
+            departure: event_time(journey.departure_time),
+            stops: journey
+                .station_times
+                .iter()
+                .map(|&(node, arrival, departure)| StopDto {
+                    node: ids.node(node),
+                    name: ids.node_name(node),
+                    arrival: event_time(arrival),
+                    departure: event_time(departure),
+                })
+                .collect(),
+        }
+    }
+}
+
+pub fn conflict_type_name(kind: ConflictType) -> &'static str {
+    match kind {
+        ConflictType::HeadOn => "head_on",
+        ConflictType::Overtaking => "overtaking",
+        ConflictType::BlockViolation => "block_violation",
+        ConflictType::PlatformViolation => "platform_violation",
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ConflictDto {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub time: String,
+    pub node1: Option<String>,
+    pub node2: Option<String>,
+    pub edge: Option<String>,
+    pub journey1: String,
+    pub journey2: String,
+    pub platform: Option<usize>,
+    /// Position between the two nodes, 0 to 1.
+    pub position: f64,
+    pub timing_uncertain: bool,
+}
+
+impl ConflictDto {
+    pub fn new(ids: &Ids, station_nodes: &[NodeIndex], conflict: &Conflict) -> Self {
+        let node = |position: usize| station_nodes.get(position).map(|&n| ids.node(n));
+        Self {
+            kind: conflict_type_name(conflict.conflict_type),
+            time: event_time(conflict.time),
+            node1: node(conflict.station1_idx),
+            node2: node(conflict.station2_idx),
+            edge: conflict.edge_index.map(|edge| ids.edge(edge)),
+            journey1: conflict.journey1_id.clone(),
+            journey2: conflict.journey2_id.clone(),
+            platform: conflict.platform_idx,
+            position: conflict.position,
+            timing_uncertain: conflict.timing_uncertain,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct CrossingDto {
+    pub time: String,
+    pub node: Option<String>,
+    pub journey1: String,
+    pub journey2: String,
+}
+
+impl CrossingDto {
+    pub fn new(ids: &Ids, station_nodes: &[NodeIndex], crossing: &StationCrossing) -> Self {
+        Self {
+            time: event_time(crossing.time),
+            node: station_nodes
+                .get(crossing.station_idx)
+                .map(|&n| ids.node(n)),
+            journey1: crossing.journey1_id.clone(),
+            journey2: crossing.journey2_id.clone(),
+        }
+    }
+}
+
+/// One page of a list. Pass `next_cursor` back as `cursor` for the next page.
+#[derive(Debug, Serialize)]
+pub struct Page<T> {
+    pub total: usize,
+    pub items: Vec<T>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ConflictPage {
+    /// Matching conflicts across all pages.
+    pub total: usize,
+    /// True when detection stopped at its cap, so more conflicts exist.
+    pub truncated: bool,
+    /// Matching conflicts by type, across all pages.
+    pub counts_by_type: std::collections::BTreeMap<&'static str, usize>,
+    pub items: Vec<ConflictDto>,
+    pub next_cursor: Option<String>,
+}

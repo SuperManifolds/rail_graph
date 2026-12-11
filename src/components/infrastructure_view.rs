@@ -1,3 +1,4 @@
+use crate::state_sync::LegacyWrite;
 use crate::models::{RailwayGraph, Line, Track, TrackDirection, Stations, Tracks, Junctions};
 use crate::components::infrastructure_canvas::{auto_layout, renderer, hit_detection};
 use crate::components::infrastructure_toolbar::{InfrastructureToolbar, EditMode};
@@ -35,7 +36,7 @@ fn handle_mouse_down_adding_track(
     selected_station: ReadSignal<Option<NodeIndex>>,
     set_selected_station: WriteSignal<Option<NodeIndex>>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
 ) {
     use crate::models::{Track, TrackDirection};
 
@@ -47,7 +48,7 @@ fn handle_mouse_down_adding_track(
     if first_station != clicked_station {
         let mut updated_graph = graph.get();
         updated_graph.add_track(first_station, clicked_station, vec![Track { direction: TrackDirection::Bidirectional }], None);
-        set_graph.set(updated_graph);
+        set_graph.legacy_set_graph(updated_graph);
     }
     set_selected_station.set(None);
 }
@@ -94,9 +95,9 @@ fn handle_segment_click_in_track_mode(
     selected_station: ReadSignal<Option<NodeIndex>>,
     set_selected_station: WriteSignal<Option<NodeIndex>>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     handedness: crate::models::TrackHandedness,
 ) {
     use crate::models::{Junction, Junctions, Track, TrackDirection};
@@ -136,8 +137,8 @@ fn handle_segment_click_in_track_mode(
     }
 
     // Update graph and lines
-    set_graph.set(updated_graph);
-    set_lines.set(current_lines);
+    set_graph.legacy_set_graph(updated_graph);
+    set_lines.legacy_set_lines(current_lines);
 }
 
 fn handle_mouse_move_hover_detection(
@@ -220,7 +221,7 @@ fn handle_preview_station_right_click(
 /// Apply autolayout snapping after dragging a station
 fn apply_drag_snap(
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     station_idx: NodeIndex,
     world_x: f64,
     world_y: f64,
@@ -235,7 +236,7 @@ fn apply_drag_snap(
         auto_layout::snap_station_along_branch(&mut current_graph, station_idx, world_x, world_y);
     }
 
-    set_graph.set(current_graph);
+    set_graph.legacy_set_graph(current_graph);
 }
 
 /// Determine if a station drag should reorient the branch or just reposition along it
@@ -383,9 +384,9 @@ fn handle_adding_junction(
     world_x: f64,
     world_y: f64,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     set_editing_junction: WriteSignal<Option<NodeIndex>>,
     set_edit_mode: WriteSignal<EditMode>,
     _auto_layout_enabled: ReadSignal<bool>,
@@ -414,8 +415,8 @@ fn handle_adding_junction(
     // Split the segment and insert the junction
     split_segment_and_insert_node(clicked_edge, junction_idx, &mut updated_graph, &mut current_lines, true, handedness);
 
-    set_graph.set(updated_graph);
-    set_lines.set(current_lines);
+    set_graph.legacy_set_graph(updated_graph);
+    set_lines.legacy_set_lines(current_lines);
 
     // Open the edit dialog for the newly created junction
     set_editing_junction.set(Some(junction_idx));
@@ -431,9 +432,9 @@ fn add_station_handler(
     connect_to: Option<NodeIndex>,
     platforms: Vec<crate::models::Platform>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     set_show_add_station: WriteSignal<bool>,
     set_last_added_station: WriteSignal<Option<NodeIndex>>,
     clicked_position: ReadSignal<Option<(f64, f64)>>,
@@ -469,7 +470,7 @@ fn add_station_handler(
         // Split the segment and insert the station
         split_segment_and_insert_node(segment_edge, node_idx, &mut current_graph, &mut current_lines, false, handedness);
 
-        set_lines.set(current_lines);
+        set_lines.legacy_set_lines(current_lines);
     }
     // Check if we have a clicked position (but not on a segment)
     else if let Some((x, y)) = clicked_position.get_untracked() {
@@ -488,7 +489,7 @@ fn add_station_handler(
         current_graph.add_track(connect_idx, node_idx, vec![Track { direction: TrackDirection::Bidirectional }], None);
     }
 
-    set_graph.set(current_graph);
+    set_graph.legacy_set_graph(current_graph);
     set_last_added_station.set(Some(node_idx));
     set_show_add_station.set(false);
 
@@ -504,9 +505,9 @@ fn add_stations_batch_handler(
     platforms: Vec<crate::models::Platform>,
     tracks: Vec<Track>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     _lines: ReadSignal<Vec<Line>>,
-    _set_lines: WriteSignal<Vec<Line>>,
+    _set_lines: LegacyWrite<Vec<Line>>,
     set_show_add_station: WriteSignal<bool>,
     clicked_position: ReadSignal<Option<(f64, f64)>>,
     _clicked_segment: ReadSignal<Option<EdgeIndex>>,
@@ -561,7 +562,7 @@ fn add_stations_batch_handler(
         prev_station_idx = Some(node_idx);
     }
 
-    set_graph.set(current_graph.clone());
+    set_graph.legacy_set_graph(current_graph.clone());
 
     // Get last station before moving added_stations
     let last_station = added_stations.last().copied();
@@ -584,7 +585,7 @@ fn edit_station_handler(
     passing_loop: bool,
     platforms: Vec<crate::models::Platform>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     set_editing_station: WriteSignal<Option<NodeIndex>>,
 ) {
     let mut current_graph = graph.get();
@@ -601,7 +602,7 @@ fn edit_station_handler(
         }
     }
 
-    set_graph.set(current_graph);
+    set_graph.legacy_set_graph(current_graph);
     set_editing_station.set(None);
 }
 
@@ -654,9 +655,9 @@ fn delete_station_handler(
 fn confirm_delete_station_handler(
     station_to_delete: ReadSignal<Option<NodeIndex>>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     set_show_delete_confirmation: WriteSignal<bool>,
     set_station_to_delete: WriteSignal<Option<NodeIndex>>,
 ) {
@@ -671,8 +672,8 @@ fn confirm_delete_station_handler(
         line.update_route_after_deletion(&removed_edges, &bypass_mapping);
     }
 
-    set_graph.set(current_graph);
-    set_lines.set(current_lines);
+    set_graph.legacy_set_graph(current_graph);
+    set_lines.legacy_set_lines(current_lines);
     set_show_delete_confirmation.set(false);
     set_station_to_delete.set(None);
 }
@@ -682,9 +683,9 @@ fn edit_track_handler(
     new_tracks: Vec<Track>,
     new_distance: Option<f64>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     set_editing_track: WriteSignal<Option<EdgeIndex>>,
 ) {
     let mut current_graph = graph.get();
@@ -701,17 +702,17 @@ fn edit_track_handler(
         line.fix_track_indices_after_change(edge_index, new_track_count, &current_graph);
     }
 
-    set_graph.set(current_graph);
-    set_lines.set(current_lines);
+    set_graph.legacy_set_graph(current_graph);
+    set_lines.legacy_set_lines(current_lines);
     set_editing_track.set(None);
 }
 
 fn delete_track_handler(
     edge_idx: EdgeIndex,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     set_editing_track: WriteSignal<Option<EdgeIndex>>,
 ) {
     let mut current_graph = graph.get();
@@ -737,8 +738,8 @@ fn delete_track_handler(
         line.return_route.retain(|segment| segment.edge_index != edge_index);
     }
 
-    set_graph.set(current_graph);
-    set_lines.set(current_lines);
+    set_graph.legacy_set_graph(current_graph);
+    set_lines.legacy_set_lines(current_lines);
     set_editing_track.set(None);
 }
 
@@ -747,7 +748,7 @@ fn edit_junction_handler(
     new_name: Option<String>,
     routing_rules: Vec<crate::models::RoutingRule>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     set_editing_junction: WriteSignal<Option<NodeIndex>>,
 ) {
     let mut current_graph = graph.get();
@@ -757,16 +758,16 @@ fn edit_junction_handler(
         junction.routing_rules = routing_rules;
     }
 
-    set_graph.set(current_graph);
+    set_graph.legacy_set_graph(current_graph);
     set_editing_junction.set(None);
 }
 
 fn delete_junction_handler(
     junction_idx: NodeIndex,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     set_editing_junction: WriteSignal<Option<NodeIndex>>,
 ) {
     let mut current_graph = graph.get();
@@ -778,17 +779,17 @@ fn delete_junction_handler(
         line.update_route_after_deletion(&removed_edges, &bypass_mapping);
     }
 
-    set_graph.set(current_graph);
-    set_lines.set(current_lines);
+    set_graph.legacy_set_graph(current_graph);
+    set_lines.legacy_set_lines(current_lines);
     set_editing_junction.set(None);
 }
 
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn create_handler_callbacks(
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     set_show_add_station: WriteSignal<bool>,
     set_last_added_station: WriteSignal<Option<NodeIndex>>,
     set_editing_station: WriteSignal<Option<NodeIndex>>,
@@ -908,7 +909,7 @@ fn update_cache_if_needed(topology_cache: StoredValue<RefCell<TopologyCache>>, c
 fn setup_auto_layout_effect(
     auto_layout_enabled: ReadSignal<bool>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     canvas_ref: leptos::NodeRef<leptos::html::Canvas>,
     settings: ReadSignal<crate::models::ProjectSettings>,
 ) {
@@ -957,11 +958,11 @@ fn setup_auto_layout_effect(
                 let canvas_elem: &web_sys::HtmlCanvasElement = &canvas;
                 let height = f64::from(canvas_elem.client_height());
                 auto_layout::apply_layout(&mut current_graph, height, &settings.get(), None);
-                set_graph.set(current_graph);
+                set_graph.legacy_set_graph(current_graph);
             } else if has_positioned_nodes {
                 // Topology changed but all nodes positioned - smart adjustment
                 auto_layout::adjust_layout(&mut current_graph);
-                set_graph.set(current_graph);
+                set_graph.legacy_set_graph(current_graph);
             }
         }
 
@@ -1237,9 +1238,9 @@ fn create_event_handlers(
     set_selected_station: WriteSignal<Option<NodeIndex>>,
     view_creation_callbacks: Rc<dyn Fn(NodeIndex)>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     editing_station: ReadSignal<Option<NodeIndex>>,
     set_editing_station: WriteSignal<Option<NodeIndex>>,
     set_editing_junction: WriteSignal<Option<NodeIndex>>,
@@ -1406,7 +1407,7 @@ fn create_event_handlers(
                 // Get the actual snapped offset that was applied
                 let (applied_offset_x, applied_offset_y) = update_dragged_stations(&mut current_graph, &stations, dx, dy, true);
 
-                set_graph.set(current_graph.clone());
+                set_graph.legacy_set_graph(current_graph.clone());
                 // Only advance drag_start by the actual amount moved (snapped)
                 set_drag_start_pos.set(Some((drag_start.0 + applied_offset_x, drag_start.1 + applied_offset_y)));
 
@@ -1435,7 +1436,7 @@ fn create_event_handlers(
                 };
 
                 current_graph.set_station_position(station_idx, position);
-                set_graph.set(current_graph);
+                set_graph.legacy_set_graph(current_graph);
             } else if let Some(start) = selection_box_start.get() {
                 // Update selection box while dragging
                 let zoom = zoom_level.get();
@@ -1535,7 +1536,7 @@ fn create_event_handlers(
                     let mut current_graph = graph.get();
                     let snapped = auto_layout::snap_to_grid(world_x, world_y);
                     current_graph.set_station_position(station_idx, snapped);
-                    set_graph.set(current_graph);
+                    set_graph.legacy_set_graph(current_graph);
                 }
             }
             set_dragging_station.set(None);
@@ -1650,14 +1651,14 @@ fn create_event_handlers(
 #[allow(clippy::too_many_lines)]
 pub fn InfrastructureView(
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     folders: ReadSignal<Vec<crate::models::LineFolder>>,
-    set_folders: WriteSignal<Vec<crate::models::LineFolder>>,
+    set_folders: LegacyWrite<Vec<crate::models::LineFolder>>,
     on_create_view: leptos::Callback<crate::models::GraphView>,
     settings: ReadSignal<crate::models::ProjectSettings>,
-    set_settings: WriteSignal<crate::models::ProjectSettings>,
+    set_settings: LegacyWrite<crate::models::ProjectSettings>,
     #[prop(optional)]
     initial_viewport: Option<crate::models::ViewportState>,
     #[prop(optional)]
@@ -1903,7 +1904,7 @@ pub fn InfrastructureView(
                 auto_layout::apply_layout(&mut current_graph, height, &settings.get(), None);
             }
 
-            set_graph.set(current_graph);
+            set_graph.legacy_set_graph(current_graph);
         }
     };
 
@@ -2204,12 +2205,12 @@ pub fn InfrastructureView(
                             track_segment.default_platform_target = Some(tgt);
                         }
                     }
-                    set_graph.set(current_graph);
+                    set_graph.legacy_set_graph(current_graph);
                 })
                 on_add_connection=Rc::new(move |from_station: NodeIndex, to_station: NodeIndex| {
                     let mut current_graph = graph.get();
                     current_graph.add_track(from_station, to_station, vec![Track { direction: TrackDirection::Bidirectional }], None);
-                    set_graph.set(current_graph);
+                    set_graph.legacy_set_graph(current_graph);
                 })
             />
 

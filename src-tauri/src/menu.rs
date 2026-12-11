@@ -1,8 +1,15 @@
-use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::menu::{CheckMenuItem, CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 
 pub const CHECK_UPDATES_ID: &str = "check_updates";
+pub const AGENT_API_ID: &str = "agent_api";
 
-pub fn setup(app: &tauri::AppHandle) -> tauri::Result<()> {
+/// Build the app menu. Returns the "Agent API" checkbox so its state can follow
+/// the server.
+pub fn setup(app: &tauri::AppHandle, agent_api_enabled: bool) -> tauri::Result<CheckMenuItem<tauri::Wry>> {
+    let agent_api_item = CheckMenuItemBuilder::new("Agent API")
+        .id(AGENT_API_ID)
+        .checked(agent_api_enabled)
+        .build(app)?;
     let app_submenu = SubmenuBuilder::new(app, "RailGraph")
         .about(None)
         .separator()
@@ -11,6 +18,7 @@ pub fn setup(app: &tauri::AppHandle) -> tauri::Result<()> {
                 .id(CHECK_UPDATES_ID)
                 .build(app)?,
         )
+        .item(&agent_api_item)
         .separator()
         .services()
         .separator()
@@ -42,5 +50,5 @@ pub fn setup(app: &tauri::AppHandle) -> tauri::Result<()> {
         .build()?;
 
     app.set_menu(menu)?;
-    Ok(())
+    Ok(agent_api_item)
 }

@@ -1,7 +1,7 @@
 use crate::components::native_window::NativeWindow;
 use crate::models::Project;
 use crate::window_protocol::{ProjectManagerInit, ProjectManagerResult};
-use leptos::{component, view, IntoView, Callback, Callable, Signal, SignalGet};
+use leptos::{component, view, IntoView, Callback, Callable, Signal, SignalGet, SignalWith};
 
 #[component]
 pub fn ProjectManager(
@@ -35,6 +35,7 @@ pub fn ProjectManager(
                     }
                 }
             }
+            Ok(ProjectManagerResult::SavedAs) => {}
             Err(e) => {
                 leptos::logging::error!("Failed to parse ProjectManagerResult: {}", e);
             }
@@ -52,11 +53,8 @@ pub fn ProjectManager(
                 if !is_open.get() {
                     return String::new();
                 }
-                let proj = current_project.get();
-                let bytes = proj.serialize_to_bytes().unwrap_or_default();
                 serde_json::to_string(&ProjectManagerInit {
-                    current_project_id: proj.metadata.id.clone(),
-                    current_project_bytes: bytes,
+                    current_project_id: current_project.with(|p| p.metadata.id.clone()),
                 }).unwrap_or_default()
             })
             on_result=result_handler

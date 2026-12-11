@@ -6,6 +6,7 @@ edition = "2021"
 [features]
 default = []
 solver = ["dep:good_lp"]
+schema = ["dep:schemars"]
 
 [lints]
 workspace = true
@@ -25,3 +26,4 @@ quick-xml = { version = "0.37", features = ["serialize"] }
 log = "0.4"
 pulldown-cmark = "0.12"
 good_lp = { version = "1", features = ["highs"], default-features = false, optional = true }
+schemars = { version = "1", optional = true }

@@ -48,6 +48,9 @@ jobs:
       - name: Run tests
         run: cargo test --lib
 
+      - name: Run core tests
+        run: cargo test -p railgraph-core
+
   wasm-test:
     name: Run Wasm Tests
     runs-on: ubuntu-latest

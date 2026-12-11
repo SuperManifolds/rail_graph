@@ -9,30 +9,24 @@ use crate::components::toast::{Toast, ToastNotification};
 use crate::conflict::Conflict;
 #[allow(unused_imports)]
 use crate::logging::log;
-use crate::models::{GraphView, Legend, Project, RailwayGraph, Routes, ViewportState};
+use crate::models::{GraphView, Project, RailwayGraph, Routes, ViewportState};
+use crate::state_sync::{self, FullLoad};
 use crate::user_settings_ext::UserSettingsStorage;
-use crate::storage::serialize_project_to_bytes;
 use crate::sync::{self, SyncEnvelope, SyncKind};
 use crate::train_journey::TrainJourney;
 use crate::tauri_bridge::ConflictDetector;
 use leptos::{
     component, create_effect, create_signal, event_target_value, provide_context, spawn_local,
     store_value, view, Callback, IntoView, Show, Signal, SignalGet, SignalGetUntracked, SignalSet,
-    SignalUpdate, WriteSignal,
+    SignalUpdate, SignalWith, WriteSignal,
 };
 use wasm_bindgen::JsCast;
 use leptos_meta::{provide_meta_context, Title};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-/// Args for conflict detection
-type ConflictDetectArgs = (
-    Vec<u8>,
-    Vec<crate::models::Line>,
-    crate::models::ProjectSettings,
-    Option<chrono::Weekday>,
-    Option<Vec<usize>>,
-);
+/// Args for conflict detection: visible line ids, day filter, view edge filter
+type ConflictDetectArgs = (Vec<Uuid>, Option<chrono::Weekday>, Option<Vec<usize>>);
 
 #[derive(Clone, PartialEq)]
 pub enum AppTab {
@@ -212,18 +206,11 @@ pub fn App(
         .unwrap_or_else(|| "main".to_string());
     let window_id_stored = store_value(window_id.unwrap_or_else(|| Uuid::new_v4().to_string()));
 
-    let (is_from_backend, set_is_from_backend) = create_signal(false);
     let (window_tabs, set_window_tabs) = create_signal(Vec::<String>::new());
     let (incoming_drag_tab, set_incoming_drag_tab) = create_signal(None::<(String, String)>);
 
     let (active_tab, set_active_tab) = create_signal(AppTab::Infrastructure);
 
-    let (lines, set_lines) = create_signal(Vec::new());
-    let (folders, set_folders) = create_signal(Vec::new());
-    let (graph, set_graph) = create_signal(RailwayGraph::new());
-    let (legend, set_legend) = create_signal(Legend::default());
-    let (settings, set_settings) = create_signal(crate::models::ProjectSettings::default());
-    let (views, set_views) = create_signal(Vec::new());
     let (is_loading, set_is_loading) = create_signal(true);
     let (initial_load_complete, set_initial_load_complete) = create_signal(false);
 
@@ -276,229 +263,87 @@ pub fn App(
         }
     });
 
-    // Load project from backend on mount
+    // Load the project from the backend and keep the project signals in sync
     let initial_tab_mount = initial_tab.clone();
-    create_effect(move |_| {
-        let initial_tab_val = initial_tab_mount.clone();
-        spawn_local(async move {
-            let project = match crate::tauri_bridge::load_project_state().await
-                .and_then(|bytes| Project::from_bytes(&bytes))
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    log!("Failed to load project state from backend: {}", e);
-                    Project::empty()
-                }
-            };
+    let on_full_load = move |project: &Project, kind: FullLoad| {
+        let project_views = state_sync::logic::views_or_default(project);
+        set_current_project.set(project.clone());
 
-            let empty_graph = project.graph.clone();
+        let viewports: HashMap<Uuid, ViewportState> = project_views
+            .iter()
+            .map(|v| (v.id, v.viewport_state.clone()))
+            .collect();
+        set_viewport_states.set(viewports);
+        set_infrastructure_viewport.set(project.infrastructure_viewport.clone());
 
-            set_current_project.set(project.clone());
-            set_lines.set(project.lines.clone());
-            set_folders.set(project.folders.clone());
-            set_graph.set(project.graph.clone());
-            set_legend.set(project.legend.clone());
-            set_settings.set(project.settings.clone());
-
-            let mut project_views = project.views.clone();
-            if project_views.is_empty() {
-                project_views.push(GraphView::default_main_line(&empty_graph));
-            }
-
-            let viewports: HashMap<Uuid, ViewportState> = project_views
-                .iter()
-                .map(|v| (v.id, v.viewport_state.clone()))
-                .collect();
-            set_viewport_states.set(viewports);
-            set_infrastructure_viewport.set(project.infrastructure_viewport.clone());
-
-            set_views.set(project_views.clone());
-
-            // Populate per-window tabs
-            let my_wid = window_id_stored.get_value();
-            let tabs = if is_secondary {
-                let saved = project.window_layouts.iter()
-                    .find(|l| l.window_id.to_string() == my_wid);
-                if let Some(layout) = saved {
-                    layout.tab_ids.clone()
-                } else if let Some(ref tab_id) = initial_tab_val {
-                    vec![tab_id.clone()]
-                } else {
-                    vec!["infrastructure".to_string()]
-                }
-            } else {
-                let saved_layout = project.window_layouts.first();
-                if let Some(layout) = saved_layout {
-                    layout.tab_ids.clone()
-                } else {
-                    let mut tabs: Vec<String> = vec!["infrastructure".to_string()];
-                    tabs.extend(project_views.iter().map(|v| v.id.to_string()));
-                    tabs
-                }
-            };
-            set_window_tabs.set(tabs);
-
-            // Restore active tab
-            if is_secondary {
-                let saved_active = project.window_layouts.iter()
-                    .find(|l| l.window_id.to_string() == my_wid)
-                    .and_then(|l| l.active_tab_id.clone());
-                if let Some(ref tab_id) = saved_active.or(initial_tab_val) {
-                    restore_active_tab(tab_id, &project_views, set_active_tab);
-                }
-            } else {
-                let saved_active = project.window_layouts.first()
-                    .and_then(|l| l.active_tab_id.clone())
-                    .or(project.active_tab_id.clone());
-                if let Some(tab_id) = saved_active {
-                    restore_active_tab(&tab_id, &project_views, set_active_tab);
-                } else if let Some(first_view) = project_views.first() {
-                    set_active_tab.set(AppTab::GraphView(first_view.id));
-                }
-            }
-
-            set_initial_load_complete.set(true);
-        });
-    });
-
-    // Per-field debounced interceptor effects
-    macro_rules! intercept_field {
-        ($signal:expr, $field_name:expr, $label:expr) => {{
-            let label_owned = $label.clone();
-            let debounced = store_value(leptos::leptos_dom::helpers::debounce(
-                std::time::Duration::from_millis(16),
-                move |bytes: Vec<u8>| {
-                    let label = label_owned.clone();
-                    let field = $field_name;
-                    spawn_local(async move {
-                        let _ = crate::tauri_bridge::update_field(field, &bytes, &label).await;
-                    });
-                },
-            ));
-            create_effect(move |ran: Option<bool>| {
-                let value = $signal.get();
-                if ran.is_none() || is_from_backend.get_untracked() {
-                    return true;
-                }
-                if let Ok(bytes) = rmp_serde::to_vec(&value) {
-                    debounced.update_value(|f| f(bytes));
-                }
-                true
-            });
-        }};
-    }
-    intercept_field!(graph, "graph", window_label);
-    intercept_field!(lines, "lines", window_label);
-    intercept_field!(views, "views", window_label);
-    intercept_field!(folders, "folders", window_label);
-    intercept_field!(settings, "settings", window_label);
-    intercept_field!(legend, "legend", window_label);
-
-    // Keep current_project in sync with individual field signals.
-    // Skips during backend events (project-replaced already sets current_project).
-    create_effect(move |_| {
-        let current_graph = graph.get();
-        let current_lines = lines.get();
-        let current_views = views.get();
-        let current_folders = folders.get();
-        let current_settings = settings.get();
-        let current_legend = legend.get();
-
-        if !initial_load_complete.get_untracked() || is_from_backend.get_untracked() {
+        if kind != FullLoad::Initial {
             return;
         }
 
-        let mut proj = current_project.get_untracked();
-        proj.graph = current_graph;
-        proj.lines = current_lines;
-        proj.views = current_views;
-        proj.folders = current_folders;
-        proj.settings = current_settings;
-        proj.legend = current_legend;
-        set_current_project.set(proj);
-    });
-
-    // Listen for backend field-updated events
-    let field_listener_label = window_label.clone();
-    spawn_local(async move {
-        let my_label = field_listener_label;
-        let _ = crate::tauri_bridge::listen_field_updated(move |field, data, source| {
-            if source == my_label {
-                return;
+        // Populate per-window tabs
+        let my_wid = window_id_stored.get_value();
+        let tabs = if is_secondary {
+            let saved = project.window_layouts.iter()
+                .find(|l| l.window_id.to_string() == my_wid);
+            if let Some(layout) = saved {
+                layout.tab_ids.clone()
+            } else if let Some(ref tab_id) = initial_tab_mount {
+                vec![tab_id.clone()]
+            } else {
+                vec!["infrastructure".to_string()]
             }
-            set_is_from_backend.set(true);
-            match field.as_str() {
-                "graph" => {
-                    if let Ok(g) = rmp_serde::from_slice(&data) {
-                        set_graph.set(g);
-                    }
-                }
-                "lines" => {
-                    if let Ok(l) = rmp_serde::from_slice(&data) {
-                        set_lines.set(l);
-                    }
-                }
-                "views" => {
-                    if let Ok(v) = rmp_serde::from_slice(&data) {
-                        set_views.set(v);
-                    }
-                }
-                "folders" => {
-                    if let Ok(f) = rmp_serde::from_slice(&data) {
-                        set_folders.set(f);
-                    }
-                }
-                "settings" => {
-                    if let Ok(s) = rmp_serde::from_slice(&data) {
-                        set_settings.set(s);
-                    }
-                }
-                "legend" => {
-                    if let Ok(l) = rmp_serde::from_slice(&data) {
-                        set_legend.set(l);
-                    }
-                }
-                _ => {}
+        } else {
+            let saved_layout = project.window_layouts.first();
+            if let Some(layout) = saved_layout {
+                layout.tab_ids.clone()
+            } else {
+                let mut tabs: Vec<String> = vec!["infrastructure".to_string()];
+                tabs.extend(project_views.iter().map(|v| v.id.to_string()));
+                tabs
             }
-            leptos::spawn_local(async move { set_is_from_backend.set(false); });
-        }).await;
-    });
+        };
+        set_window_tabs.set(tabs);
 
-    // Listen for backend project-replaced events
-    let replaced_listener_label = window_label.clone();
-    spawn_local(async move {
-        let my_label = replaced_listener_label;
-        let _ = crate::tauri_bridge::listen_project_replaced(move |data, source| {
-            if source == my_label {
-                return;
+        // Restore active tab
+        if is_secondary {
+            let saved_active = project.window_layouts.iter()
+                .find(|l| l.window_id.to_string() == my_wid)
+                .and_then(|l| l.active_tab_id.clone());
+            if let Some(ref tab_id) = saved_active.or(initial_tab_mount.clone()) {
+                restore_active_tab(tab_id, &project_views, set_active_tab);
             }
-            let Ok(project) = Project::from_bytes(&data) else {
-                leptos::logging::error!("Failed to deserialize project-replaced payload");
-                return;
-            };
-            set_is_from_backend.set(true);
-            leptos::batch(move || {
-                set_graph.set(project.graph.clone());
-                set_lines.set(project.lines.clone());
-                set_folders.set(project.folders.clone());
-                set_legend.set(project.legend.clone());
-                set_settings.set(project.settings.clone());
+        } else {
+            let saved_active = project.window_layouts.first()
+                .and_then(|l| l.active_tab_id.clone())
+                .or(project.active_tab_id.clone());
+            if let Some(tab_id) = saved_active {
+                restore_active_tab(&tab_id, &project_views, set_active_tab);
+            } else if let Some(first_view) = project_views.first() {
+                set_active_tab.set(AppTab::GraphView(first_view.id));
+            }
+        }
 
-                let mut project_views = project.views.clone();
-                if project_views.is_empty() {
-                    project_views.push(GraphView::default_main_line(&project.graph));
-                }
-                let viewports: HashMap<Uuid, ViewportState> = project_views
-                    .iter()
-                    .map(|v| (v.id, v.viewport_state.clone()))
-                    .collect();
-                set_viewport_states.set(viewports);
-                set_infrastructure_viewport.set(project.infrastructure_viewport.clone());
-                set_views.set(project_views);
-                set_current_project.set(project);
+        set_initial_load_complete.set(true);
+    };
+    let project_signals = state_sync::create(&window_label, on_full_load);
+    let state_sync::ProjectSignals {
+        graph, set_graph, lines, set_lines, views, set_views, folders, set_folders,
+        settings, set_settings, legend, set_legend, conflict_inputs_rev,
+    } = project_signals;
+
+    // A project without views gets a generated main line view; store it so
+    // saved tab layouts keep pointing at it. Deferred so it runs after the
+    // load's backend scope ends.
+    create_effect(move |stored: Option<bool>| {
+        if stored == Some(true) || !initial_load_complete.get() {
+            return stored.unwrap_or(false);
+        }
+        if current_project.get_untracked().views.is_empty() {
+            spawn_local(async move {
+                set_views.legacy_set_views(views.get_untracked());
             });
-            leptos::spawn_local(async move { set_is_from_backend.set(false); });
-        }).await;
+        }
+        true
     });
 
     // Regenerate "Main Line" view when infrastructure changes
@@ -519,7 +364,7 @@ pub fn App(
             return (node_count, edge_count);
         }
 
-        set_views.update(|v| {
+        set_views.legacy_set_views_with(|v| {
             for view in v.iter_mut() {
                 if view.name != "Main Line" {
                     continue;
@@ -550,7 +395,7 @@ pub fn App(
 
         if infrastructure_changed {
             let current_lines = lines.get_untracked();
-            set_views.update(|views_vec| {
+            set_views.legacy_set_views_with(|views_vec| {
                 for view in views_vec.iter_mut() {
                     update_view(view, infrastructure_changed, &current_lines, &current_graph);
                 }
@@ -654,20 +499,21 @@ pub fn App(
 
     let debounced_detect_conflicts = store_value(leptos::leptos_dom::helpers::debounce(
         std::time::Duration::from_millis(300),
-        move |(project_bytes, visible_lines, current_settings, day_filter, view_edge_filter): ConflictDetectArgs| {
+        move |(visible_line_ids, day_filter, view_edge_filter): ConflictDetectArgs| {
             detector.update_value(|d| {
-                d.detect(project_bytes, visible_lines, current_settings, day_filter, view_edge_filter);
+                d.detect(visible_line_ids, day_filter, view_edge_filter);
             });
         },
     ));
 
+    // The backend computes conflicts from its own project, so detection
+    // re-runs once the backend holds a change to lines, graph or settings.
     create_effect(move |_| {
         if !initial_load_complete.get() {
             return;
         }
 
-        let current_lines = lines.get();
-        let current_settings = settings.get();
+        conflict_inputs_rev.track();
         let day_filter = selected_day.get();
 
         let view_edge_filter = match active_tab.get() {
@@ -680,22 +526,15 @@ pub fn App(
             AppTab::Infrastructure => None,
         };
 
-        let visible_lines: Vec<_> = current_lines
-            .into_iter()
+        let visible_line_ids: Vec<Uuid> = lines
+            .get_untracked()
+            .iter()
             .filter(|line| line.visible)
+            .map(|line| line.id)
             .collect();
 
-        let proj = current_project.get_untracked();
-        let project_bytes = match serialize_project_to_bytes(&proj) {
-            Ok(b) => b,
-            Err(e) => {
-                log!("Failed to serialize project for conflict detection: {}", e);
-                return;
-            }
-        };
-
         debounced_detect_conflicts.update_value(|f| {
-            f((project_bytes, visible_lines, current_settings, day_filter, view_edge_filter));
+            f((visible_line_ids, day_filter, view_edge_filter));
         });
     });
 
@@ -707,7 +546,7 @@ pub fn App(
         set_viewport_states.update(|vs| {
             vs.insert(view_id, viewport);
         });
-        set_views.update(|v| v.push(new_view));
+        set_views.legacy_set_views_with(|v| v.push(new_view));
         let tab_id = view_id.to_string();
         set_window_tabs.update(|tabs| {
             if !tabs.contains(&tab_id) {
@@ -746,7 +585,7 @@ pub fn App(
 
     let on_rename_view = move |view_id: Uuid, new_name: String| {
         if !new_name.trim().is_empty() {
-            set_views.update(|v| {
+            set_views.legacy_set_views_with(|v| {
                 if let Some(view) = v.iter_mut().find(|view| view.id == view_id) {
                     view.set_name(new_name.trim().to_string());
                 }
@@ -846,8 +685,8 @@ pub fn App(
                 ev.prevent_default();
                 spawn_local(async move {
                     match crate::tauri_bridge::backend_undo().await {
-                        Ok(true) => show_toast("Undoing last change".to_string()),
-                        Ok(false) => show_toast("Nothing to undo".to_string()),
+                        Ok(Some(label)) => show_toast(format!("Undo: {label}")),
+                        Ok(None) => show_toast("Nothing to undo".to_string()),
                         Err(e) => leptos::logging::error!("Undo failed: {e}"),
                     }
                 });
@@ -856,8 +695,8 @@ pub fn App(
                 ev.prevent_default();
                 spawn_local(async move {
                     match crate::tauri_bridge::backend_redo().await {
-                        Ok(true) => show_toast("Redoing last change".to_string()),
-                        Ok(false) => show_toast("Nothing to redo".to_string()),
+                        Ok(Some(label)) => show_toast(format!("Redo: {label}")),
+                        Ok(None) => show_toast("Nothing to redo".to_string()),
                         Err(e) => leptos::logging::error!("Redo failed: {e}"),
                     }
                 });

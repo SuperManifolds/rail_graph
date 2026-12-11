@@ -24,7 +24,6 @@ fn emit_result(session: &str, result: &ProjectManagerResult) {
 #[must_use]
 pub fn ProjectManagerChild(init: ProjectManagerInit, session: String) -> impl IntoView {
     let current_project_id = init.current_project_id;
-    let current_project_bytes = init.current_project_bytes;
 
     let (projects, set_projects) = create_signal(Vec::<ProjectMetadata>::new());
     let (error_message, set_error_message) = create_signal(None::<String>);
@@ -197,7 +196,7 @@ pub fn ProjectManagerChild(init: ProjectManagerInit, session: String) -> impl In
         set_new_project_name.set(String::new());
     });
 
-    // Save As: duplicate current project with a new name
+    // Save As: the backend copies its project under the new name and switches to it
     let session_for_save_as = session.clone();
     let handle_save_as = Rc::new(move || {
         let name = save_as_name.get().trim().to_string();
@@ -205,34 +204,13 @@ pub fn ProjectManagerChild(init: ProjectManagerInit, session: String) -> impl In
             set_error_message.set(Some("Project name cannot be empty".to_string()));
             return;
         }
-        let Ok(mut project) = Project::from_bytes(&current_project_bytes) else {
-            set_error_message.set(Some("Failed to read current project".to_string()));
-            return;
-        };
-        project.metadata.name = name;
-        project.metadata.id = uuid::Uuid::new_v4().to_string();
-        project.metadata.created_at = chrono::Utc::now().to_rfc3339();
-        project.metadata.updated_at.clone_from(&project.metadata.created_at);
-
-        match project.serialize_to_bytes() {
-            Ok(bytes) => {
-                let project_id = project.metadata.id.clone();
-                let session = session_for_save_as.clone();
-                leptos::spawn_local(async move {
-                    match tauri_bridge::save_project(&bytes, &project_id).await {
-                        Ok(()) => {
-                            emit_result(&session, &ProjectManagerResult::LoadProject(bytes));
-                        }
-                        Err(e) => {
-                            set_error_message.set(Some(format!("Failed to save project: {e}")));
-                        }
-                    }
-                });
+        let session = session_for_save_as.clone();
+        leptos::spawn_local(async move {
+            match tauri_bridge::save_project_as(&name).await {
+                Ok(_) => emit_result(&session, &ProjectManagerResult::SavedAs),
+                Err(e) => set_error_message.set(Some(format!("Failed to save project: {e}"))),
             }
-            Err(e) => {
-                set_error_message.set(Some(format!("Failed to serialize project: {e}")));
-            }
-        }
+        });
         set_show_save_as_dialog.set(false);
         set_save_as_name.set(String::new());
     });

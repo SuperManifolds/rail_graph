@@ -16,7 +16,8 @@ use std::collections::HashMap;
 const STATION_MARGIN: chrono::Duration = chrono::Duration::seconds(30);
 #[cfg(test)]
 const PLATFORM_BUFFER: chrono::Duration = chrono::Duration::seconds(30);
-const MAX_CONFLICTS: usize = 9999;
+/// Detection stops after this many conflicts; a list this long is truncated.
+pub const MAX_CONFLICTS: usize = 9999;
 
 /// Bitmap for fast station set intersection checks.
 /// Dynamically sized based on max station index.

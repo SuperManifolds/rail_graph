@@ -1,3 +1,4 @@
+use crate::state_sync::LegacyWrite;
 use crate::components::{
     day_selector::DaySelector,
     error_list::ErrorList,
@@ -135,15 +136,15 @@ fn compute_station_index_map(
 #[must_use]
 pub fn TimeGraph(
     lines: ReadSignal<Vec<Line>>,
-    set_lines: WriteSignal<Vec<Line>>,
+    set_lines: LegacyWrite<Vec<Line>>,
     folders: ReadSignal<Vec<crate::models::LineFolder>>,
-    set_folders: WriteSignal<Vec<crate::models::LineFolder>>,
+    set_folders: LegacyWrite<Vec<crate::models::LineFolder>>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: WriteSignal<RailwayGraph>,
+    set_graph: LegacyWrite<RailwayGraph>,
     legend: ReadSignal<crate::models::Legend>,
-    set_legend: WriteSignal<crate::models::Legend>,
+    set_legend: LegacyWrite<crate::models::Legend>,
     settings: ReadSignal<crate::models::ProjectSettings>,
-    set_settings: WriteSignal<crate::models::ProjectSettings>,
+    set_settings: LegacyWrite<crate::models::ProjectSettings>,
     #[prop(optional)]
     view: Option<GraphView>,
     train_journeys: ReadSignal<std::collections::HashMap<uuid::Uuid, TrainJourney>>,
@@ -168,13 +169,13 @@ pub fn TimeGraph(
     let spacing_mode = Signal::derive(move || legend.get().spacing_mode);
 
     let set_show_conflicts = move |value: bool| {
-        set_legend.update(|l| l.show_conflicts = value);
+        set_legend.legacy_set_legend_with(|l| l.show_conflicts = value);
     };
     let set_show_line_blocks = move |value: bool| {
-        set_legend.update(|l| l.show_line_blocks = value);
+        set_legend.legacy_set_legend_with(|l| l.show_line_blocks = value);
     };
     let set_spacing_mode = move |value: crate::models::SpacingMode| {
-        set_legend.update(|l| l.spacing_mode = value);
+        set_legend.legacy_set_legend_with(|l| l.spacing_mode = value);
     };
 
     // Track hovered journey for block visualization

@@ -57,6 +57,7 @@ fn default_first_stop_wait_time() -> Duration {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum LineStyle {
     #[default]
     Solid,
@@ -66,6 +67,7 @@ pub enum LineStyle {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[derive(Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum ScheduleMode {
     #[default]
     Auto,
