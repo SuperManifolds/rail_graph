@@ -1,6 +1,6 @@
 //! Segment conflict detection for track-based conflicts.
 
-use super::{geometry, ConflictContext, ConflictResults, JourneySegment, MAX_CONFLICTS};
+use super::{geometry, meet, overlap_secs, ConflictContext, ConflictResults, JourneySegment};
 use crate::conflict::types::{Conflict, ConflictType, StationCrossing};
 use crate::constants::BASE_MIDNIGHT;
 use crate::train_journey::TrainJourney;
@@ -122,12 +122,9 @@ pub(super) fn check_segments_for_pair_cached(
                 continue; // Different tracks on same edge, no conflict
             }
 
-            check_segment_pair(
-                seg1, seg2, cached1.idx_min, cached1.idx_max, cached1.edge_index,
-                journey1, journey2, cached1.segment_idx, cached2.segment_idx, ctx, results,
-            );
+            check_segment_pair(cached1, cached2, journey1, journey2, ctx, results);
 
-            if results.conflicts.len() >= MAX_CONFLICTS {
+            if ctx.is_full(results) {
                 return;
             }
         }
@@ -141,17 +138,11 @@ fn has_inherited_timing_at_segment(journey: &TrainJourney, seg_idx: usize) -> bo
     journey.timing_inherited.get(seg_idx + 1).copied().unwrap_or(false)
 }
 
-#[allow(clippy::too_many_arguments, clippy::similar_names, clippy::too_many_lines)]
 fn check_segment_pair(
-    segment1: &JourneySegment,
-    segment2: &JourneySegment,
-    seg1_min: usize,
-    seg1_max: usize,
-    edge_index: usize,
+    cached1: &CachedSegment,
+    cached2: &CachedSegment,
     journey1: &TrainJourney,
     journey2: &TrainJourney,
-    seg1_idx: usize,
-    seg2_idx: usize,
     ctx: &ConflictContext,
     results: &mut ConflictResults,
 ) {
@@ -161,89 +152,19 @@ fn check_segment_pair(
         timing::SEGMENT_PAIR_CALLS.fetch_add(1, Ordering::Relaxed);
     }
 
+    let segment1 = &cached1.segment;
+    let segment2 = &cached2.segment;
+
     // Determine travel directions
     let same_direction = (segment1.idx_start < segment1.idx_end
         && segment2.idx_start < segment2.idx_end)
         || (segment1.idx_start > segment1.idx_end && segment2.idx_start > segment2.idx_end);
 
-    let is_single_track = is_single_track_bidirectional(ctx, edge_index);
+    let is_single_track = is_single_track_bidirectional(ctx, cached1.edge_index);
 
-    // For same-direction on single-track, check time overlap (block violation)
+    // For same-direction on single-track, check block occupancy (block violation)
     if same_direction && is_single_track {
-        // Check if time ranges overlap
-        let time_overlap =
-            segment1.time_start < segment2.time_end && segment2.time_start < segment1.time_end;
-
-        if time_overlap {
-            // Two trains on same single-track block at same time, same direction = block violation
-            // Conflict occurs when the trailing train enters while leading train is still in block
-            let conflict_time = segment1.time_start.max(segment2.time_start);
-
-            // Skip conflicts that occur before the week start (day -1 Sunday)
-            if conflict_time < BASE_MIDNIGHT {
-                return;
-            }
-
-            // Calculate where the leading train is when the trailing train enters
-            let (leading_start, leading_end) = if segment1.time_start < segment2.time_start {
-                (segment1.time_start, segment1.time_end)
-            } else {
-                (segment2.time_start, segment2.time_end)
-            };
-
-            // Calculate progress of leading train at conflict time
-            // Break down durations to avoid precision loss in i64 to f64 conversion
-            let duration = leading_end - leading_start;
-            let elapsed = conflict_time - leading_start;
-
-            let mut position = if duration.num_milliseconds() > 0 {
-                // Use floating point division on Duration to avoid precision loss
-                // Casts truncate for very large durations, but are correct for typical journey segments
-                #[allow(clippy::cast_possible_truncation)]
-                let elapsed_secs = f64::from(elapsed.num_seconds() as i32);
-                #[allow(clippy::cast_possible_truncation)]
-                let elapsed_subsec_ms = f64::from((elapsed.num_milliseconds() % 1000) as i32);
-                #[allow(clippy::cast_possible_truncation)]
-                let duration_secs = f64::from(duration.num_seconds() as i32);
-                #[allow(clippy::cast_possible_truncation)]
-                let duration_subsec_ms = f64::from((duration.num_milliseconds() % 1000) as i32);
-
-                let elapsed_total = elapsed_secs + elapsed_subsec_ms / 1000.0;
-                let duration_total = duration_secs + duration_subsec_ms / 1000.0;
-
-                (elapsed_total / duration_total).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-
-            // If traveling backward (from higher to lower index), invert position
-            // because rendering expects position relative to seg1_min -> seg1_max
-            let traveling_backward = segment1.idx_start > segment1.idx_end;
-            if traveling_backward {
-                position = 1.0 - position;
-            }
-
-            let timing_uncertain = has_inherited_timing_at_segment(journey1, seg1_idx)
-                || has_inherited_timing_at_segment(journey2, seg2_idx);
-
-            results.conflicts.push(Conflict {
-                time: conflict_time,
-                position,
-                station1_idx: seg1_min,
-                station2_idx: seg1_max,
-                journey1_id: journey1.train_number.clone(),
-                journey2_id: journey2.train_number.clone(),
-                conflict_type: ConflictType::BlockViolation,
-                segment1_times: Some((segment1.time_start, segment1.time_end)),
-                segment2_times: Some((segment2.time_start, segment2.time_end)),
-                platform_idx: None,
-                edge_index: Some(edge_index),
-                timing_uncertain,
-                actual1_times: None,
-                actual2_times: None,
-            });
-        }
-
+        check_single_track_follow(cached1, cached2, journey1, journey2, ctx, results);
         return;
     }
 
@@ -261,6 +182,9 @@ fn check_segment_pair(
         segment2.idx_start,
         segment2.idx_end,
     ) else {
+        if same_direction {
+            check_headway(cached1, cached2, journey1, journey2, ctx, results);
+        }
         return;
     };
 
@@ -291,6 +215,13 @@ fn check_segment_pair(
                 journey1_id: journey1.train_number.clone(),
                 journey2_id: journey2.train_number.clone(),
             });
+            if is_single_track {
+                let meet = Meet { station_idx, time: intersection.time };
+                check_crossing_meet(cached1, cached2, journey1, journey2, meet, ctx, results);
+            }
+        }
+        if same_direction {
+            check_headway(cached1, cached2, journey1, journey2, ctx, results);
         }
 
         return;
@@ -313,24 +244,286 @@ fn check_segment_pair(
     // Store segment timing for all conflict types (BlockViolation, HeadOn, Overtaking).
     // This enables block visualization when hovering over any conflict, showing
     // the time ranges when each train occupied the conflicting track segment.
-    let timing_uncertain = has_inherited_timing_at_segment(journey1, seg1_idx)
-        || has_inherited_timing_at_segment(journey2, seg2_idx);
+    let times1 = (segment1.time_start, segment1.time_end);
+    let times2 = (segment2.time_start, segment2.time_end);
+    results.conflicts.push(Conflict {
+        position: intersection.position,
+        station1_idx: cached1.idx_min,
+        station2_idx: cached1.idx_max,
+        segment1_times: Some(times1),
+        segment2_times: Some(times2),
+        edge_index: Some(cached1.edge_index),
+        timing_uncertain: pair_timing_uncertain(cached1, cached2, journey1, journey2),
+        overlap_s: overlap_secs(times1, times2),
+        ..Conflict::between(conflict_type, intersection.time, journey1, journey2)
+    });
+}
+
+fn pair_timing_uncertain(
+    cached1: &CachedSegment,
+    cached2: &CachedSegment,
+    journey1: &TrainJourney,
+    journey2: &TrainJourney,
+) -> bool {
+    has_inherited_timing_at_segment(journey1, cached1.segment_idx)
+        || has_inherited_timing_at_segment(journey2, cached2.segment_idx)
+}
+
+/// Where two same-direction trains first hold one block of an edge at once.
+struct SharedBlock {
+    /// When the second train enters the first block both hold.
+    time: NaiveDateTime,
+    /// Where that block starts, as a fraction of the edge from where the
+    /// trains enter it.
+    entry_fraction: f64,
+    /// The longest time both hold any one block, in seconds.
+    overlap_s: i64,
+}
+
+/// The block ends a train meets on its segment's edge and track, when the
+/// edge has blocks that way.
+fn block_fractions<'a>(ctx: &'a ConflictContext, cached: &CachedSegment) -> Option<&'a [f64]> {
+    ctx.serializable_ctx
+        .edge_blocks
+        .get(&cached.edge_index)?
+        .fractions(cached.track_index, cached.segment.idx_start)
+}
+
+/// A segment's duration scaled by a fraction between 0 and 1.
+fn scale(duration: std::time::Duration, fraction: f64) -> chrono::Duration {
+    chrono::Duration::from_std(duration.mul_f64(fraction)).unwrap_or_else(|_| chrono::Duration::zero())
+}
+
+/// When a train holds each block of its segment, entering and leaving each
+/// at its average speed over the segment.
+fn sub_block_times(segment: &JourneySegment, fractions: &[f64]) -> Vec<(NaiveDateTime, NaiveDateTime)> {
+    let duration = (segment.time_end - segment.time_start).to_std().unwrap_or_default();
+    let bounds: Vec<NaiveDateTime> = std::iter::once(segment.time_start)
+        .chain(fractions.iter().map(|&f| segment.time_start + scale(duration, f)))
+        .chain(std::iter::once(segment.time_end))
+        .collect();
+    bounds.windows(2).map(|pair| (pair[0], pair[1])).collect()
+}
+
+/// The first block two same-direction trains on one track hold at once.
+/// Edges without blocks are one block.
+fn shared_block(cached1: &CachedSegment, cached2: &CachedSegment, ctx: &ConflictContext) -> Option<SharedBlock> {
+    let (segment1, segment2) = (&cached1.segment, &cached2.segment);
+    let Some(fractions) = block_fractions(ctx, cached1) else {
+        let times1 = (segment1.time_start, segment1.time_end);
+        let times2 = (segment2.time_start, segment2.time_end);
+        let overlaps = times1.0 < times2.1 && times2.0 < times1.1;
+        return overlaps.then(|| SharedBlock {
+            time: times1.0.max(times2.0),
+            entry_fraction: 0.0,
+            overlap_s: overlap_secs(times1, times2),
+        });
+    };
+    let starts = std::iter::once(0.0).chain(fractions.iter().copied());
+    let blocks1 = sub_block_times(segment1, fractions);
+    let blocks2 = sub_block_times(segment2, fractions);
+    let shared: Vec<_> = starts
+        .zip(blocks1.iter().zip(&blocks2))
+        .filter(|(_, (a, b))| a.0 < b.1 && b.0 < a.1)
+        .collect();
+    let (entry_fraction, (a, b)) = shared.first()?;
+    Some(SharedBlock {
+        time: a.0.max(b.0),
+        entry_fraction: *entry_fraction,
+        overlap_s: shared
+            .iter()
+            .map(|(_, (a, b))| overlap_secs(**a, **b))
+            .max()
+            .unwrap_or(0),
+    })
+}
+
+/// Two trains in the same direction on single track: a block violation
+/// when they hold one block at once.
+fn check_single_track_follow(
+    cached1: &CachedSegment,
+    cached2: &CachedSegment,
+    journey1: &TrainJourney,
+    journey2: &TrainJourney,
+    ctx: &ConflictContext,
+    results: &mut ConflictResults,
+) {
+    let (segment1, segment2) = (&cached1.segment, &cached2.segment);
+    let Some(shared) = shared_block(cached1, cached2, ctx) else {
+        return;
+    };
+    // Two trains on same single-track block at same time, same direction = block violation
+    // Conflict occurs when the trailing train enters while leading train is still in block
+    let conflict_time = shared.time;
+
+    // Skip conflicts that occur before the week start (day -1 Sunday)
+    if conflict_time < BASE_MIDNIGHT {
+        return;
+    }
+
+    // Calculate where the leading train is when the trailing train enters
+    let (leading_start, leading_end) = if segment1.time_start < segment2.time_start {
+        (segment1.time_start, segment1.time_end)
+    } else {
+        (segment2.time_start, segment2.time_end)
+    };
+
+    // Calculate progress of leading train at conflict time
+    // Break down durations to avoid precision loss in i64 to f64 conversion
+    let duration = leading_end - leading_start;
+    let elapsed = conflict_time - leading_start;
+
+    let mut position = if duration.num_milliseconds() > 0 {
+        // Use floating point division on Duration to avoid precision loss
+        // Casts truncate for very large durations, but are correct for typical journey segments
+        #[allow(clippy::cast_possible_truncation)]
+        let elapsed_secs = f64::from(elapsed.num_seconds() as i32);
+        #[allow(clippy::cast_possible_truncation)]
+        let elapsed_subsec_ms = f64::from((elapsed.num_milliseconds() % 1000) as i32);
+        #[allow(clippy::cast_possible_truncation)]
+        let duration_secs = f64::from(duration.num_seconds() as i32);
+        #[allow(clippy::cast_possible_truncation)]
+        let duration_subsec_ms = f64::from((duration.num_milliseconds() % 1000) as i32);
+
+        let elapsed_total = elapsed_secs + elapsed_subsec_ms / 1000.0;
+        let duration_total = duration_secs + duration_subsec_ms / 1000.0;
+
+        (elapsed_total / duration_total).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // If traveling backward (from higher to lower index), invert position
+    // because rendering expects position relative to seg1_min -> seg1_max
+    let traveling_backward = segment1.idx_start > segment1.idx_end;
+    if traveling_backward {
+        position = 1.0 - position;
+    }
 
     results.conflicts.push(Conflict {
-        time: intersection.time,
-        position: intersection.position,
-        station1_idx: seg1_min,
-        station2_idx: seg1_max,
-        journey1_id: journey1.train_number.clone(),
-        journey2_id: journey2.train_number.clone(),
-        conflict_type,
+        position,
+        station1_idx: cached1.idx_min,
+        station2_idx: cached1.idx_max,
         segment1_times: Some((segment1.time_start, segment1.time_end)),
         segment2_times: Some((segment2.time_start, segment2.time_end)),
-        platform_idx: None,
-        edge_index: Some(edge_index),
-        timing_uncertain,
-        actual1_times: None,
-        actual2_times: None,
+        edge_index: Some(cached1.edge_index),
+        timing_uncertain: pair_timing_uncertain(cached1, cached2, journey1, journey2),
+        overlap_s: shared.overlap_s,
+        ..Conflict::between(ConflictType::BlockViolation, conflict_time, journey1, journey2)
+    });
+}
+
+/// Where two trains following on one track are too close: the time, the
+/// place as a fraction of the edge from where they enter, and the seconds
+/// short of the headway.
+fn headway_shortfall(
+    cached1: &CachedSegment,
+    cached2: &CachedSegment,
+    ctx: &ConflictContext,
+) -> Option<(NaiveDateTime, f64, i64)> {
+    if block_fractions(ctx, cached1).is_some() {
+        let shared = shared_block(cached1, cached2, ctx)?;
+        return Some((shared.time, shared.entry_fraction, shared.overlap_s));
+    }
+    let (segment1, segment2) = (&cached1.segment, &cached2.segment);
+    let headway = ctx.minimum_headway;
+    let entry_gap = (segment1.time_start - segment2.time_start).abs();
+    if entry_gap < headway {
+        let time = segment1.time_start.max(segment2.time_start);
+        return Some((time, 0.0, (headway - entry_gap).num_seconds()));
+    }
+    let exit_gap = (segment1.time_end - segment2.time_end).abs();
+    (exit_gap < headway).then(|| {
+        let time = segment1.time_end.max(segment2.time_end);
+        (time, 1.0, (headway - exit_gap).num_seconds())
+    })
+}
+
+/// Two trains in the same direction on one track of an edge that is not
+/// single track: a headway conflict when they enter or leave closer than
+/// the minimum headway, or, on an edge with blocks, hold one block at once.
+fn check_headway(
+    cached1: &CachedSegment,
+    cached2: &CachedSegment,
+    journey1: &TrainJourney,
+    journey2: &TrainJourney,
+    ctx: &ConflictContext,
+    results: &mut ConflictResults,
+) {
+    let Some((time, entry_fraction, overlap_s)) = headway_shortfall(cached1, cached2, ctx) else {
+        return;
+    };
+    if time < BASE_MIDNIGHT {
+        return;
+    }
+    let (segment1, segment2) = (&cached1.segment, &cached2.segment);
+    // Positions run from the lower station index to the higher one
+    let position = if segment1.idx_start < segment1.idx_end {
+        entry_fraction
+    } else {
+        1.0 - entry_fraction
+    };
+    results.conflicts.push(Conflict {
+        position,
+        station1_idx: cached1.idx_min,
+        station2_idx: cached1.idx_max,
+        segment1_times: Some((segment1.time_start, segment1.time_end)),
+        segment2_times: Some((segment2.time_start, segment2.time_end)),
+        edge_index: Some(cached1.edge_index),
+        timing_uncertain: pair_timing_uncertain(cached1, cached2, journey1, journey2),
+        overlap_s,
+        ..Conflict::between(ConflictType::Headway, time, journey1, journey2)
+    });
+}
+
+/// A crossing of two trains at a station.
+#[derive(Debug, Clone, Copy)]
+struct Meet {
+    station_idx: usize,
+    time: NaiveDateTime,
+}
+
+/// The platform a train uses at one end of its segment.
+fn platform_at(journey: &TrainJourney, cached: &CachedSegment, station_idx: usize) -> usize {
+    journey.segments.get(cached.segment_idx).map_or(0, |segment| {
+        if cached.segment.idx_end == station_idx {
+            segment.destination_platform
+        } else {
+            segment.origin_platform
+        }
+    })
+}
+
+/// Two trains crossing at a station on single track: an invalid meet when
+/// the station cannot hold both of them.
+fn check_crossing_meet(
+    cached1: &CachedSegment,
+    cached2: &CachedSegment,
+    journey1: &TrainJourney,
+    journey2: &TrainJourney,
+    meet: Meet,
+    ctx: &ConflictContext,
+    results: &mut ConflictResults,
+) {
+    let Some(problem) = meet::problem(
+        ctx,
+        meet.station_idx,
+        (journey1.line_id, platform_at(journey1, cached1, meet.station_idx)),
+        (journey2.line_id, platform_at(journey2, cached2, meet.station_idx)),
+    ) else {
+        return;
+    };
+    let times1 = (cached1.segment.time_start, cached1.segment.time_end);
+    let times2 = (cached2.segment.time_start, cached2.segment.time_end);
+    results.conflicts.push(Conflict {
+        station1_idx: meet.station_idx,
+        station2_idx: meet.station_idx,
+        segment1_times: Some(times1),
+        segment2_times: Some(times2),
+        platform_idx: problem.platform(),
+        timing_uncertain: pair_timing_uncertain(cached1, cached2, journey1, journey2),
+        overlap_s: overlap_secs(times1, times2),
+        ..Conflict::between(ConflictType::InvalidMeet, meet.time, journey1, journey2)
     });
 }
 

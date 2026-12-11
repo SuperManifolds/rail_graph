@@ -99,9 +99,8 @@ pub fn journeys(
         .collect()
 }
 
-/// Order of journeys handed to the detector. Detection stops at
-/// `MAX_CONFLICTS`, so only a fixed order gives the same truncated list on
-/// every call.
+/// Order of journeys handed to the detector. Detection stops at its cap, so
+/// only a fixed order gives the same truncated list on every call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JourneyOrder {
     /// As generated: fastest, but a truncated list may differ between calls.
@@ -111,7 +110,8 @@ pub enum JourneyOrder {
 }
 
 /// Detect conflicts between the lines in `line_ids`, using the project's
-/// conflict settings.
+/// conflict settings and the lines' train lengths. Detection stops after
+/// `cap` conflicts.
 #[must_use]
 pub fn detect(
     input: &ConflictInput,
@@ -119,6 +119,7 @@ pub fn detect(
     day: Option<chrono::Weekday>,
     view_edges: Option<&[usize]>,
     order: JourneyOrder,
+    cap: usize,
 ) -> ConflictReport {
     let lines = select_lines(input, line_ids, view_edges);
     let mut journeys = journeys(&input.graph, &lines, day);
@@ -139,7 +140,10 @@ pub fn detect(
         input.settings.station_margin,
         input.settings.minimum_separation,
         input.settings.ignore_same_direction_platform_conflicts,
-    );
+    )
+    .with_spacing(input.settings.minimum_headway, input.settings.junction_clearance)
+    .with_lines(&lines)
+    .with_max_conflicts(cap);
     let (conflicts, crossings) = detect_line_conflicts(&journeys, &context);
     ConflictReport {
         conflicts,

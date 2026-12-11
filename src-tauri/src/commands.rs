@@ -156,6 +156,7 @@ pub async fn detect_conflicts(
             day_filter,
             view_edge_filter.as_deref(),
             conflicts::JourneyOrder::AsGenerated,
+            railgraph_core::conflict::DEFAULT_MAX_CONFLICTS,
         );
         rmp_serde::to_vec(&report.conflicts)
             .map_err(|e| format!("Failed to serialize conflicts: {e}"))

@@ -1,9 +1,17 @@
 mod geometry;
+mod group;
+mod junction;
+mod meet;
 mod platform;
 mod segment;
 mod types;
 
-pub use types::{Conflict, ConflictType, SerializableConflictContext, StationCrossing};
+pub use group::{group_conflicts, ConflictGroup};
+pub use types::{
+    BlockCuts, Conflict, ConflictType, EdgeBlocks, SerializableConflictContext, StationCrossing,
+    StationInfo, DEFAULT_MAX_CONFLICTS,
+};
+use junction::JunctionPassage;
 use platform::PlatformOccupancy;
 use segment::CachedSegment;
 
@@ -16,8 +24,6 @@ use std::collections::HashMap;
 const STATION_MARGIN: chrono::Duration = chrono::Duration::seconds(30);
 #[cfg(test)]
 const PLATFORM_BUFFER: chrono::Duration = chrono::Duration::seconds(30);
-/// Detection stops after this many conflicts; a list this long is truncated.
-pub const MAX_CONFLICTS: usize = 9999;
 
 /// Bitmap for fast station set intersection checks.
 /// Dynamically sized based on max station index.
@@ -62,6 +68,14 @@ struct ConflictResults {
     station_crossings: Vec<StationCrossing>,
 }
 
+/// Seconds two time ranges overlap, or 0 when they don't.
+fn overlap_secs(
+    a: (NaiveDateTime, NaiveDateTime),
+    b: (NaiveDateTime, NaiveDateTime),
+) -> i64 {
+    (a.1.min(b.1) - a.0.max(b.0)).num_seconds().max(0)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct JourneySegment {
     time_start: NaiveDateTime,
@@ -76,6 +90,15 @@ struct ConflictContext<'a> {
     station_margin: chrono::Duration,
     minimum_separation: chrono::Duration,
     ignore_same_direction_platform_conflicts: bool,
+    minimum_headway: chrono::Duration,
+    junction_clearance: chrono::Duration,
+    max_conflicts: usize,
+}
+
+impl ConflictContext<'_> {
+    fn is_full(&self, results: &ConflictResults) -> bool {
+        results.conflicts.len() >= self.max_conflicts
+    }
 }
 
 mod timing {
@@ -123,6 +146,9 @@ pub fn detect_line_conflicts(
         station_margin: chrono::Duration::seconds(serializable_ctx.station_margin_secs),
         minimum_separation: chrono::Duration::seconds(serializable_ctx.minimum_separation_secs),
         ignore_same_direction_platform_conflicts: serializable_ctx.ignore_same_direction_platform_conflicts,
+        minimum_headway: chrono::Duration::seconds(serializable_ctx.minimum_headway_secs),
+        junction_clearance: chrono::Duration::seconds(serializable_ctx.junction_clearance_secs),
+        max_conflicts: serializable_ctx.max_conflicts,
     };
 
     {
@@ -230,6 +256,19 @@ fn detect_conflicts_sweep_line(
     let platform_occupancies: Vec<_> = platform_data.iter().map(|(occs, _)| occs).collect();
     let station_bitmaps: Vec<_> = platform_data.iter().map(|(_, bm)| bm).collect();
 
+    // Stops at platforms shorter than the train, one list per journey
+    let mut too_short: Vec<Vec<Conflict>> = train_journeys
+        .iter()
+        .zip(&platform_occupancies)
+        .map(|(journey, occupancies)| platform::too_short_conflicts(journey, occupancies, ctx))
+        .collect();
+
+    // Passages through flat junctions, in travel order, one list per journey
+    let junction_passages: Vec<Vec<JunctionPassage>> = train_journeys
+        .iter()
+        .map(|journey| junction::extract_passages(journey, ctx))
+        .collect();
+
     // Pre-build segment lists with resolved indices and pre-computed bounds for all journeys
     // Also build station pair sets for quick edge-sharing checks
     let segment_data: Vec<_> = train_journeys
@@ -258,11 +297,18 @@ fn detect_conflicts_sweep_line(
 
     // For each journey, only compare with journeys that could overlap in time
     for i in 0..journey_times.len() {
-        if results.conflicts.len() >= MAX_CONFLICTS {
+        if ctx.is_full(results) {
             break;
         }
 
         let (start_i, end_i, idx_i) = journey_times[i];
+        let room = ctx.max_conflicts - results.conflicts.len();
+        let mut own = std::mem::take(&mut too_short[idx_i]);
+        own.truncate(room);
+        results.conflicts.append(&mut own);
+        if ctx.is_full(results) {
+            break;
+        }
         let journey_i = &train_journeys[idx_i];
         let plat_occ_i = &platform_occupancies[idx_i];
         let seg_list_i = segment_lists[idx_i];
@@ -302,10 +348,11 @@ fn detect_conflicts_sweep_line(
             check_journey_pair_with_all_cached(
                 journey_i, journey_j, ctx, results,
                 plat_occ_i, plat_occ_j, seg_list_i, seg_list_j,
+                (&junction_passages[idx_i], &junction_passages[*idx_j]),
                 shares_stations, shares_station_pairs,
             );
 
-            if results.conflicts.len() >= MAX_CONFLICTS {
+            if ctx.is_full(results) {
                 break;
             }
         }
@@ -330,6 +377,7 @@ fn check_journey_pair_with_all_cached(
     plat_occ2: &[PlatformOccupancy],
     seg_list1: &[CachedSegment],
     seg_list2: &[CachedSegment],
+    passages: (&[JunctionPassage], &[JunctionPassage]),
     shares_stations: bool,
     shares_station_pairs: bool,
 ) {
@@ -343,12 +391,22 @@ fn check_journey_pair_with_all_cached(
     }
 
     // Skip segment comparison if journeys share no station pairs
-    if !shares_station_pairs {
+    if !shares_station_pairs || ctx.is_full(results) {
         return;
     }
 
     segment::check_segments_for_pair_cached(journey1, journey2, ctx, results, seg_list1, seg_list2);
+    if ctx.is_full(results) {
+        return;
+    }
+
+    // Conflicting junction movements always share the section on one side
+    // of the junction, so they share a station pair.
+    junction::check_junction_conflicts(journey1, journey2, ctx, results, passages.0, passages.1);
 }
+
+#[cfg(test)]
+mod rule_tests;
 
 #[cfg(test)]
 mod tests {
@@ -377,6 +435,11 @@ mod tests {
             timing_uncertain: false,
             actual1_times: None,
             actual2_times: None,
+            line1_id: uuid::Uuid::nil(),
+            line2_id: uuid::Uuid::nil(),
+            forward1: true,
+            forward2: false,
+            overlap_s: 0,
         };
 
         assert_eq!(conflict.type_name(), "Head-on Conflict");
@@ -403,6 +466,11 @@ mod tests {
             timing_uncertain: false,
             actual1_times: None,
             actual2_times: None,
+            line1_id: uuid::Uuid::nil(),
+            line2_id: uuid::Uuid::nil(),
+            forward1: true,
+            forward2: false,
+            overlap_s: 0,
         };
 
         let message = conflict.format_message("Station 1", "Station 2");
@@ -439,6 +507,11 @@ mod tests {
             timing_uncertain: false,
             actual1_times: None,
             actual2_times: None,
+            line1_id: uuid::Uuid::nil(),
+            line2_id: uuid::Uuid::nil(),
+            forward1: true,
+            forward2: false,
+            overlap_s: 0,
         };
 
         let message = conflict.format_message("Central Station", "Central Station");
@@ -466,6 +539,11 @@ mod tests {
             timing_uncertain: false,
             actual1_times: None,
             actual2_times: None,
+            line1_id: uuid::Uuid::nil(),
+            line2_id: uuid::Uuid::nil(),
+            forward1: true,
+            forward2: false,
+            overlap_s: 0,
         };
 
         let message = conflict.format_message("A", "B");
@@ -547,6 +625,9 @@ mod tests {
             station_margin: STATION_MARGIN,
             minimum_separation: PLATFORM_BUFFER,
             ignore_same_direction_platform_conflicts: false,
+            minimum_headway: chrono::Duration::seconds(crate::models::DEFAULT_MINIMUM_HEADWAY_S),
+            junction_clearance: chrono::Duration::seconds(crate::models::DEFAULT_JUNCTION_CLEARANCE_S),
+            max_conflicts: DEFAULT_MAX_CONFLICTS,
         };
 
         assert!(segment::is_single_track_bidirectional(&ctx, edge1.index()));

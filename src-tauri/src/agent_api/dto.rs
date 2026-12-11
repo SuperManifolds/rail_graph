@@ -4,7 +4,7 @@
 
 use chrono::{NaiveDateTime, Weekday};
 use petgraph::stable_graph::{EdgeIndex, NodeIndex};
-use railgraph_core::conflict::{Conflict, ConflictType, StationCrossing};
+use railgraph_core::conflict::{Conflict, ConflictGroup, ConflictType, StationCrossing};
 use railgraph_core::models::{
     DaysOfWeek, GraphView, Legend, Line, LineFolder, ManualDeparture, Node, ProjectSettings, RailwayGraph,
     RouteSegment, TrackDirection,
@@ -28,6 +28,15 @@ pub fn event_time(time: NaiveDateTime) -> String {
 
 fn duration_s(duration: chrono::Duration) -> i64 {
     duration.num_seconds()
+}
+
+/// A train's direction on its line: `forward` or `return`.
+fn direction(is_forward: bool) -> &'static str {
+    if is_forward {
+        "forward"
+    } else {
+        "return"
+    }
 }
 
 /// Ids for graph objects under the current generations.
@@ -394,6 +403,8 @@ pub struct SettingsDto {
     pub minimum_separation_s: i64,
     pub station_margin_s: i64,
     pub ignore_same_direction_platform_conflicts: bool,
+    pub minimum_headway_s: i64,
+    pub junction_clearance_s: i64,
 }
 
 impl SettingsDto {
@@ -406,6 +417,8 @@ impl SettingsDto {
             station_margin_s: duration_s(settings.station_margin),
             ignore_same_direction_platform_conflicts: settings
                 .ignore_same_direction_platform_conflicts,
+            minimum_headway_s: duration_s(settings.minimum_headway),
+            junction_clearance_s: duration_s(settings.junction_clearance),
         }
     }
 }
@@ -465,11 +478,7 @@ impl JourneyDto {
             id: journey.id.to_string(),
             line: ObjectId::Line(journey.line_id).to_string(),
             train_number: journey.train_number.clone(),
-            direction: if journey.is_forward {
-                "forward"
-            } else {
-                "return"
-            },
+            direction: direction(journey.is_forward),
             departure: event_time(journey.departure_time),
             stops: journey
                 .station_times
@@ -491,8 +500,24 @@ pub fn conflict_type_name(kind: ConflictType) -> &'static str {
         ConflictType::Overtaking => "overtaking",
         ConflictType::BlockViolation => "block_violation",
         ConflictType::PlatformViolation => "platform_violation",
+        ConflictType::InvalidMeet => "invalid_meet",
+        ConflictType::PlatformTooShort => "platform_too_short",
+        ConflictType::Headway => "headway",
+        ConflictType::Junction => "junction",
     }
 }
+
+/// Every conflict type name `conflict_type_name` returns.
+pub const CONFLICT_TYPE_NAMES: [&str; 8] = [
+    "head_on",
+    "overtaking",
+    "block_violation",
+    "platform_violation",
+    "invalid_meet",
+    "platform_too_short",
+    "headway",
+    "junction",
+];
 
 #[derive(Debug, Serialize)]
 pub struct ConflictDto {
@@ -508,6 +533,13 @@ pub struct ConflictDto {
     /// Position between the two nodes, 0 to 1.
     pub position: f64,
     pub timing_uncertain: bool,
+    pub line1: String,
+    pub line2: String,
+    /// `forward` or `return`.
+    pub direction1: &'static str,
+    pub direction2: &'static str,
+    /// Seconds the two trains' occupations overlap; 0 for a conflict of one train.
+    pub overlap_s: i64,
 }
 
 impl ConflictDto {
@@ -524,6 +556,38 @@ impl ConflictDto {
             platform: conflict.platform_idx,
             position: conflict.position,
             timing_uncertain: conflict.timing_uncertain,
+            line1: ObjectId::Line(conflict.line1_id).to_string(),
+            line2: ObjectId::Line(conflict.line2_id).to_string(),
+            direction1: direction(conflict.forward1),
+            direction2: direction(conflict.forward2),
+            overlap_s: conflict.overlap_s,
+        }
+    }
+}
+
+/// Conflicts of one type at one place between trains of the same two lines
+/// running the same directions. The conflict fields are the group's first
+/// conflict, except `overlap_s`, the longest overlap in the group.
+#[derive(Debug, Serialize)]
+pub struct ConflictGroupDto {
+    #[serde(flatten)]
+    pub conflict: ConflictDto,
+    pub count: usize,
+    pub first_time: String,
+    /// Seconds between occurrences that at least half of the gaps share,
+    /// or null when the group is irregular or has one conflict.
+    pub period: Option<i64>,
+}
+
+impl ConflictGroupDto {
+    pub fn new(ids: &Ids, station_nodes: &[NodeIndex], group: &ConflictGroup) -> Self {
+        let mut conflict = ConflictDto::new(ids, station_nodes, group.first);
+        conflict.overlap_s = group.max_overlap_s;
+        Self {
+            conflict,
+            count: group.count,
+            first_time: event_time(group.first_time),
+            period: group.period_s,
         }
     }
 }
@@ -558,13 +622,16 @@ pub struct Page<T> {
 }
 
 #[derive(Debug, Serialize)]
-pub struct ConflictPage {
-    /// Matching conflicts across all pages.
+pub struct ConflictPage<T> {
+    /// Matching conflicts (groups when grouped) across all pages.
     pub total: usize,
-    /// True when detection stopped at its cap, so more conflicts exist.
+    /// True when the cap was reached, so more conflicts (or groups) exist.
     pub truncated: bool,
-    /// Matching conflicts by type, across all pages.
+    /// Matching conflicts (groups when grouped) by type, across all pages.
     pub counts_by_type: std::collections::BTreeMap<&'static str, usize>,
-    pub items: Vec<ConflictDto>,
+    /// Matching conflicts in all groups; grouped pages only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflicts: Option<usize>,
+    pub items: Vec<T>,
     pub next_cursor: Option<String>,
 }

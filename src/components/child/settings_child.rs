@@ -266,6 +266,16 @@ pub fn SettingsChild() -> impl IntoView {
         set_setting(op, "Set station margin");
     };
 
+    let handle_minimum_headway_change = move |duration: Duration| {
+        let op = SettingsOp::SetMinimumHeadway { seconds: duration.num_seconds() };
+        set_setting(op, "Set minimum headway");
+    };
+
+    let handle_junction_clearance_change = move |duration: Duration| {
+        let op = SettingsOp::SetJunctionClearance { seconds: duration.num_seconds() };
+        set_setting(op, "Set junction clearance");
+    };
+
     let handle_ignore_same_direction_change = move |ignore: bool| {
         let op = SettingsOp::SetIgnoreSameDirectionPlatformConflicts { ignore };
         set_setting(op, "Set platform conflict check");
@@ -398,6 +408,32 @@ pub fn SettingsChild() -> impl IntoView {
                                 />
                                 <p class="help-text">
                                     "Time margin for determining if track intersections near stations are valid crossings."
+                                </p>
+                            </div>
+
+                            <div class="form-field">
+                                <label>
+                                    "Minimum Headway"
+                                </label>
+                                <DurationInput
+                                    duration=Signal::derive(move || settings.get().minimum_headway)
+                                    on_change=handle_minimum_headway_change
+                                />
+                                <p class="help-text">
+                                    "Minimum time between trains entering or leaving the same track in the same direction, on sections without signal blocks."
+                                </p>
+                            </div>
+
+                            <div class="form-field">
+                                <label>
+                                    "Junction Clearance"
+                                </label>
+                                <DurationInput
+                                    duration=Signal::derive(move || settings.get().junction_clearance)
+                                    on_change=handle_junction_clearance_change
+                                />
+                                <p class="help-text">
+                                    "Minimum time between crossing or merging movements through a junction that is not grade-separated."
                                 </p>
                             </div>
 

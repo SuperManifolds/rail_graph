@@ -1,0 +1,717 @@
+//! Fixtures for the meet, platform length, headway, junction, sub-block and
+//! grouping rules.
+
+use super::*;
+use crate::constants::BASE_DATE;
+use crate::models::{
+    BlockBoundary, BlockDirection, Junction, Junctions, Node, Platform, RailwayGraph, Stations,
+    Track, TrackDirection, Tracks,
+};
+use crate::train_journey::JourneySegment as Leg;
+use petgraph::stable_graph::{EdgeIndex, NodeIndex};
+
+const MARGIN: chrono::Duration = chrono::Duration::seconds(30);
+const BUFFER: chrono::Duration = chrono::Duration::seconds(30);
+const COLOR: &str = "#1F77B4";
+const THICKNESS: f64 = 2.0;
+const LONG_TRAIN_M: f64 = 250.0;
+const SHORT_TRAIN_M: f64 = 150.0;
+
+fn at(h: u32, m: u32, s: u32) -> NaiveDateTime {
+    BASE_DATE.and_hms_opt(h, m, s).expect("valid time")
+}
+
+fn single() -> Vec<Track> {
+    vec![Track {
+        direction: TrackDirection::Bidirectional,
+    }]
+}
+
+fn double() -> Vec<Track> {
+    vec![
+        Track {
+            direction: TrackDirection::Forward,
+        },
+        Track {
+            direction: TrackDirection::Backward,
+        },
+    ]
+}
+
+fn station(
+    graph: &mut RailwayGraph,
+    name: &str,
+    passing_loop: bool,
+    lengths: &[Option<f64>],
+) -> NodeIndex {
+    let node = graph.add_or_get_station(name.to_string());
+    let station = graph
+        .graph
+        .node_weight_mut(node)
+        .and_then(Node::as_station_mut)
+        .expect("station");
+    station.passing_loop = passing_loop;
+    station.platforms = lengths
+        .iter()
+        .enumerate()
+        .map(|(i, &length_m)| Platform {
+            name: (i + 1).to_string(),
+            length_m,
+            arrive_from: Vec::new(),
+        })
+        .collect();
+    node
+}
+
+fn junction(graph: &mut RailwayGraph, name: &str, grade_separated: bool) -> NodeIndex {
+    graph.add_junction(Junction {
+        name: Some(name.to_string()),
+        position: None,
+        routing_rules: Vec::new(),
+        label_position: None,
+        external_id: None,
+        grade_separated,
+    })
+}
+
+/// A leg over `edge` on `track`, from platform `from` to platform `to`.
+fn leg(edge: EdgeIndex, track: usize, from: usize, to: usize) -> Leg {
+    Leg {
+        edge_index: edge.index(),
+        track_index: track,
+        origin_platform: from,
+        destination_platform: to,
+    }
+}
+
+fn journey(
+    name: &str,
+    line: uuid::Uuid,
+    is_forward: bool,
+    stops: &[(NodeIndex, NaiveDateTime, NaiveDateTime)],
+    legs: Vec<Leg>,
+) -> TrainJourney {
+    TrainJourney {
+        id: uuid::Uuid::new_v4(),
+        line_id: line,
+        train_number: name.to_string(),
+        departure_time: stops[0].2,
+        station_times: stops.to_vec(),
+        segments: legs,
+        color: COLOR.to_string(),
+        thickness: THICKNESS,
+        route_start_node: stops.first().map(|s| s.0),
+        route_end_node: stops.last().map(|s| s.0),
+        timing_inherited: vec![false; stops.len()],
+        is_forward,
+    }
+}
+
+fn context(graph: &RailwayGraph) -> SerializableConflictContext {
+    let indices = graph
+        .graph
+        .node_indices()
+        .enumerate()
+        .map(|(position, node)| (node, position))
+        .collect();
+    SerializableConflictContext::from_graph(graph, indices, MARGIN, BUFFER, false)
+}
+
+fn position(graph: &RailwayGraph, node: NodeIndex) -> usize {
+    graph
+        .graph
+        .node_indices()
+        .position(|n| n == node)
+        .expect("node in graph")
+}
+
+fn of_type(conflicts: &[Conflict], kind: ConflictType) -> Vec<&Conflict> {
+    conflicts
+        .iter()
+        .filter(|c| c.conflict_type == kind)
+        .collect()
+}
+
+/// Arna - Takvam - Trengereid on single track. Takvam has the given
+/// platforms and loop flag.
+struct SingleTrack {
+    graph: RailwayGraph,
+    arna: NodeIndex,
+    takvam: NodeIndex,
+    trengereid: NodeIndex,
+    west: EdgeIndex,
+    east: EdgeIndex,
+}
+
+fn single_track(takvam_loop: bool, takvam_platforms: &[Option<f64>]) -> SingleTrack {
+    let mut graph = RailwayGraph::new();
+    let arna = station(&mut graph, "Arna", false, &[None, None]);
+    let takvam = station(&mut graph, "Takvam", takvam_loop, takvam_platforms);
+    let trengereid = station(&mut graph, "Trengereid", false, &[None, None]);
+    let west = graph.add_track(arna, takvam, single(), Some(6.0));
+    let east = graph.add_track(takvam, trengereid, single(), Some(5.0));
+    SingleTrack {
+        graph,
+        arna,
+        takvam,
+        trengereid,
+        west,
+        east,
+    }
+}
+
+/// An eastbound train waiting at Takvam 10:00-10:02 and a westbound one
+/// there from `west_arrival` to `west_departure` on platform `west_platform`.
+fn dwell_meet(
+    net: &SingleTrack,
+    lines: (uuid::Uuid, uuid::Uuid),
+    west_platform: usize,
+    west_times: (NaiveDateTime, NaiveDateTime),
+) -> Vec<TrainJourney> {
+    let east = journey(
+        "R40 1001",
+        lines.0,
+        true,
+        &[
+            (net.arna, at(9, 50, 0), at(9, 50, 0)),
+            (net.takvam, at(10, 0, 0), at(10, 2, 0)),
+            (net.trengereid, at(10, 10, 0), at(10, 10, 0)),
+        ],
+        vec![leg(net.west, 0, 0, 0), leg(net.east, 0, 0, 0)],
+    );
+    let west = journey(
+        "R40 1002",
+        lines.1,
+        false,
+        &[
+            (net.trengereid, at(9, 52, 0), at(9, 52, 0)),
+            (net.takvam, west_times.0, west_times.1),
+            (net.arna, at(10, 12, 0), at(10, 12, 0)),
+        ],
+        vec![
+            leg(net.east, 0, 0, west_platform),
+            leg(net.west, 0, west_platform, 0),
+        ],
+    );
+    vec![east, west]
+}
+
+#[test]
+fn a_meet_at_a_station_without_a_loop_is_invalid() {
+    let net = single_track(false, &[Some(400.0)]);
+    let lines = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let journeys = dwell_meet(&net, lines, 0, (at(10, 0, 30), at(10, 1, 30)));
+    let (conflicts, _) = detect_line_conflicts(&journeys, &context(&net.graph));
+    let meets = of_type(&conflicts, ConflictType::InvalidMeet);
+    assert_eq!(meets.len(), 1, "{conflicts:#?}");
+    let meet = meets[0];
+    assert_eq!(meet.station1_idx, position(&net.graph, net.takvam));
+    assert_eq!(
+        meet.platform_idx, None,
+        "no passing place names no platform"
+    );
+    assert_eq!(meet.time, at(10, 0, 30));
+    assert_eq!(meet.overlap_s, 60);
+    assert_eq!((meet.line1_id, meet.line2_id), lines);
+    assert_eq!((meet.forward1, meet.forward2), (true, false));
+}
+
+#[test]
+fn a_crossing_on_single_track_at_a_station_without_a_loop_is_invalid() {
+    let net = single_track(false, &[None]);
+    let line = uuid::Uuid::new_v4();
+    // The westbound train leaves Takvam ten seconds before the eastbound one
+    // arrives there: a station crossing on the Arna - Takvam section.
+    let east = journey(
+        "R40 1001",
+        line,
+        true,
+        &[
+            (net.arna, at(9, 50, 0), at(9, 50, 0)),
+            (net.takvam, at(10, 0, 0), at(10, 0, 0)),
+        ],
+        vec![leg(net.west, 0, 0, 0)],
+    );
+    let west = journey(
+        "R40 1002",
+        line,
+        false,
+        &[
+            (net.takvam, at(9, 59, 50), at(9, 59, 50)),
+            (net.arna, at(10, 9, 50), at(10, 9, 50)),
+        ],
+        vec![leg(net.west, 0, 0, 0)],
+    );
+    let (conflicts, crossings) = detect_line_conflicts(&[east, west], &context(&net.graph));
+    assert_eq!(crossings.len(), 1);
+    let meets = of_type(&conflicts, ConflictType::InvalidMeet);
+    assert_eq!(meets.len(), 1, "{conflicts:#?}");
+    assert_eq!(meets[0].station1_idx, position(&net.graph, net.takvam));
+    assert_eq!(meets[0].edge_index, None, "a meet is at a node");
+}
+
+#[test]
+fn a_meet_with_both_trains_on_one_loop_platform_is_invalid() {
+    let net = single_track(true, &[Some(400.0), Some(400.0)]);
+    let lines = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let journeys = dwell_meet(&net, lines, 0, (at(10, 0, 30), at(10, 1, 30)));
+    let (conflicts, _) = detect_line_conflicts(&journeys, &context(&net.graph));
+    let meets = of_type(&conflicts, ConflictType::InvalidMeet);
+    assert_eq!(meets.len(), 1, "{conflicts:#?}");
+    assert_eq!(meets[0].platform_idx, Some(0));
+
+    let apart = dwell_meet(&net, lines, 1, (at(10, 0, 30), at(10, 1, 30)));
+    let (conflicts, _) = detect_line_conflicts(&apart, &context(&net.graph));
+    assert!(
+        of_type(&conflicts, ConflictType::InvalidMeet).is_empty(),
+        "{conflicts:#?}"
+    );
+}
+
+#[test]
+fn a_meet_on_a_loop_platform_shorter_than_the_train_is_invalid() {
+    let net = single_track(true, &[Some(300.0), Some(200.0)]);
+    let lines = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    // The westbound train runs through the loop without stopping.
+    let journeys = dwell_meet(&net, lines, 1, (at(10, 1, 0), at(10, 1, 0)));
+    let mut ctx = context(&net.graph);
+    ctx.train_lengths_m.insert(lines.0, SHORT_TRAIN_M);
+    ctx.train_lengths_m.insert(lines.1, LONG_TRAIN_M);
+    let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+    let meets = of_type(&conflicts, ConflictType::InvalidMeet);
+    assert_eq!(meets.len(), 1, "{conflicts:#?}");
+    assert_eq!(meets[0].platform_idx, Some(1), "the 200 m platform");
+    assert!(
+        of_type(&conflicts, ConflictType::PlatformTooShort).is_empty(),
+        "a train running through does not stop"
+    );
+
+    ctx.train_lengths_m.insert(lines.1, SHORT_TRAIN_M);
+    let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+    assert!(
+        of_type(&conflicts, ConflictType::InvalidMeet).is_empty(),
+        "{conflicts:#?}"
+    );
+}
+
+#[test]
+fn a_stop_at_a_platform_shorter_than_the_train_is_reported() {
+    let mut graph = RailwayGraph::new();
+    let bergen = station(&mut graph, "Bergen", false, &[Some(300.0)]);
+    let arna = station(&mut graph, "Arna", false, &[Some(200.0), Some(300.0)]);
+    let dale = station(&mut graph, "Dale", false, &[Some(200.0)]);
+    let voss = station(&mut graph, "Voss", false, &[None]);
+    let a = graph.add_track(bergen, arna, double(), Some(8.0));
+    let b = graph.add_track(arna, dale, double(), Some(30.0));
+    let c = graph.add_track(dale, voss, double(), Some(40.0));
+    let line = uuid::Uuid::new_v4();
+    let run = journey(
+        "R40 1001",
+        line,
+        true,
+        &[
+            (bergen, at(8, 0, 0), at(8, 0, 0)),
+            (arna, at(8, 8, 0), at(8, 9, 0)),
+            (dale, at(8, 30, 0), at(8, 30, 0)),
+            (voss, at(9, 0, 0), at(9, 0, 0)),
+        ],
+        vec![leg(a, 0, 0, 0), leg(b, 0, 0, 0), leg(c, 0, 0, 0)],
+    );
+    let mut ctx = context(&graph);
+    ctx.train_lengths_m.insert(line, LONG_TRAIN_M);
+    let (conflicts, _) = detect_line_conflicts(&[run], &ctx);
+    let short = of_type(&conflicts, ConflictType::PlatformTooShort);
+    // Arna platform 1 is 200 m. Dale is passed without a stop, Bergen fits
+    // and Voss has no known length.
+    assert_eq!(short.len(), 1, "{conflicts:#?}");
+    assert_eq!(short[0].station1_idx, position(&graph, arna));
+    assert_eq!(short[0].platform_idx, Some(0));
+    assert_eq!(short[0].time, at(8, 8, 0));
+    assert_eq!(short[0].journey1_id, short[0].journey2_id);
+}
+
+/// Bergen - Arna on double track; trains on track 0, 10 minutes each.
+fn double_track_followers(
+    entry_gap_s: i64,
+    blocks: &[f64],
+) -> (Vec<Conflict>, (uuid::Uuid, uuid::Uuid)) {
+    let mut graph = RailwayGraph::new();
+    let bergen = station(&mut graph, "Bergen", false, &[None, None]);
+    let arna = station(&mut graph, "Arna", false, &[None, None]);
+    let edge = graph.add_track(bergen, arna, double(), Some(10.0));
+    if let Some(segment) = graph.graph.edge_weight_mut(edge) {
+        segment.blocks = blocks
+            .iter()
+            .map(|&at_km| BlockBoundary {
+                at_km,
+                track: 0,
+                direction: BlockDirection::Forward,
+                signal_id: None,
+            })
+            .collect();
+    }
+    let lines = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let start = at(10, 0, 0);
+    let run = |name: &str, line, offset: i64| {
+        let from = start + chrono::Duration::seconds(offset);
+        let to = from + chrono::Duration::minutes(10);
+        journey(
+            name,
+            line,
+            true,
+            &[(bergen, from, from), (arna, to, to)],
+            vec![leg(edge, 0, 0, 0)],
+        )
+    };
+    let journeys = [
+        run("L1 1001", lines.0, 0),
+        run("L2 2001", lines.1, entry_gap_s),
+    ];
+    let (conflicts, _) = detect_line_conflicts(&journeys, &context(&graph));
+    (conflicts, lines)
+}
+
+#[test]
+fn followers_on_one_track_closer_than_the_headway_conflict() {
+    let (conflicts, lines) = double_track_followers(60, &[]);
+    let headway = of_type(&conflicts, ConflictType::Headway);
+    assert_eq!(headway.len(), 1, "{conflicts:#?}");
+    assert_eq!(headway[0].time, at(10, 1, 0));
+    assert_eq!(headway[0].overlap_s, 60, "120 s headway, 60 s apart");
+    assert!(headway[0].edge_index.is_some());
+    let pair = [headway[0].line1_id, headway[0].line2_id];
+    assert!(pair.contains(&lines.0) && pair.contains(&lines.1));
+    assert!(headway[0].forward1 && headway[0].forward2);
+
+    let (conflicts, _) = double_track_followers(180, &[]);
+    assert!(
+        of_type(&conflicts, ConflictType::Headway).is_empty(),
+        "{conflicts:#?}"
+    );
+}
+
+#[test]
+fn blocks_replace_the_headway_rule_on_their_track() {
+    // Ten 1 km blocks of one minute each: 90 s apart never share a block.
+    let ten_blocks: Vec<f64> = (1..10).map(f64::from).collect();
+    let (conflicts, _) = double_track_followers(90, &ten_blocks);
+    assert!(
+        of_type(&conflicts, ConflictType::Headway).is_empty(),
+        "{conflicts:#?}"
+    );
+    // Two 5 km blocks: 90 s apart share the first block for 3.5 minutes.
+    let (conflicts, _) = double_track_followers(90, &[5.0]);
+    let headway = of_type(&conflicts, ConflictType::Headway);
+    assert_eq!(headway.len(), 1, "{conflicts:#?}");
+    assert_eq!(headway[0].overlap_s, 210);
+}
+
+/// Arna - Dale on single track, 10 km and 10 minutes, with `blocks`.
+fn single_track_followers(second_entry: NaiveDateTime, blocks: &[f64]) -> Vec<Conflict> {
+    let mut graph = RailwayGraph::new();
+    let arna = station(&mut graph, "Arna", false, &[None, None]);
+    let dale = station(&mut graph, "Dale", false, &[None, None]);
+    let edge = graph.add_track(arna, dale, single(), Some(10.0));
+    if let Some(segment) = graph.graph.edge_weight_mut(edge) {
+        segment.blocks = blocks
+            .iter()
+            .map(|&at_km| BlockBoundary {
+                at_km,
+                track: 0,
+                direction: BlockDirection::Both,
+                signal_id: None,
+            })
+            .collect();
+    }
+    let line = uuid::Uuid::new_v4();
+    let run = |name: &str, from: NaiveDateTime| {
+        let to = from + chrono::Duration::minutes(10);
+        journey(
+            name,
+            line,
+            true,
+            &[(arna, from, from), (dale, to, to)],
+            vec![leg(edge, 0, 0, 0)],
+        )
+    };
+    let journeys = [run("R40 1001", at(10, 0, 0)), run("R40 1003", second_entry)];
+    detect_line_conflicts(&journeys, &context(&graph)).0
+}
+
+#[test]
+fn single_track_blocks_are_occupied_one_sub_block_at_a_time() {
+    // Without blocks the whole section is one block, held 10:00-10:10.
+    let whole = single_track_followers(at(10, 6, 0), &[]);
+    assert_eq!(
+        of_type(&whole, ConflictType::BlockViolation).len(),
+        1,
+        "{whole:#?}"
+    );
+    // A signal at 5 km: the first train leaves the first block at 10:05.
+    let split = single_track_followers(at(10, 6, 0), &[5.0]);
+    assert!(
+        of_type(&split, ConflictType::BlockViolation).is_empty(),
+        "{split:#?}"
+    );
+    let close = single_track_followers(at(10, 4, 0), &[5.0]);
+    let violations = of_type(&close, ConflictType::BlockViolation);
+    assert_eq!(violations.len(), 1, "{close:#?}");
+    assert_eq!(violations[0].time, at(10, 4, 0));
+    assert_eq!(violations[0].overlap_s, 60);
+}
+
+/// Voss station T, junction J, and branch stations Myrdal (A) and Flåm (B);
+/// every section double track.
+struct Fork {
+    graph: RailwayGraph,
+    junction: NodeIndex,
+    trunk_station: NodeIndex,
+    a: NodeIndex,
+    b: NodeIndex,
+    trunk: EdgeIndex,
+    to_a: EdgeIndex,
+    to_b: EdgeIndex,
+}
+
+fn fork(grade_separated: bool) -> Fork {
+    let mut graph = RailwayGraph::new();
+    let trunk_station = station(&mut graph, "Voss", false, &[None, None]);
+    let junction = junction(&mut graph, "Myrdal junction", grade_separated);
+    let a = station(&mut graph, "Myrdal", false, &[None, None]);
+    let b = station(&mut graph, "Flåm", false, &[None, None]);
+    let trunk = graph.add_track(trunk_station, junction, double(), Some(5.0));
+    let to_a = graph.add_track(junction, a, double(), Some(5.0));
+    let to_b = graph.add_track(junction, b, double(), Some(5.0));
+    Fork {
+        graph,
+        junction,
+        trunk_station,
+        a,
+        b,
+        trunk,
+        to_a,
+        to_b,
+    }
+}
+
+/// Trains from Myrdal and Flåm to Voss, through the junction `gap_s` apart.
+fn merging(fork: &Fork, gap_s: i64) -> Vec<TrainJourney> {
+    let run = |name: &str, from: NodeIndex, edge: EdgeIndex, offset: i64| {
+        let pass = at(10, 5, 0) + chrono::Duration::seconds(offset);
+        journey(
+            name,
+            uuid::Uuid::new_v4(),
+            false,
+            &[
+                (
+                    from,
+                    pass - chrono::Duration::minutes(5),
+                    pass - chrono::Duration::minutes(5),
+                ),
+                (fork.junction, pass, pass),
+                (
+                    fork.trunk_station,
+                    pass + chrono::Duration::minutes(5),
+                    pass + chrono::Duration::minutes(5),
+                ),
+            ],
+            vec![leg(edge, 1, 0, 0), leg(fork.trunk, 1, 0, 0)],
+        )
+    };
+    vec![
+        run("R41 101", fork.a, fork.to_a, 0),
+        run("FLM 201", fork.b, fork.to_b, gap_s),
+    ]
+}
+
+#[test]
+fn merging_movements_through_a_flat_junction_conflict() {
+    let net = fork(false);
+    let (conflicts, _) = detect_line_conflicts(&merging(&net, 20), &context(&net.graph));
+    let junctions = of_type(&conflicts, ConflictType::Junction);
+    assert_eq!(junctions.len(), 1, "{conflicts:#?}");
+    assert_eq!(
+        junctions[0].station1_idx,
+        position(&net.graph, net.junction)
+    );
+    assert_eq!(junctions[0].edge_index, None);
+    assert_eq!(junctions[0].time, at(10, 5, 20));
+    assert_eq!(junctions[0].overlap_s, 40, "60 s clearance, 20 s apart");
+
+    let (conflicts, _) = detect_line_conflicts(&merging(&net, 90), &context(&net.graph));
+    assert!(
+        of_type(&conflicts, ConflictType::Junction).is_empty(),
+        "{conflicts:#?}"
+    );
+}
+
+#[test]
+fn opposing_movements_through_a_flat_junction_conflict_and_diverging_ones_do_not() {
+    let net = fork(false);
+    let pass = at(10, 5, 0);
+    let minutes = chrono::Duration::minutes;
+    // Voss to Myrdal on track 0, and Flåm to Voss on track 1, 30 s apart.
+    let up = journey(
+        "R41 102",
+        uuid::Uuid::new_v4(),
+        true,
+        &[
+            (net.trunk_station, pass - minutes(5), pass - minutes(5)),
+            (net.junction, pass, pass),
+            (net.a, pass + minutes(5), pass + minutes(5)),
+        ],
+        vec![leg(net.trunk, 0, 0, 0), leg(net.to_a, 0, 0, 0)],
+    );
+    let down_pass = pass + chrono::Duration::seconds(30);
+    let down = journey(
+        "FLM 201",
+        uuid::Uuid::new_v4(),
+        false,
+        &[
+            (net.b, down_pass - minutes(5), down_pass - minutes(5)),
+            (net.junction, down_pass, down_pass),
+            (
+                net.trunk_station,
+                down_pass + minutes(5),
+                down_pass + minutes(5),
+            ),
+        ],
+        vec![leg(net.to_b, 1, 0, 0), leg(net.trunk, 1, 0, 0)],
+    );
+    let (conflicts, _) = detect_line_conflicts(&[up.clone(), down], &context(&net.graph));
+    assert_eq!(
+        of_type(&conflicts, ConflictType::Junction).len(),
+        1,
+        "{conflicts:#?}"
+    );
+
+    // Voss to Myrdal and Voss to Flåm: they part at the junction.
+    let other = journey(
+        "FLM 202",
+        uuid::Uuid::new_v4(),
+        true,
+        &[
+            (
+                net.trunk_station,
+                down_pass - minutes(5),
+                down_pass - minutes(5),
+            ),
+            (net.junction, down_pass, down_pass),
+            (net.b, down_pass + minutes(5), down_pass + minutes(5)),
+        ],
+        vec![leg(net.trunk, 0, 0, 0), leg(net.to_b, 0, 0, 0)],
+    );
+    let (conflicts, _) = detect_line_conflicts(&[up, other], &context(&net.graph));
+    assert!(
+        of_type(&conflicts, ConflictType::Junction).is_empty(),
+        "{conflicts:#?}"
+    );
+}
+
+#[test]
+fn grade_separated_junctions_are_skipped() {
+    let net = fork(true);
+    let (conflicts, _) = detect_line_conflicts(&merging(&net, 20), &context(&net.graph));
+    assert!(
+        of_type(&conflicts, ConflictType::Junction).is_empty(),
+        "{conflicts:#?}"
+    );
+}
+
+#[test]
+fn detection_stops_at_the_cap_given() {
+    let net = fork(false);
+    let journeys: Vec<TrainJourney> = (0..6).flat_map(|i| merging(&net, 5 * i)).collect();
+    let (all, _) = detect_line_conflicts(&journeys, &context(&net.graph));
+    assert!(all.len() > 3);
+    let (capped, _) = detect_line_conflicts(&journeys, &context(&net.graph).with_max_conflicts(3));
+    assert_eq!(capped.len(), 3);
+}
+
+fn grouped_conflict(
+    time: NaiveDateTime,
+    edge: Option<usize>,
+    trains: ((uuid::Uuid, bool), (uuid::Uuid, bool)),
+    overlap_s: i64,
+) -> Conflict {
+    let ((line1, forward1), (line2, forward2)) = trains;
+    Conflict {
+        time,
+        position: 0.5,
+        station1_idx: 3,
+        station2_idx: 4,
+        journey1_id: format!("R40 {}", time.format("%H%M")),
+        journey2_id: format!("R45 {}", time.format("%H%M")),
+        conflict_type: ConflictType::HeadOn,
+        segment1_times: None,
+        segment2_times: None,
+        platform_idx: None,
+        edge_index: edge,
+        timing_uncertain: false,
+        actual1_times: None,
+        actual2_times: None,
+        line1_id: line1,
+        line2_id: line2,
+        forward1,
+        forward2,
+        overlap_s,
+    }
+}
+
+#[test]
+fn conflicts_group_by_type_place_lines_and_directions() {
+    let r40 = (uuid::Uuid::new_v4(), true);
+    let r45 = (uuid::Uuid::new_v4(), false);
+    let mut conflicts: Vec<Conflict> = (0..4)
+        .map(|i| grouped_conflict(at(7 + i, 10, 0), Some(12), (r40, r45), 30 + i64::from(i)))
+        .collect();
+    // The same pair named the other way round joins the group.
+    conflicts.push(grouped_conflict(at(11, 10, 0), Some(12), (r45, r40), 20));
+    // Another section, and the same section with the directions swapped.
+    conflicts.push(grouped_conflict(at(6, 0, 0), Some(13), (r40, r45), 5));
+    conflicts.push(grouped_conflict(
+        at(8, 0, 0),
+        Some(12),
+        ((r40.0, false), (r45.0, true)),
+        5,
+    ));
+    // An irregular pattern on a third section.
+    for (h, m) in [(9, 0), (9, 7), (10, 40), (14, 3)] {
+        conflicts.push(grouped_conflict(at(h, m, 0), Some(14), (r40, r45), 10));
+    }
+
+    let groups = group_conflicts(&conflicts);
+    assert_eq!(groups.len(), 4);
+    let hourly = groups
+        .iter()
+        .find(|g| g.first.edge_index == Some(12) && g.first.forward1)
+        .expect("hourly group");
+    assert_eq!(hourly.count, 5);
+    assert_eq!(hourly.first_time, at(7, 10, 0));
+    assert_eq!(hourly.period_s, Some(3600));
+    assert_eq!(hourly.max_overlap_s, 33);
+    assert_eq!(
+        (hourly.first.line1_id, hourly.first.line2_id),
+        (r40.0, r45.0)
+    );
+    assert_eq!(
+        (hourly.first.forward1, hourly.first.forward2),
+        (true, false)
+    );
+
+    let single = groups
+        .iter()
+        .find(|g| g.first.edge_index == Some(13))
+        .expect("single");
+    assert_eq!((single.count, single.period_s), (1, None));
+    let irregular = groups
+        .iter()
+        .find(|g| g.first.edge_index == Some(14))
+        .expect("irregular");
+    assert_eq!((irregular.count, irregular.period_s), (4, None));
+    // Groups are ordered by their first conflict.
+    assert_eq!(groups[0].first_time, at(6, 0, 0));
+    assert!(groups
+        .windows(2)
+        .all(|w| w[0].first_time <= w[1].first_time));
+}

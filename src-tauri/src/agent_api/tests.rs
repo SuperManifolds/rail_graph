@@ -12,6 +12,7 @@ use std::sync::Arc;
 use railgraph_core::ui_actions::ActivityKind;
 
 use super::presence::{tests::FakeHost, Presence};
+use super::read_tools::tests::crowded_single_track;
 use super::server;
 use crate::file_access::SharedRoots;
 use crate::project_state::tests::{state_with_events, state_with_library};
@@ -602,4 +603,48 @@ fn import_tool_reads_a_sidecar_only_inside_the_file_roots() {
 
     handle.stop();
     std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn get_conflicts_groups_and_caps_over_http() {
+    let (state, _events) = state_with_events(crowded_single_track(1));
+    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, TOKEN)).expect("start");
+    let (auth_name, auth_value) = authorized();
+    let auth = [(auth_name, auth_value.as_str())];
+    let call = |id, arguments: serde_json::Value| {
+        json(&post(handle.addr, &tool_call(id, "get_conflicts", &arguments), &auth))
+    };
+
+    let grouped = call(
+        40,
+        serde_json::json!({"day": "monday", "from": "06:00", "to": "06:59:59", "group": true, "cap": 2}),
+    );
+    assert_eq!(grouped["result"]["isError"], false, "grouped: {grouped}");
+    let content = &grouped["result"]["structuredContent"];
+    assert_eq!(content["total"], 2, "grouped: {content}");
+    assert_eq!(content["truncated"], true);
+    assert!(content["conflicts"].as_u64().is_some_and(|n| n > 2));
+    let items = content["items"].as_array().expect("items");
+    assert_eq!(items.len(), 2);
+    for item in items {
+        assert!(item["count"].as_u64().is_some_and(|n| n >= 1), "item: {item}");
+        assert!(item["first_time"].is_string());
+        assert!(item.get("period").is_some());
+        assert!(item["line1"].as_str().is_some_and(|l| l.starts_with("line:")));
+        assert!(item["line2"].as_str().is_some_and(|l| l.starts_with("line:")));
+        assert!(item["direction1"].is_string() && item["direction2"].is_string());
+        assert!(item["overlap_s"].is_i64());
+    }
+
+    let capped = call(41, serde_json::json!({"day": "monday", "cap": 50}));
+    let content = &capped["result"]["structuredContent"];
+    assert_eq!(content["total"], 50, "capped: {content}");
+    assert_eq!(content["truncated"], true);
+    assert!(content.get("conflicts").is_none());
+    assert!(content["items"][0]["line1"].is_string());
+
+    let refused = call(42, serde_json::json!({"cap": 0}));
+    assert_eq!(refused["result"]["isError"], true, "refused: {refused}");
+
+    handle.stop();
 }

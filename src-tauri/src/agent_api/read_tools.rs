@@ -15,10 +15,11 @@ use rmcp::{schemars, tool, tool_handler, tool_router, ErrorData, ServerHandler};
 use serde::{Deserialize, Serialize};
 
 use super::dto::{
-    self, ConflictDto, ConflictPage, CrossingDto, FolderDto, HistoryEntryDto, Ids, JourneyDto,
-    LegendDto, LineDto, LineSummaryDto, NodeDto, Page, ProjectSummary, SectionDto, SettingsDto,
-    UndoHistoryDto, ViewDto,
+    self, ConflictDto, ConflictGroupDto, ConflictPage, CrossingDto, FolderDto, HistoryEntryDto,
+    Ids, JourneyDto, LegendDto, LineDto, LineSummaryDto, NodeDto, Page, ProjectSummary,
+    SectionDto, SettingsDto, UndoHistoryDto, ViewDto,
 };
+use railgraph_core::conflict::{group_conflicts, Conflict, DEFAULT_MAX_CONFLICTS};
 use crate::conflicts::{self, ConflictInput};
 use super::presence::Presence;
 use crate::file_access::SharedRoots;
@@ -30,6 +31,9 @@ pub const MAX_PAGE_LIMIT: usize = 500;
 const DEFAULT_PAGE_LIMIT: usize = 100;
 /// Accepted formats of `from`/`to` times of day.
 const TIME_FORMATS: [&str; 2] = ["%H:%M:%S", "%H:%M"];
+/// Largest `cap` of `get_conflicts`. Grouped calls detect up to this many
+/// conflicts before grouping them.
+pub const MAX_CONFLICT_CAP: usize = 200_000;
 
 /// Name the server reports to MCP clients.
 const SERVER_NAME: &str = "railgraph";
@@ -112,12 +116,19 @@ pub struct JourneysParams {
 pub struct ConflictsParams {
     /// Day of the week, for example "monday". Default: the whole week.
     pub day: Option<String>,
+    /// Most conflicts to detect, 1 to 200000; with `group`, most groups to
+    /// return. Default 9999.
+    pub cap: Option<usize>,
+    /// One row per type, section or node, line pair and directions, with
+    /// `count`, `first_time` and `period`. Paging and `cap` apply to groups.
+    pub group: Option<bool>,
     /// Line ids (line:<uuid>) to check against each other. Default: every visible line.
     pub line_ids: Option<Vec<String>>,
     /// Section ids (edge:<index>@<generation>). Only conflicts on these sections
     /// or at their end nodes.
     pub edge_ids: Option<Vec<String>>,
-    /// Conflict types: `head_on`, `overtaking`, `block_violation`, `platform_violation`.
+    /// Conflict types: `head_on`, `overtaking`, `block_violation`, `platform_violation`,
+    /// `invalid_meet`, `platform_too_short`, `headway`, `junction`.
     pub types: Option<Vec<String>>,
     /// Earliest time of day, "HH:MM" or "HH:MM:SS".
     pub from: Option<String>,
@@ -283,12 +294,39 @@ fn parse_edge_ids(view: &ReadView, edge_ids: Option<&[String]>) -> Result<Option
 }
 
 fn conflict_types(types: Option<&[String]>) -> Result<Option<HashSet<String>>, String> {
-    const KNOWN: [&str; 4] = ["head_on", "overtaking", "block_violation", "platform_violation"];
+    const KNOWN: [&str; 8] = dto::CONFLICT_TYPE_NAMES;
     let Some(types) = types else { return Ok(None) };
     if let Some(unknown) = types.iter().find(|t| !KNOWN.contains(&t.as_str())) {
         return Err(format!("unknown conflict type '{unknown}'; use one of {KNOWN:?}"));
     }
     Ok(Some(types.iter().cloned().collect()))
+}
+
+fn conflict_cap(cap: Option<usize>) -> Result<usize, String> {
+    let cap = cap.unwrap_or(DEFAULT_MAX_CONFLICTS);
+    if cap == 0 || cap > MAX_CONFLICT_CAP {
+        return Err(format!("cap must be 1 to {MAX_CONFLICT_CAP}, got {cap}"));
+    }
+    Ok(cap)
+}
+
+/// The parsed filters and paging of a `get_conflicts` call.
+struct ConflictQuery {
+    window: TimeWindow,
+    page: PageRequest,
+    types: Option<HashSet<String>>,
+    cap: usize,
+}
+
+impl ConflictQuery {
+    fn parse(params: &ConflictsParams) -> Result<Self, String> {
+        Ok(Self {
+            window: TimeWindow::parse(params.from.as_deref(), params.to.as_deref())?,
+            page: PageRequest::parse(params.limit, params.cursor.as_deref())?,
+            types: conflict_types(params.types.as_deref())?,
+            cap: conflict_cap(params.cap)?,
+        })
+    }
 }
 
 /// A conflict detection run and what is needed to name its objects.
@@ -465,6 +503,7 @@ impl AgentServer {
         day: Option<&str>,
         line_ids: Option<&[String]>,
         edge_ids: Option<&[String]>,
+        cap: usize,
     ) -> Result<Detection, String> {
         let day = parse_day(day)?;
         let (input, line_ids, edges, generations) = self.state.read(|view| {
@@ -481,6 +520,7 @@ impl AgentServer {
             day,
             edges.as_deref(),
             conflicts::JourneyOrder::Stable,
+            cap,
         );
         Ok(Detection {
             report,
@@ -490,44 +530,38 @@ impl AgentServer {
         })
     }
 
-    fn conflicts_page(&self, params: &ConflictsParams) -> Result<ConflictPage, String> {
-        let window = TimeWindow::parse(params.from.as_deref(), params.to.as_deref())?;
-        let page = PageRequest::parse(params.limit, params.cursor.as_deref())?;
-        let types = conflict_types(params.types.as_deref())?;
-        let Detection {
-            report,
-            generations,
-            graph,
-            edges,
-        } = self.detect(
-            params.day.as_deref(),
-            params.line_ids.as_deref(),
-            params.edge_ids.as_deref(),
-        )?;
-        let truncated = report.conflicts.len() >= railgraph_core::conflict::MAX_CONFLICTS;
-        let edge_set: Option<HashSet<usize>> = edges.as_ref().map(|e| e.iter().copied().collect());
-        let edge_nodes: HashSet<NodeIndex> = edges
+    /// Conflicts in the query's window, of its types, on its sections,
+    /// sorted by time.
+    fn matching_conflicts<'a>(detection: &'a Detection, query: &ConflictQuery) -> Vec<&'a Conflict> {
+        let graph = &detection.graph;
+        let edge_set: Option<HashSet<usize>> =
+            detection.edges.as_ref().map(|e| e.iter().copied().collect());
+        let edge_nodes: HashSet<NodeIndex> = detection
+            .edges
             .iter()
             .flatten()
             .filter_map(|&e| graph.graph.edge_endpoints(EdgeIndex::new(e)))
             .flat_map(|(a, b)| [a, b])
             .collect();
-        let on_edges = |c: &railgraph_core::conflict::Conflict| {
+        let on_edges = |c: &Conflict| {
             let Some(edge_set) = &edge_set else { return true };
             if let Some(edge) = c.edge_index {
                 return edge_set.contains(&edge);
             }
-            report
+            detection
+                .report
                 .station_nodes
                 .get(c.station1_idx)
                 .is_some_and(|n| edge_nodes.contains(n))
         };
-        let mut matching: Vec<_> = report
+        let mut matching: Vec<_> = detection
+            .report
             .conflicts
             .iter()
-            .filter(|c| window.contains(c.time.time()))
+            .filter(|c| query.window.contains(c.time.time()))
             .filter(|c| {
-                types
+                query
+                    .types
                     .as_ref()
                     .is_none_or(|t| t.contains(dto::conflict_type_name(c.conflict_type)))
             })
@@ -536,6 +570,23 @@ impl AgentServer {
         matching.sort_by(|a, b| {
             (a.time, &a.journey1_id, &a.journey2_id).cmp(&(b.time, &b.journey1_id, &b.journey2_id))
         });
+        matching
+    }
+
+    fn detect_for(&self, params: &ConflictsParams, cap: usize) -> Result<Detection, String> {
+        self.detect(
+            params.day.as_deref(),
+            params.line_ids.as_deref(),
+            params.edge_ids.as_deref(),
+            cap,
+        )
+    }
+
+    fn conflicts_page(&self, params: &ConflictsParams) -> Result<ConflictPage<ConflictDto>, String> {
+        let query = ConflictQuery::parse(params)?;
+        let detection = self.detect_for(params, query.cap)?;
+        let truncated = detection.report.conflicts.len() >= query.cap;
+        let matching = Self::matching_conflicts(&detection, &query);
         let mut counts_by_type = BTreeMap::new();
         for conflict in &matching {
             *counts_by_type
@@ -543,17 +594,55 @@ impl AgentServer {
                 .or_insert(0) += 1;
         }
         let ids = Ids {
-            generations: &generations,
-            graph: &graph,
+            generations: &detection.generations,
+            graph: &detection.graph,
         };
-        let (items, next_cursor) = page.slice(&matching);
+        let (items, next_cursor) = query.page.slice(&matching);
         Ok(ConflictPage {
             total: matching.len(),
             truncated,
             counts_by_type,
+            conflicts: None,
             items: items
                 .iter()
-                .map(|c| ConflictDto::new(&ids, &report.station_nodes, c))
+                .map(|c| ConflictDto::new(&ids, &detection.report.station_nodes, c))
+                .collect(),
+            next_cursor,
+        })
+    }
+
+    /// Matching conflicts grouped by type, place, line pair and directions.
+    /// Detection runs up to `MAX_CONFLICT_CAP`; `cap` limits the groups.
+    fn conflict_groups_page(
+        &self,
+        params: &ConflictsParams,
+    ) -> Result<ConflictPage<ConflictGroupDto>, String> {
+        let query = ConflictQuery::parse(params)?;
+        let detection = self.detect_for(params, MAX_CONFLICT_CAP)?;
+        let matching = Self::matching_conflicts(&detection, &query);
+        let mut groups = group_conflicts(matching.iter().copied());
+        let truncated =
+            detection.report.conflicts.len() >= MAX_CONFLICT_CAP || groups.len() > query.cap;
+        groups.truncate(query.cap);
+        let mut counts_by_type = BTreeMap::new();
+        for group in &groups {
+            *counts_by_type
+                .entry(dto::conflict_type_name(group.first.conflict_type))
+                .or_insert(0) += 1;
+        }
+        let ids = Ids {
+            generations: &detection.generations,
+            graph: &detection.graph,
+        };
+        let (items, next_cursor) = query.page.slice(&groups);
+        Ok(ConflictPage {
+            total: groups.len(),
+            truncated,
+            counts_by_type,
+            conflicts: Some(groups.iter().map(|g| g.count).sum()),
+            items: items
+                .iter()
+                .map(|g| ConflictGroupDto::new(&ids, &detection.report.station_nodes, g))
                 .collect(),
             next_cursor,
         })
@@ -567,7 +656,12 @@ impl AgentServer {
             generations,
             graph,
             ..
-        } = self.detect(params.day.as_deref(), params.line_ids.as_deref(), None)?;
+        } = self.detect(
+            params.day.as_deref(),
+            params.line_ids.as_deref(),
+            None,
+            DEFAULT_MAX_CONFLICTS,
+        )?;
         let mut matching: Vec<_> = report
             .crossings
             .iter()
@@ -679,12 +773,23 @@ impl AgentServer {
         respond(run_blocking(move || server.journeys_page(&params)).await?)
     }
 
-    #[tool(description = "Scheduling conflicts between lines, sorted by time, with total, truncated (detection cap reached) and counts_by_type. Paged.")]
+    #[tool(description = "Scheduling conflicts between lines, sorted by time, with total, truncated (cap reached) and counts_by_type. Paged. \
+Types: head_on, overtaking, block_violation (single track; per block when the section has blocks), platform_violation, \
+invalid_meet (a single-track meet at a station with no loop and under two platforms, on one platform, or on a platform shorter than a train), \
+platform_too_short (a stop at a platform shorter than the train), headway (same-direction trains on one track closer than the minimum headway, \
+or in one block), junction (crossing or merging movements through a flat junction within the junction clearance). \
+Each item names line1/line2 (line:<uuid>), direction1/direction2 (forward or return) and overlap_s, the seconds the two occupations overlap. \
+cap (default 9999, at most 200000) stops detection. group: true returns one row per type, section or node, line pair and directions \
+with count, first_time and period (seconds between occurrences, null when irregular), plus conflicts (the total); overlap_s is the group's \
+longest, and cap and paging apply to groups.")]
     async fn get_conflicts(
         &self,
         Parameters(params): Parameters<ConflictsParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let server = self.clone();
+        if params.group.unwrap_or(false) {
+            return respond(run_blocking(move || server.conflict_groups_page(&params)).await?);
+        }
         respond(run_blocking(move || server.conflicts_page(&params)).await?)
     }
 
@@ -708,7 +813,7 @@ impl ServerHandler for AgentServer {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::agent_api::presence::tests::FakeHost;
     use crate::project_state::tests::state_with_events;
@@ -717,6 +822,7 @@ mod tests {
     };
 
     const PAGE: usize = 500;
+    const CAP: usize = 100;
 
     fn test_presence() -> Arc<Presence> {
         Arc::new(Presence::new(FakeHost::with_windows(&[("main", true)])))
@@ -729,7 +835,7 @@ mod tests {
     /// Bergen - Arna - Voss on single track, `line_count` lines each running
     /// every minute each way from 05:00 to 23:00. Four lines give well over
     /// 10,000 conflicts on one day.
-    fn crowded_single_track(line_count: u8) -> Project {
+    pub fn crowded_single_track(line_count: u8) -> Project {
         let single = || {
             vec![Track {
                 direction: TrackDirection::Bidirectional,
@@ -784,7 +890,7 @@ mod tests {
         };
         let first = server.conflicts_page(&params).expect("first page");
         assert!(first.truncated, "more than the cap must be reported as truncated");
-        assert!(first.total >= railgraph_core::conflict::MAX_CONFLICTS);
+        assert!(first.total >= DEFAULT_MAX_CONFLICTS);
         assert_eq!(first.counts_by_type.values().sum::<usize>(), first.total);
         assert_eq!(first.items.len(), PAGE);
 
@@ -822,12 +928,75 @@ mod tests {
         };
         let page = server.conflicts_page(&morning).expect("page");
         assert!(page.total > 0);
-        assert!(page.total < railgraph_core::conflict::MAX_CONFLICTS);
+        assert!(page.total < DEFAULT_MAX_CONFLICTS);
         let unknown_type = ConflictsParams {
             types: Some(vec!["collision".to_string()]),
             ..ConflictsParams::default()
         };
         assert!(server.conflicts_page(&unknown_type).is_err());
+    }
+
+    #[test]
+    fn the_cap_stops_detection_and_marks_the_list_truncated() {
+        let (state, _events) = state_with_events(crowded_single_track(1));
+        let server = AgentServer::new(state, SharedRoots::default(), test_presence());
+        let mut params = ConflictsParams {
+            day: Some("monday".to_string()),
+            cap: Some(CAP),
+            limit: Some(PAGE),
+            ..ConflictsParams::default()
+        };
+        let page = server.conflicts_page(&params).expect("page");
+        assert!(page.truncated);
+        assert_eq!(page.total, CAP);
+        assert!(page.conflicts.is_none());
+        params.cap = Some(0);
+        assert!(server.conflicts_page(&params).is_err());
+        params.cap = Some(MAX_CONFLICT_CAP + 1);
+        assert!(server.conflicts_page(&params).is_err());
+    }
+
+    #[test]
+    fn conflict_groups_count_repeating_patterns() {
+        let (state, _events) = state_with_events(crowded_single_track(1));
+        let server = AgentServer::new(state, SharedRoots::default(), test_presence());
+        let window = ConflictsParams {
+            day: Some("monday".to_string()),
+            from: Some("06:00".to_string()),
+            to: Some("07:59:59".to_string()),
+            cap: Some(MAX_CONFLICT_CAP),
+            limit: Some(PAGE),
+            ..ConflictsParams::default()
+        };
+        let flat = server.conflicts_page(&window).expect("flat");
+        assert!(!flat.truncated);
+        let grouped = server.conflict_groups_page(&window).expect("grouped");
+        assert!(!grouped.truncated);
+        assert_eq!(grouped.conflicts, Some(flat.total));
+        assert_eq!(grouped.items.iter().map(|g| g.count).sum::<usize>(), flat.total);
+        assert_eq!(grouped.counts_by_type.values().sum::<usize>(), grouped.total);
+        assert!(grouped.total * 10 < flat.total, "{} groups of {}", grouped.total, flat.total);
+        // A train every minute each way: some pattern repeats every 60 s.
+        assert!(grouped.items.iter().any(|g| g.count > 1 && g.period == Some(60)));
+        let line = server
+            .state
+            .read(|view| ObjectId::Line(view.project.lines[0].id).to_string());
+        for group in &grouped.items {
+            assert_eq!(group.conflict.line1, line);
+            assert_eq!(group.conflict.line2, line);
+            assert!(["forward", "return"].contains(&group.conflict.direction1));
+            assert!(["forward", "return"].contains(&group.conflict.direction2));
+            assert!(group.conflict.overlap_s >= 0);
+            assert!(group.first_time.starts_with("Mon 0"));
+        }
+
+        let one = ConflictsParams {
+            cap: Some(1),
+            ..window
+        };
+        let capped = server.conflict_groups_page(&one).expect("capped");
+        assert_eq!((capped.total, capped.items.len()), (1, 1));
+        assert!(capped.truncated);
     }
 
     #[test]

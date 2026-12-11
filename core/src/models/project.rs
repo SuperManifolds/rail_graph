@@ -4,6 +4,10 @@ use chrono::Duration;
 use uuid::Uuid;
 
 pub const CURRENT_PROJECT_VERSION: u32 = 1;
+/// Default least time between same-direction trains on one track.
+pub const DEFAULT_MINIMUM_HEADWAY_S: i64 = 120;
+/// Default least time between conflicting movements through a junction.
+pub const DEFAULT_JUNCTION_CLEARANCE_S: i64 = 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectMetadata {
@@ -48,6 +52,13 @@ pub struct ProjectSettings {
     /// topology changes, and dragged stations snap to the grid while moving.
     #[serde(default = "default_auto_layout_enabled")]
     pub auto_layout_enabled: bool,
+    /// Least time between same-direction trains entering or leaving one
+    /// track of a section without blocks.
+    #[serde(with = "crate::models::line::duration_serde", default = "default_minimum_headway")]
+    pub minimum_headway: Duration,
+    /// Least time between conflicting movements through a flat junction.
+    #[serde(with = "crate::models::line::duration_serde", default = "default_junction_clearance")]
+    pub junction_clearance: Duration,
 }
 
 fn default_auto_layout_enabled() -> bool {
@@ -66,6 +77,14 @@ fn default_station_margin() -> Duration {
     Duration::seconds(30)
 }
 
+fn default_minimum_headway() -> Duration {
+    Duration::seconds(DEFAULT_MINIMUM_HEADWAY_S)
+}
+
+fn default_junction_clearance() -> Duration {
+    Duration::seconds(DEFAULT_JUNCTION_CLEARANCE_S)
+}
+
 impl Default for ProjectSettings {
     fn default() -> Self {
         Self {
@@ -76,6 +95,8 @@ impl Default for ProjectSettings {
             station_margin: default_station_margin(),
             ignore_same_direction_platform_conflicts: false,
             auto_layout_enabled: default_auto_layout_enabled(),
+            minimum_headway: default_minimum_headway(),
+            junction_clearance: default_junction_clearance(),
         }
     }
 }
@@ -393,9 +414,12 @@ mod tests {
             }
         }
         assert!(project.graph.graph.edge_weights().all(|e| e.blocks.is_empty()));
+        assert_eq!(project.settings.minimum_headway, Duration::seconds(DEFAULT_MINIMUM_HEADWAY_S));
+        assert_eq!(project.settings.junction_clearance, Duration::seconds(DEFAULT_JUNCTION_CLEARANCE_S));
         let bytes = project.serialize_to_bytes().expect("save");
         let again = Project::from_bytes(&bytes).expect("reload");
         assert_eq!(again.lines, project.lines);
+        assert_eq!(again.settings.minimum_headway, project.settings.minimum_headway);
     }
 
     #[test]

@@ -1,16 +1,29 @@
 //! Core types for conflict detection.
 
-use crate::models::{Junctions, RailwayGraph, TrackDirection};
+use crate::models::{
+    BlockDirection, Junctions, Line, Node, RailwayGraph, TrackDirection, TrackSegment,
+    DEFAULT_JUNCTION_CLEARANCE_S, DEFAULT_MINIMUM_HEADWAY_S,
+};
+use crate::train_journey::TrainJourney;
 use chrono::NaiveDateTime;
+use petgraph::stable_graph::NodeIndex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Detection stops after this many conflicts unless the caller sets another
+/// cap; a list this long is truncated.
+pub const DEFAULT_MAX_CONFLICTS: usize = 9999;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ConflictType {
     HeadOn,            // Trains meeting on same track, opposite directions
     Overtaking,        // Train catching up on same track, same direction
     BlockViolation,    // Two trains in same single-track block simultaneously
     PlatformViolation, // Two trains using same platform at same time
+    InvalidMeet,       // Trains meeting on single track where they cannot pass
+    PlatformTooShort,  // Train longer than the platform it stops at
+    Headway,           // Same-direction trains on one track closer than the minimum headway
+    Junction,          // Conflicting movements through a flat junction within the clearance
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -34,11 +47,50 @@ pub struct Conflict {
     // For platform violations: actual arrival/departure times without buffer (for visualization)
     pub actual1_times: Option<(NaiveDateTime, NaiveDateTime)>,
     pub actual2_times: Option<(NaiveDateTime, NaiveDateTime)>,
+    /// Line of each train.
+    pub line1_id: uuid::Uuid,
+    pub line2_id: uuid::Uuid,
+    /// Whether each train runs its line's forward route.
+    pub forward1: bool,
+    pub forward2: bool,
+    /// Seconds the two trains' occupations overlap; 0 for a conflict of one train.
+    pub overlap_s: i64,
 }
 
 impl Conflict {
+    /// A conflict of `conflict_type` between two trains at `time`, at
+    /// station position 0 with nothing else set. Callers fill in the place.
+    pub(super) fn between(
+        conflict_type: ConflictType,
+        time: NaiveDateTime,
+        journey1: &TrainJourney,
+        journey2: &TrainJourney,
+    ) -> Self {
+        Self {
+            time,
+            position: 0.0,
+            station1_idx: 0,
+            station2_idx: 0,
+            journey1_id: journey1.train_number.clone(),
+            journey2_id: journey2.train_number.clone(),
+            conflict_type,
+            segment1_times: None,
+            segment2_times: None,
+            platform_idx: None,
+            edge_index: None,
+            timing_uncertain: false,
+            actual1_times: None,
+            actual2_times: None,
+            line1_id: journey1.line_id,
+            line2_id: journey2.line_id,
+            forward1: journey1.is_forward,
+            forward2: journey2.is_forward,
+            overlap_s: 0,
+        }
+    }
+
     /// Format a human-readable message describing the conflict (without timestamp)
-    /// For `PlatformViolation` conflicts, caller should use `format_platform_message` instead for better performance
+    /// For conflicts with a platform, caller should use `format_platform_message` instead for better performance
     #[must_use]
     pub fn format_message(&self, station1_name: &str, station2_name: &str) -> String {
         let base_message = match self.conflict_type {
@@ -66,28 +118,52 @@ impl Conflict {
                     self.journey1_id, self.journey2_id, station1_name, station2_name
                 )
             }
+            ConflictType::InvalidMeet => {
+                format!(
+                    "{} cannot meet {} at {}",
+                    self.journey1_id, self.journey2_id, station1_name
+                )
+            }
+            ConflictType::PlatformTooShort => {
+                format!("{} is longer than the platform at {}", self.journey1_id, station1_name)
+            }
+            ConflictType::Headway => {
+                format!(
+                    "{} and {} are closer than the minimum headway between {} and {}",
+                    self.journey1_id, self.journey2_id, station1_name, station2_name
+                )
+            }
+            ConflictType::Junction => {
+                format!(
+                    "{} crosses the path of {} at junction {}",
+                    self.journey1_id, self.journey2_id, station1_name
+                )
+            }
         };
 
-        if self.timing_uncertain {
-            format!("⚠️ {base_message} (timing uncertain - at least one train has no explicit time, but conflict must be assumed)")
-        } else {
-            base_message
-        }
+        with_uncertainty(base_message, self.timing_uncertain)
     }
 
-    /// Format platform violation message with platform name provided (avoids graph lookup)
+    /// Format the message of a conflict with a platform, with the platform
+    /// name provided (avoids graph lookup)
     #[must_use]
     pub fn format_platform_message(&self, station1_name: &str, platform_name: &str) -> String {
-        let base_message = format!(
-            "{} conflicts with {} at {} Platform {}",
-            self.journey1_id, self.journey2_id, station1_name, platform_name
-        );
+        let base_message = match self.conflict_type {
+            ConflictType::PlatformTooShort => format!(
+                "{} is longer than {} Platform {}",
+                self.journey1_id, station1_name, platform_name
+            ),
+            ConflictType::InvalidMeet => format!(
+                "{} cannot meet {} at {} Platform {}",
+                self.journey1_id, self.journey2_id, station1_name, platform_name
+            ),
+            _ => format!(
+                "{} conflicts with {} at {} Platform {}",
+                self.journey1_id, self.journey2_id, station1_name, platform_name
+            ),
+        };
 
-        if self.timing_uncertain {
-            format!("⚠️ {base_message} (timing uncertain - at least one train has no explicit time, but conflict must be assumed)")
-        } else {
-            base_message
-        }
+        with_uncertainty(base_message, self.timing_uncertain)
     }
 
     /// Get a short name for the conflict type
@@ -98,7 +174,19 @@ impl Conflict {
             ConflictType::Overtaking => "Overtaking",
             ConflictType::BlockViolation => "Block Violation",
             ConflictType::PlatformViolation => "Platform Violation",
+            ConflictType::InvalidMeet => "Invalid Meet",
+            ConflictType::PlatformTooShort => "Platform Too Short",
+            ConflictType::Headway => "Headway",
+            ConflictType::Junction => "Junction Conflict",
         }
+    }
+}
+
+fn with_uncertainty(base_message: String, timing_uncertain: bool) -> String {
+    if timing_uncertain {
+        format!("⚠️ {base_message} (timing uncertain - at least one train has no explicit time, but conflict must be assumed)")
+    } else {
+        base_message
     }
 }
 
@@ -108,6 +196,92 @@ pub struct StationCrossing {
     pub station_idx: usize,
     pub journey1_id: String,
     pub journey2_id: String,
+}
+
+/// What a station offers trains that meet or stop there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StationInfo {
+    pub passing_loop: bool,
+    /// Usable length of each platform in metres, when known.
+    pub platform_lengths_m: Vec<Option<f64>>,
+}
+
+impl StationInfo {
+    /// Whether two trains can pass each other here: a passing loop, or a
+    /// station with at least two platforms.
+    #[must_use]
+    pub fn can_host_meet(&self) -> bool {
+        self.passing_loop || self.platform_lengths_m.len() >= 2
+    }
+
+    /// The length of a platform, when it exists and its length is known.
+    #[must_use]
+    pub fn platform_length_m(&self, platform: usize) -> Option<f64> {
+        self.platform_lengths_m.get(platform).copied().flatten()
+    }
+}
+
+/// Block boundaries of one track of an edge, for one travel direction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockCuts {
+    pub track: usize,
+    /// Travel from the edge's source to its target.
+    pub forward: bool,
+    /// Where each block ends, as a fraction of the edge's length from the
+    /// end the train enters at, ascending and strictly between 0 and 1.
+    pub fractions: Vec<f64>,
+}
+
+/// The sub-blocks of an edge with block boundaries and a known length.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EdgeBlocks {
+    /// Display index of the edge's source node.
+    pub source: usize,
+    pub cuts: Vec<BlockCuts>,
+}
+
+impl EdgeBlocks {
+    fn from_segment(segment: &TrackSegment, source: usize) -> Option<Self> {
+        let length_km = segment.distance.filter(|d| d.is_finite() && *d > 0.0)?;
+        let cuts: Vec<BlockCuts> = (0..segment.tracks.len())
+            .flat_map(|track| [true, false].map(|forward| (track, forward)))
+            .filter_map(|(track, forward)| {
+                let mut fractions: Vec<f64> = segment
+                    .blocks
+                    .iter()
+                    .filter(|b| b.track == track && governs(b.direction, forward))
+                    .map(|b| b.at_km / length_km)
+                    .map(|f| if forward { f } else { 1.0 - f })
+                    .filter(|f| *f > 0.0 && *f < 1.0)
+                    .collect();
+                fractions.sort_by(f64::total_cmp);
+                fractions.dedup();
+                (!fractions.is_empty()).then_some(BlockCuts { track, forward, fractions })
+            })
+            .collect();
+        (!cuts.is_empty()).then_some(Self { source, cuts })
+    }
+
+    /// The block ends a train meets on `track` entering at display index
+    /// `entered_at`, or `None` when that track has no blocks that way.
+    #[must_use]
+    pub fn fractions(&self, track: usize, entered_at: usize) -> Option<&[f64]> {
+        let forward = entered_at == self.source;
+        self.cuts
+            .iter()
+            .find(|c| c.track == track && c.forward == forward)
+            .map(|c| c.fractions.as_slice())
+    }
+}
+
+/// Whether a block signal facing `direction` governs travel along the edge
+/// (`forward`) or against it.
+fn governs(direction: BlockDirection, forward: bool) -> bool {
+    match direction {
+        BlockDirection::Both => true,
+        BlockDirection::Forward => forward,
+        BlockDirection::Backward => !forward,
+    }
 }
 
 /// Serializable context for conflict detection (no references, no complex graph types)
@@ -124,14 +298,38 @@ pub struct SerializableConflictContext {
     pub station_margin_secs: i64,
     pub minimum_separation_secs: i64,
     pub ignore_same_direction_platform_conflicts: bool,
+    /// Least time between same-direction trains entering or leaving one
+    /// track of an edge without blocks.
+    #[serde(default)]
+    pub minimum_headway_secs: i64,
+    /// Least time between conflicting movements through a flat junction.
+    #[serde(default)]
+    pub junction_clearance_secs: i64,
+    /// Detection stops after this many conflicts.
+    #[serde(default)]
+    pub max_conflicts: usize,
+    /// Junction node indices (as usize) whose routes cross no opposing
+    /// track at grade.
+    #[serde(default)]
+    pub grade_separated_junctions: HashSet<usize>,
+    /// Station data by display index.
+    #[serde(default)]
+    pub stations: HashMap<usize, StationInfo>,
+    /// Block boundaries by edge index, for edges with blocks and a length.
+    #[serde(default)]
+    pub edge_blocks: HashMap<usize, EdgeBlocks>,
+    /// Train length in metres by line, for lines with a known length.
+    #[serde(default)]
+    pub train_lengths_m: HashMap<uuid::Uuid, f64>,
 }
 
 impl SerializableConflictContext {
-    /// Build serializable context from a `RailwayGraph`
+    /// Build serializable context from a `RailwayGraph`, with the default
+    /// headway, junction clearance and conflict cap, and no train lengths.
     #[must_use]
     pub fn from_graph(
         graph: &RailwayGraph,
-        station_indices: HashMap<petgraph::stable_graph::NodeIndex, usize>,
+        station_indices: HashMap<NodeIndex, usize>,
         station_margin: chrono::Duration,
         minimum_separation: chrono::Duration,
         ignore_same_direction_platform_conflicts: bool,
@@ -141,6 +339,7 @@ impl SerializableConflictContext {
         // Extract edge information and track directions
         let mut edge_info = HashMap::new();
         let mut track_directions = HashMap::new();
+        let mut edge_blocks = HashMap::new();
         for edge in graph.graph.edge_references() {
             let edge_idx = edge.id().index();
             let track_segment = edge.weight();
@@ -153,6 +352,16 @@ impl SerializableConflictContext {
                 let is_bidirectional = matches!(track.direction, TrackDirection::Bidirectional);
                 track_directions.insert((edge_idx, track_idx), is_bidirectional);
             }
+
+            if track_segment.blocks.is_empty() {
+                continue;
+            }
+            let blocks = station_indices
+                .get(&edge.source())
+                .and_then(|&source| EdgeBlocks::from_segment(track_segment, source));
+            if let Some(blocks) = blocks {
+                edge_blocks.insert(edge_idx, blocks);
+            }
         }
 
         // Extract junction information
@@ -160,6 +369,12 @@ impl SerializableConflictContext {
             .filter(|&idx| graph.is_junction(idx))
             .map(petgraph::prelude::NodeIndex::index)
             .collect();
+        let grade_separated_junctions = graph.graph.node_indices()
+            .filter(|&idx| graph.get_junction(idx).is_some_and(|j| j.grade_separated))
+            .map(petgraph::prelude::NodeIndex::index)
+            .collect();
+
+        let stations = station_infos(graph, &station_indices);
 
         // Convert station_indices to use usize keys
         let station_indices = station_indices.into_iter()
@@ -174,6 +389,63 @@ impl SerializableConflictContext {
             station_margin_secs: station_margin.num_seconds(),
             minimum_separation_secs: minimum_separation.num_seconds(),
             ignore_same_direction_platform_conflicts,
+            minimum_headway_secs: DEFAULT_MINIMUM_HEADWAY_S,
+            junction_clearance_secs: DEFAULT_JUNCTION_CLEARANCE_S,
+            max_conflicts: DEFAULT_MAX_CONFLICTS,
+            grade_separated_junctions,
+            stations,
+            edge_blocks,
+            train_lengths_m: HashMap::new(),
         }
     }
+
+    /// Use these headway and junction clearance times.
+    #[must_use]
+    pub fn with_spacing(
+        mut self,
+        minimum_headway: chrono::Duration,
+        junction_clearance: chrono::Duration,
+    ) -> Self {
+        self.minimum_headway_secs = minimum_headway.num_seconds();
+        self.junction_clearance_secs = junction_clearance.num_seconds();
+        self
+    }
+
+    /// Check train lengths against platforms, from the lines that have one.
+    #[must_use]
+    pub fn with_lines(mut self, lines: &[Line]) -> Self {
+        self.train_lengths_m = lines
+            .iter()
+            .filter_map(|line| Some((line.id, line.train_length_m?)))
+            .filter(|(_, length)| length.is_finite() && *length > 0.0)
+            .collect();
+        self
+    }
+
+    /// Stop detection after `max_conflicts` conflicts.
+    #[must_use]
+    pub fn with_max_conflicts(mut self, max_conflicts: usize) -> Self {
+        self.max_conflicts = max_conflicts;
+        self
+    }
+}
+
+/// Meet and platform data of every station with a display index.
+fn station_infos(
+    graph: &RailwayGraph,
+    station_indices: &HashMap<NodeIndex, usize>,
+) -> HashMap<usize, StationInfo> {
+    station_indices
+        .iter()
+        .filter_map(|(node, &position)| {
+            let Some(Node::Station(station)) = graph.graph.node_weight(*node) else {
+                return None;
+            };
+            let info = StationInfo {
+                passing_loop: station.passing_loop,
+                platform_lengths_m: station.platforms.iter().map(|p| p.length_m).collect(),
+            };
+            Some((position, info))
+        })
+        .collect()
 }

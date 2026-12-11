@@ -108,7 +108,7 @@ fn ErrorListPopover(
                                         let station2_name = current_nodes.get(display_idx2)
                                             .map_or_else(|| "Unknown".to_string(), |(_, n)| n.display_name().clone());
 
-                                        let conflict_message = if conflict.conflict_type == crate::conflict::ConflictType::PlatformViolation {
+                                        let conflict_message = if conflict.platform_idx.is_some() {
                                             // Look up platform name directly from nodes to avoid expensive graph traversal
                                             let platform_name = conflict.platform_idx.and_then(|idx| {
                                                 current_nodes.get(display_idx1)

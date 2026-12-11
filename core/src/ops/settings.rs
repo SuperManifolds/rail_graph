@@ -1,4 +1,4 @@
-//! Project settings ops (inventory P2-P6, S11, S15). Automatic layout is
+//! Project settings ops (inventory P2-P6, P21, P22, S11, S15). Automatic layout is
 //! `LayoutOp::SetAutoLayoutEnabled`.
 
 use chrono::Duration;
@@ -40,6 +40,15 @@ pub enum SettingsOp {
     /// Switch to manual line order when a sidebar drag starts, even if the
     /// drop is cancelled. Not undoable.
     StartManualSort,
+    /// Least time between same-direction trains entering or leaving one
+    /// track of a section without blocks.
+    SetMinimumHeadway {
+        seconds: i64,
+    },
+    /// Least time between conflicting movements through a flat junction.
+    SetJunctionClearance {
+        seconds: i64,
+    },
 }
 
 impl SettingsOp {
@@ -54,6 +63,8 @@ impl SettingsOp {
         "SetStationMargin",
         "SetIgnoreSameDirectionPlatformConflicts",
         "StartManualSort",
+        "SetMinimumHeadway",
+        "SetJunctionClearance",
     ];
 
     /// The variant name, as in the `op` tag.
@@ -67,6 +78,8 @@ impl SettingsOp {
             Self::SetStationMargin { .. } => "SetStationMargin",
             Self::SetIgnoreSameDirectionPlatformConflicts { .. } => "SetIgnoreSameDirectionPlatformConflicts",
             Self::StartManualSort => "StartManualSort",
+            Self::SetMinimumHeadway { .. } => "SetMinimumHeadway",
+            Self::SetJunctionClearance { .. } => "SetJunctionClearance",
         }
     }
 }
@@ -91,6 +104,8 @@ fn field_name(op: &SettingsOp) -> &'static str {
         SettingsOp::SetIgnoreSameDirectionPlatformConflicts { .. } => {
             "ignore_same_direction_platform_conflicts"
         }
+        SettingsOp::SetMinimumHeadway { .. } => "minimum_headway",
+        SettingsOp::SetJunctionClearance { .. } => "junction_clearance",
     }
 }
 
@@ -130,6 +145,12 @@ pub(super) fn apply(project: &mut Project, op: &SettingsOp) -> Result<OpOutcome,
         }
         SettingsOp::SetIgnoreSameDirectionPlatformConflicts { ignore } => {
             settings.ignore_same_direction_platform_conflicts = *ignore;
+        }
+        SettingsOp::SetMinimumHeadway { seconds } => {
+            settings.minimum_headway = non_negative_duration(*seconds, "minimum headway")?;
+        }
+        SettingsOp::SetJunctionClearance { seconds } => {
+            settings.junction_clearance = non_negative_duration(*seconds, "junction clearance")?;
         }
     }
     Ok(OpOutcome {
@@ -178,6 +199,21 @@ mod tests {
         assert!(outcome.undoable);
         assert_eq!(outcome.changed, FieldSet::SETTINGS);
         assert!(apply(&mut project, &SettingsOp::SetStationMargin { seconds: -1 }).is_err());
+    }
+
+    #[test]
+    fn headway_and_junction_clearance_are_set_in_seconds() {
+        let mut project = Project::empty();
+        assert_eq!(project.settings.minimum_headway, Duration::seconds(120));
+        assert_eq!(project.settings.junction_clearance, Duration::seconds(60));
+        let outcome = apply(&mut project, &SettingsOp::SetMinimumHeadway { seconds: 180 })
+            .expect("apply");
+        assert_eq!(project.settings.minimum_headway, Duration::seconds(180));
+        assert_eq!(outcome.coalesce_key.as_deref(), Some("settings:minimum_headway"));
+        apply(&mut project, &SettingsOp::SetJunctionClearance { seconds: 45 }).expect("apply");
+        assert_eq!(project.settings.junction_clearance, Duration::seconds(45));
+        assert!(apply(&mut project, &SettingsOp::SetJunctionClearance { seconds: -5 }).is_err());
+        assert!(apply(&mut project, &SettingsOp::SetMinimumHeadway { seconds: -5 }).is_err());
     }
 
     #[test]

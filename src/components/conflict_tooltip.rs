@@ -24,7 +24,7 @@ pub fn ConflictTooltip(
                 let station2_name = all_nodes.get(conflict.station2_idx)
                     .map_or_else(|| "Unknown".to_string(), |(_, n)| n.display_name().clone());
 
-                let message = if conflict.conflict_type == crate::conflict::ConflictType::PlatformViolation {
+                let message = if conflict.platform_idx.is_some() {
                     let platform_name = conflict.platform_idx.and_then(|idx| {
                         all_nodes.get(conflict.station1_idx)
                             .and_then(|(_, n)| n.as_station())

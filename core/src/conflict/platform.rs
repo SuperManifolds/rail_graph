@@ -1,6 +1,6 @@
 //! Platform occupancy and conflict detection.
 
-use super::{ConflictContext, ConflictResults, MAX_CONFLICTS};
+use super::{meet, overlap_secs, ConflictContext, ConflictResults};
 use crate::constants::BASE_MIDNIGHT;
 use crate::train_journey::TrainJourney;
 use crate::conflict::types::{Conflict, ConflictType};
@@ -16,6 +16,7 @@ pub(super) struct PlatformOccupancy {
     pub time_end: NaiveDateTime,
     pub timing_uncertain: bool,
     pub arrival_edge_index: Option<usize>,
+    pub departure_edge_index: Option<usize>,
     // Actual arrival/departure without buffer (for visualization)
     pub actual_arrival: NaiveDateTime,
     pub actual_departure: NaiveDateTime,
@@ -57,6 +58,8 @@ pub(super) fn extract_platform_occupancies(
             (0, None)
         };
 
+        let departure_edge_index = journey.segments.get(i).map(|s| s.edge_index);
+
         // Determine if this is the first or last station in the journey
         let is_first_station = i == 0;
         let is_last_station = i == journey.station_times.len() - 1;
@@ -84,6 +87,7 @@ pub(super) fn extract_platform_occupancies(
             time_end,
             timing_uncertain: journey.timing_inherited.get(i).copied().unwrap_or(false),
             arrival_edge_index,
+            departure_edge_index,
             actual_arrival: *arrival_time,
             actual_departure: *departure_time,
         });
@@ -106,8 +110,18 @@ pub(super) fn check_platform_conflicts_cached(
 
     for occ1 in occupancies1 {
         for occ2 in occupancies2 {
-            // Check if same station and same platform
-            if occ1.station_idx != occ2.station_idx || occ1.platform_idx != occ2.platform_idx {
+            if occ1.station_idx != occ2.station_idx {
+                continue;
+            }
+
+            if arrives_where_other_leaves(occ1, occ2) {
+                check_dwell_meet(journey1, journey2, occ1, occ2, ctx, results);
+                if ctx.is_full(results) {
+                    return;
+                }
+            }
+
+            if occ1.platform_idx != occ2.platform_idx {
                 continue;
             }
 
@@ -144,9 +158,17 @@ pub(super) fn check_platform_conflicts_cached(
                     timing_uncertain,
                     actual1_times: Some((occ1.actual_arrival, occ1.actual_departure)),
                     actual2_times: Some((occ2.actual_arrival, occ2.actual_departure)),
+                    line1_id: journey1.line_id,
+                    line2_id: journey2.line_id,
+                    forward1: journey1.is_forward,
+                    forward2: journey2.is_forward,
+                    overlap_s: overlap_secs(
+                        (occ1.time_start, occ1.time_end),
+                        (occ2.time_start, occ2.time_end),
+                    ),
                 });
 
-                if results.conflicts.len() >= MAX_CONFLICTS {
+                if ctx.is_full(results) {
                     return;
                 }
             }
@@ -155,4 +177,95 @@ pub(super) fn check_platform_conflicts_cached(
 
     #[cfg(not(target_arch = "wasm32"))]
     timing::add_duration(&timing::PLATFORM_COMPARE_TIME, compare_start.elapsed());
+}
+
+/// Whether one train arrives on the section the other leaves on.
+fn arrives_where_other_leaves(occ1: &PlatformOccupancy, occ2: &PlatformOccupancy) -> bool {
+    let meets = |arrival: Option<usize>, departure: Option<usize>| arrival.is_some() && arrival == departure;
+    meets(occ1.arrival_edge_index, occ2.departure_edge_index)
+        || meets(occ2.arrival_edge_index, occ1.departure_edge_index)
+}
+
+/// Two trains standing at one station at the same time, where one arrived on
+/// the single-track section the other leaves on: they meet there. The meet
+/// is checked like a crossing on single track.
+fn check_dwell_meet(
+    journey1: &TrainJourney,
+    journey2: &TrainJourney,
+    occ1: &PlatformOccupancy,
+    occ2: &PlatformOccupancy,
+    ctx: &ConflictContext,
+    results: &mut ConflictResults,
+) {
+    let actual1 = (occ1.actual_arrival, occ1.actual_departure);
+    let actual2 = (occ2.actual_arrival, occ2.actual_departure);
+    if !(actual1.0 < actual2.1 && actual2.0 < actual1.1) {
+        return;
+    }
+    let single_track_meet = |arrival: Option<usize>, departure: Option<usize>| {
+        matches!((arrival, departure), (Some(a), Some(d)) if a == d && super::segment::is_single_track_bidirectional(ctx, a))
+    };
+    let meets = single_track_meet(occ1.arrival_edge_index, occ2.departure_edge_index)
+        || single_track_meet(occ2.arrival_edge_index, occ1.departure_edge_index);
+    if !meets {
+        return;
+    }
+    let time = actual1.0.max(actual2.0);
+    if time < BASE_MIDNIGHT {
+        return;
+    }
+    let Some(problem) = meet::problem(
+        ctx,
+        occ1.station_idx,
+        (journey1.line_id, occ1.platform_idx),
+        (journey2.line_id, occ2.platform_idx),
+    ) else {
+        return;
+    };
+    results.conflicts.push(Conflict {
+        station1_idx: occ1.station_idx,
+        station2_idx: occ1.station_idx,
+        platform_idx: problem.platform(),
+        timing_uncertain: occ1.timing_uncertain || occ2.timing_uncertain,
+        actual1_times: Some(actual1),
+        actual2_times: Some(actual2),
+        overlap_s: overlap_secs(actual1, actual2),
+        ..Conflict::between(ConflictType::InvalidMeet, time, journey1, journey2)
+    });
+}
+
+/// Stops of one journey at platforms shorter than its train, when both
+/// lengths are known. A stop is a station where the train waits, or where
+/// its journey starts or ends.
+pub(super) fn too_short_conflicts(
+    journey: &TrainJourney,
+    occupancies: &[PlatformOccupancy],
+    ctx: &ConflictContext,
+) -> Vec<Conflict> {
+    let Some(&train_length_m) = ctx.serializable_ctx.train_lengths_m.get(&journey.line_id) else {
+        return Vec::new();
+    };
+    let last = occupancies.len().saturating_sub(1);
+    occupancies
+        .iter()
+        .enumerate()
+        .filter(|(i, occ)| *i == 0 || *i == last || occ.actual_departure > occ.actual_arrival)
+        .map(|(_, occ)| occ)
+        .filter(|occ| occ.actual_arrival >= BASE_MIDNIGHT)
+        .filter(|occ| {
+            ctx.serializable_ctx
+                .stations
+                .get(&occ.station_idx)
+                .and_then(|station| station.platform_length_m(occ.platform_idx))
+                .is_some_and(|platform_length_m| train_length_m > platform_length_m)
+        })
+        .map(|occ| Conflict {
+            station1_idx: occ.station_idx,
+            station2_idx: occ.station_idx,
+            platform_idx: Some(occ.platform_idx),
+            timing_uncertain: occ.timing_uncertain,
+            actual1_times: Some((occ.actual_arrival, occ.actual_departure)),
+            ..Conflict::between(ConflictType::PlatformTooShort, occ.actual_arrival, journey, journey)
+        })
+        .collect()
 }
