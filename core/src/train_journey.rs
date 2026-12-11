@@ -634,7 +634,11 @@ impl TrainJourney {
             let to_idx = manual_dep.to_station;
 
             // Check if this is a repeating departure
-            if let Some(repeat_interval) = manual_dep.repeat_interval {
+            // A repeat interval that isn't positive never advances, so it counts as no repeat
+            if let Some(repeat_interval) = manual_dep
+                .repeat_interval
+                .filter(|interval| *interval > Duration::zero())
+            {
                 // Determine when to stop repeating
                 let repeat_until = if let Some(until_time) = manual_dep.repeat_until {
                     time_on_date(until_time, current_date).unwrap_or(end_of_day)
@@ -1347,6 +1351,29 @@ mod tests {
         // Generate for Tuesday - should not have the departure
         let tuesday_journeys = TrainJourney::generate_journeys(std::slice::from_ref(&line), &graph, Some(Weekday::Tue));
         assert_eq!(tuesday_journeys.len(), 0);
+    }
+
+    #[test]
+    fn test_manual_departure_with_zero_repeat_interval_runs_once() {
+        let graph = create_test_graph();
+        let mut line = create_test_line(&graph);
+        let idx1 = graph.get_station_index("Station A").expect("Station A exists");
+        let idx2 = graph.get_station_index("Station B").expect("Station B exists");
+
+        line.schedule_mode = ScheduleMode::Manual;
+        line.manual_departures = vec![crate::models::ManualDeparture {
+            id: uuid::Uuid::new_v4(),
+            time: BASE_DATE.and_hms_opt(10, 0, 0).expect("valid time"),
+            from_station: idx1,
+            to_station: idx2,
+            days_of_week: DaysOfWeek::MONDAY,
+            train_number: None,
+            repeat_interval: Some(Duration::zero()),
+            repeat_until: None,
+        }];
+
+        let journeys = TrainJourney::generate_journeys(std::slice::from_ref(&line), &graph, Some(Weekday::Mon));
+        assert_eq!(journeys.len(), 1);
     }
 
     #[test]
