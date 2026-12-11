@@ -12,6 +12,7 @@ pub mod presence;
 mod project_tools;
 mod read_tools;
 pub mod server;
+mod solver_tools;
 mod ui_tools;
 mod write_tools;
 

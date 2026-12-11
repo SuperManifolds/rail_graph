@@ -31,7 +31,7 @@ fn duration_s(duration: chrono::Duration) -> i64 {
 }
 
 /// A train's direction on its line: `forward` or `return`.
-fn direction(is_forward: bool) -> &'static str {
+pub fn direction(is_forward: bool) -> &'static str {
     if is_forward {
         "forward"
     } else {

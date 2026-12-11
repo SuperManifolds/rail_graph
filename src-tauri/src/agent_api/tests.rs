@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
-use railgraph_core::models::{Line, Project, Stations, Track, TrackDirection, Tracks};
+use railgraph_core::models::{Line, Project, RouteSegment, Stations, Track, TrackDirection, Tracks};
 
 use std::sync::Arc;
 
@@ -40,7 +40,7 @@ const WRITE_TOOLS: [&str; 15] = [
     "redo",
 ];
 const UI_TOOLS: [&str; 3] = ["get_ui_state", "ui_action", "agent_status"];
-const READ_TOOLS: [&str; 16] = [
+const READ_TOOLS: [&str; 17] = [
     "get_project_summary",
     "list_nodes",
     "list_sections",
@@ -57,6 +57,7 @@ const READ_TOOLS: [&str; 16] = [
     "list_projects",
     "list_trash",
     "analyze_csv",
+    "solve_timetable",
 ];
 
 /// Presence over a fake app with one focused main window, `main`.
@@ -645,6 +646,91 @@ fn get_conflicts_groups_and_caps_over_http() {
 
     let refused = call(42, serde_json::json!({"cap": 0}));
     assert_eq!(refused["result"]["isError"], true, "refused: {refused}");
+
+    handle.stop();
+}
+
+/// Two hourly lines Bergen - Arna - Voss on single track, both leaving each
+/// end at 06:00, forward trains on platform 1 and return trains on 2.
+fn clashing_single_track_lines() -> Project {
+    let mut project = Project::empty();
+    let single = || {
+        vec![Track {
+            direction: TrackDirection::Bidirectional,
+        }]
+    };
+    let graph = &mut project.graph;
+    let (a, b, c) = (
+        graph.add_or_get_station("Bergen".to_string()),
+        graph.add_or_get_station("Arna".to_string()),
+        graph.add_or_get_station("Voss".to_string()),
+    );
+    let ab = graph.add_track(a, b, single(), Some(8.0));
+    let bc = graph.add_track(b, c, single(), Some(60.0));
+    let segment = |edge: petgraph::stable_graph::EdgeIndex, platform: usize, wait_s: i64| RouteSegment {
+        edge_index: edge.index(),
+        track_index: 0,
+        origin_platform: platform,
+        destination_platform: platform,
+        duration: Some(chrono::Duration::minutes(5)),
+        wait_time: chrono::Duration::seconds(wait_s),
+        external_stop_idx: None,
+    };
+    project.lines = Line::create_from_ids(&["R10".to_string(), "R11".to_string()], 0)
+        .into_iter()
+        .map(|mut line| {
+            line.sync_routes = false;
+            line.forward_route = vec![segment(ab, 0, 60), segment(bc, 0, 30)];
+            line.return_route = vec![segment(bc, 1, 60), segment(ab, 1, 30)];
+            let day = line.first_departure.date();
+            line.first_departure = day.and_hms_opt(6, 0, 0).expect("time");
+            line.return_first_departure = line.first_departure;
+            line.last_departure = day.and_hms_opt(20, 0, 0).expect("time");
+            line.return_last_departure = line.last_departure;
+            line
+        })
+        .collect();
+    project
+}
+
+#[test]
+fn solve_timetable_proposes_ops_that_apply_ops_takes() {
+    let project = clashing_single_track_lines();
+    let line_ids: Vec<String> = project.lines.iter().map(|l| format!("line:{}", l.id)).collect();
+    let (state, _events) = state_with_events(project);
+    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, TOKEN)).expect("start");
+    let (auth_name, auth_value) = authorized();
+    let auth = [(auth_name, auth_value.as_str())];
+    let call = |id, name, arguments: serde_json::Value| {
+        json(&post(handle.addr, &tool_call(id, name, &arguments), &auth))
+    };
+    let conflicts = |id| {
+        let found = call(id, "get_conflicts", serde_json::json!({"line_ids": line_ids, "cap": 1000}));
+        found["result"]["structuredContent"]["total"].as_u64().expect("total")
+    };
+    assert!(conflicts(70) > 0);
+
+    let solved = call(71, "solve_timetable", serde_json::json!({"line_ids": line_ids, "time_limit_s": 20}));
+    assert_eq!(solved["result"]["isError"], false, "solve: {solved}");
+    let content = &solved["result"]["structuredContent"];
+    assert_eq!(content["status"], "optimal", "solve: {content}");
+    assert_eq!(content["unresolved"].as_array().map(Vec::len), Some(0));
+    assert_eq!(content["fleet"].as_array().map(Vec::len), Some(2));
+    let ops = content["ops"].as_array().expect("ops").clone();
+    assert!(!ops.is_empty());
+    for op in &ops {
+        assert_eq!(op["group"], "line", "op: {op}");
+        assert!(["ShiftLine", "SetWaitTime", "SetSegmentDuration"].contains(&op["op"].as_str().unwrap_or_default()), "op: {op}");
+    }
+    let history = call(72, "get_undo_history", serde_json::json!({}));
+    assert_eq!(history["result"]["structuredContent"]["undo"].as_array().map(Vec::len), Some(0), "solving applies nothing");
+
+    let applied = call(73, "apply_ops", serde_json::json!({"ops": ops, "label": "Solved timetable"}));
+    assert_eq!(applied["result"]["isError"], false, "apply: {applied}");
+    assert_eq!(conflicts(74), 0);
+
+    let unknown = call(75, "solve_timetable", serde_json::json!({"line_ids": ["line:00000000-0000-0000-0000-000000000000"]}));
+    assert_eq!(unknown["result"]["isError"], true, "unknown line: {unknown}");
 
     handle.stop();
 }

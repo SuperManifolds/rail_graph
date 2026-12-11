@@ -5,6 +5,8 @@ pub mod geometry;
 pub mod import;
 pub mod models;
 pub mod ops;
+#[cfg(feature = "solver")]
+pub mod solver;
 pub mod time;
 pub mod train_journey;
 pub mod ui_actions;

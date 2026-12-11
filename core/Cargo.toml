@@ -27,3 +27,7 @@ log = "0.4"
 pulldown-cmark = "0.12"
 good_lp = { version = "1", features = ["highs"], default-features = false, optional = true }
 schemars = { version = "1", optional = true }
+
+[[example]]
+name = "solve_nimby"
+required-features = ["solver"]

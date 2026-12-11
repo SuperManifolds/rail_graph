@@ -47,7 +47,8 @@ owner shares; an error result means nothing changed. manage_projects opens, crea
 project files; deleted projects stay in the trash for 30 days (list_trash, restore_from_trash). File \
 paths must sit in a folder the owner listed in Settings. undo and redo step through the shared history. \
 get_ui_state shows what a window displays, ui_action does view and app actions there (tabs, zoom, editors, \
-selection), and agent_status tells the owner what you are doing; the owner sees each step in an activity log.";
+selection), and agent_status tells the owner what you are doing; the owner sees each step in an activity log. \
+solve_timetable proposes a periodic timetable as ops for apply_ops and applies nothing.";
 
 /// The MCP server: read tools here, write tools in `write_tools` and
 /// project-file tools in `project_tools`, over a shared [`ProjectState`].
@@ -352,7 +353,8 @@ impl AgentServer {
             tool_router: Self::tool_router()
                 + Self::write_tool_router()
                 + Self::project_tool_router()
-                + Self::ui_tool_router(),
+                + Self::ui_tool_router()
+                + Self::solver_tool_router(),
         }
     }
 
