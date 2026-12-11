@@ -2,7 +2,7 @@ use chrono::{Duration, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 use crate::constants::{BASE_DATE, BASE_MIDNIGHT};
 use petgraph::stable_graph::NodeIndex;
-use super::{RailwayGraph, TrackSegment, TrackDirection, Tracks, DaysOfWeek, RouteDirection, TrackHandedness, Stations, Routes, StationPosition};
+use super::{RailwayGraph, TrackSegment, TrackDirection, Tracks, DaysOfWeek, RouteDirection, TrackHandedness, Routes, StationPosition};
 
 #[must_use]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)]
@@ -803,8 +803,8 @@ impl Line {
     /// Creates a route between two stations and adds it to the specified direction.
     ///
     /// # Arguments
-    /// * `first_name` - Name of the starting station
-    /// * `second_name` - Name of the ending station
+    /// * `first_idx` - The starting station
+    /// * `second_idx` - The ending station
     /// * `graph` - Railway graph to use for pathfinding
     /// * `direction` - Which route to populate (Forward or Return)
     /// * `handedness` - Track handedness for platform selection
@@ -813,18 +813,12 @@ impl Line {
     /// `true` if the route was created successfully, `false` if no path exists
     pub fn create_route_between_stations(
         &mut self,
-        first_name: &str,
-        second_name: &str,
+        first_idx: NodeIndex,
+        second_idx: NodeIndex,
         graph: &RailwayGraph,
         direction: RouteDirection,
         handedness: TrackHandedness,
     ) -> bool {
-        let Some(first_idx) = graph.get_station_index(first_name) else {
-            return false;
-        };
-        let Some(second_idx) = graph.get_station_index(second_name) else {
-            return false;
-        };
         let Some(path) = graph.find_path_between_nodes(first_idx, second_idx) else {
             return false;
         };

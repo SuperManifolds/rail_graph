@@ -1,6 +1,7 @@
-use crate::models::{Line, RailwayGraph, RouteDirection};
-use leptos::{component, view, ReadSignal, IntoView, SignalGetUntracked, SignalWithUntracked, event_target_value};
-use std::rc::Rc;
+use super::EditTarget;
+use crate::models::{RailwayGraph, RouteDirection};
+use leptos::{component, event_target_value, view, IntoView, ReadSignal, SignalWithUntracked};
+use railgraph_core::ops::LineOp;
 
 fn get_available_tracks(
     graph: ReadSignal<RailwayGraph>,
@@ -9,15 +10,24 @@ fn get_available_tracks(
 ) -> Vec<(usize, String)> {
     graph.with_untracked(|g| {
         if let Some(track_segment) = g.graph.edge_weight(edge_idx) {
-            track_segment.tracks.iter().enumerate()
-                .filter(|(_, track)| {
-                    match route_direction {
-                        RouteDirection::Forward => {
-                            matches!(track.direction, crate::models::TrackDirection::Forward | crate::models::TrackDirection::Bidirectional)
-                        }
-                        RouteDirection::Return => {
-                            matches!(track.direction, crate::models::TrackDirection::Backward | crate::models::TrackDirection::Bidirectional)
-                        }
+            track_segment
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, track)| match route_direction {
+                    RouteDirection::Forward => {
+                        matches!(
+                            track.direction,
+                            crate::models::TrackDirection::Forward
+                                | crate::models::TrackDirection::Bidirectional
+                        )
+                    }
+                    RouteDirection::Return => {
+                        matches!(
+                            track.direction,
+                            crate::models::TrackDirection::Backward
+                                | crate::models::TrackDirection::Bidirectional
+                        )
                     }
                 })
                 .map(|(i, track)| {
@@ -35,30 +45,6 @@ fn get_available_tracks(
     })
 }
 
-fn update_track_index(
-    edited_line: ReadSignal<Option<Line>>,
-    route_direction: RouteDirection,
-    index: usize,
-    track_idx: usize,
-    on_save: &Rc<dyn Fn(Line)>,
-) {
-    if let Some(mut updated_line) = edited_line.get_untracked() {
-        match route_direction {
-            RouteDirection::Forward => {
-                if index < updated_line.forward_route.len() {
-                    updated_line.forward_route[index].track_index = track_idx;
-                }
-            }
-            RouteDirection::Return => {
-                if index < updated_line.return_route.len() {
-                    updated_line.return_route[index].track_index = track_idx;
-                }
-            }
-        }
-        on_save(updated_line);
-    }
-}
-
 #[component]
 pub fn TrackColumn(
     graph: ReadSignal<RailwayGraph>,
@@ -66,8 +52,7 @@ pub fn TrackColumn(
     current_track: Option<usize>,
     index: usize,
     route_direction: RouteDirection,
-    edited_line: ReadSignal<Option<Line>>,
-    on_save: Rc<dyn Fn(Line)>,
+    target: EditTarget,
 ) -> impl IntoView {
     let Some(edge_idx) = edge_idx else {
         return view! { <span class="track-placeholder">"-"</span> }.into_view();
@@ -86,18 +71,23 @@ pub fn TrackColumn(
     if available_tracks.len() == 1 {
         view! {
             <span class="track-info">{available_tracks[0].1.clone()}</span>
-        }.into_view()
+        }
+        .into_view()
     } else {
         view! {
             <select
                 class="track-select"
-                on:change={
-                    let on_save = on_save.clone();
-                    move |ev| {
-                        if let Ok(track_idx) = event_target_value(&ev).parse::<usize>() {
-                            update_track_index(edited_line, route_direction, index, track_idx, &on_save);
-                        }
-                    }
+                on:change=move |ev| {
+                    let Ok(track) = event_target_value(&ev).parse::<usize>() else { return };
+                    target.line_op(
+                        "Set track",
+                        LineOp::SetTrack {
+                            line: target.line,
+                            direction: route_direction.into(),
+                            segment: index,
+                            track,
+                        },
+                    );
                 }
             >
                 {available_tracks.iter().map(|(i, label)| {

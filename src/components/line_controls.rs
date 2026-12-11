@@ -11,6 +11,12 @@ use crate::components::button::Button;
 use crate::components::tree_item::{TreeItem, DraggedItem, DropZone, find_item_context, build_tree};
 use std::collections::HashMap;
 use std::rc::Rc;
+use railgraph_core::ops::{LineOp, ObjectId, Op};
+
+/// Send one line op as an undoable step labelled `label`.
+pub fn dispatch_line_op(label: &str, op: LineOp) {
+    crate::state_sync::dispatch(vec![Op::Line(op)], label);
+}
 
 fn initialize_sort_indices_recursive(
     items: &[TreeItem],
@@ -332,22 +338,7 @@ pub fn LineControls(
                                     set_delete_pending.set(Some(id));
                                 }
                                 on_duplicate=move |id: uuid::Uuid| {
-                                    set_lines.legacy_set_lines_with(|lines_vec| {
-                                        if let Some(line) = lines_vec.iter().find(|l| l.id == id) {
-                                            let mut duplicated = line.duplicate();
-                                            // Assign sort_index if in Manual mode
-                                            if settings.with(|s| s.line_sort_mode == LineSortMode::Manual) {
-                                                #[allow(clippy::cast_precision_loss)]
-                                                let max_sort_index = lines_vec
-                                                    .iter()
-                                                    .filter_map(|l| l.sort_index)
-                                                    .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                                                    .unwrap_or(-1.0);
-                                                duplicated.sort_index = Some(max_sort_index + 1.0);
-                                            }
-                                            lines_vec.push(duplicated);
-                                        }
-                                    });
+                                    dispatch_line_op("Duplicate line", LineOp::DuplicateLine { line: ObjectId::Line(id) });
                                 }
                                 on_folder_edit=move |id: uuid::Uuid| {
                                     set_folder_edit_pending.set(Some(id));
@@ -368,12 +359,6 @@ pub fn LineControls(
             each=editors_list
             key=|line_id| *line_id
             children=move |line_id: uuid::Uuid| {
-                let current_line = Signal::derive({
-                    move || {
-                        lines.get().into_iter().find(|l| l.id == line_id)
-                    }
-                });
-
                 let is_open = Signal::derive({
                     move || open_editors.get().contains_key(&line_id)
                 });
@@ -384,7 +369,8 @@ pub fn LineControls(
 
                 view! {
                     <LineEditor
-                        initial_line=current_line
+                        line_id=line_id
+                        lines=lines
                         is_open=is_open
                         set_is_open={
                             move |open: bool| {
@@ -396,17 +382,6 @@ pub fn LineControls(
                                 }
                             }
                         }
-                        graph=graph
-                        on_save={
-                            move |edited_line: Line| {
-                                set_lines.legacy_set_lines_with(|lines_vec| {
-                                    if let Some(line) = lines_vec.iter_mut().find(|l| l.id == edited_line.id) {
-                                        *line = edited_line;
-                                    }
-                                });
-                            }
-                        }
-                        settings=settings
                         initial_tab=initial_tab
                     />
                 }
@@ -419,14 +394,12 @@ pub fn LineControls(
             message=Signal::derive(move || {
                 delete_pending.get()
                     .and_then(|id| lines.get().into_iter().find(|l| l.id == id))
-                    .map(|line| format!("Are you sure you want to delete line \"{}\"? This action cannot be undone.", line.name))
+                    .map(|line| format!("Are you sure you want to delete line \"{}\"?", line.name))
                     .unwrap_or_default()
             })
             on_confirm=Rc::new(move || {
                 if let Some(id) = delete_pending.get() {
-                    set_lines.legacy_set_lines_with(|lines_vec| {
-                        lines_vec.retain(|l| l.id != id);
-                    });
+                    dispatch_line_op("Delete line", LineOp::DeleteLine { line: ObjectId::Line(id) });
                     set_open_editors.update(|editors| {
                         if editors.remove(&id).is_some() {
                             // Editor was open, notify parent

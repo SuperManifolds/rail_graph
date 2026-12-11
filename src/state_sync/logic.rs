@@ -6,7 +6,7 @@ use base64::Engine;
 use serde::Deserialize;
 
 use crate::models::{GraphView, Legend, Line, LineFolder, Project, ProjectSettings, RailwayGraph};
-use railgraph_core::ops::{GenerationsDelta, ProjectField};
+use railgraph_core::ops::{GenerationsDelta, IdGenerations, ProjectField};
 
 /// Field name carrying the whole project in `replace` events.
 const REPLACE_FIELD: &str = "project";
@@ -181,16 +181,34 @@ pub fn decode_field(name: &str, encoded: &str) -> Result<FieldUpdate, String> {
     })
 }
 
+/// The decoded start-up payload of `load_project_state`.
+pub struct ProjectState {
+    pub rev: u64,
+    pub generations: IdGenerations,
+    pub project: Project,
+}
+
 /// Split the start-up payload of `load_project_state`: the rev as 8
-/// little-endian bytes, then the versioned project bytes.
+/// little-endian bytes, the length of the id generations as 8 little-endian
+/// bytes, the generations as `MessagePack`, then the versioned project bytes.
 ///
 /// # Errors
-/// When the payload is too short or the project does not decode.
-pub fn decode_project_state(bytes: &[u8]) -> Result<(u64, Project), String> {
-    let (rev, project) = bytes
-        .split_first_chunk::<8>()
-        .ok_or("project state payload too short")?;
-    Ok((u64::from_le_bytes(*rev), Project::from_bytes(project)?))
+/// When the payload is too short or a part does not decode.
+pub fn decode_project_state(bytes: &[u8]) -> Result<ProjectState, String> {
+    const TOO_SHORT: &str = "project state payload too short";
+    let (rev, rest) = bytes.split_first_chunk::<8>().ok_or(TOO_SHORT)?;
+    let (generations_len, rest) = rest.split_first_chunk::<8>().ok_or(TOO_SHORT)?;
+    let generations_len =
+        usize::try_from(u64::from_le_bytes(*generations_len)).map_err(|_| TOO_SHORT)?;
+    if rest.len() < generations_len {
+        return Err(TOO_SHORT.to_string());
+    }
+    let (generations, project) = rest.split_at(generations_len);
+    Ok(ProjectState {
+        rev: u64::from_le_bytes(*rev),
+        generations: decode("generations", generations)?,
+        project: Project::from_bytes(project)?,
+    })
 }
 
 /// The views a window shows for `project`: its views, or a generated main
@@ -320,12 +338,22 @@ mod tests {
         assert!(decode_field("metadata", &encoded).is_err());
 
         let project = Project::empty();
+        let mut generations = IdGenerations::default();
+        generations.apply_delta(&GenerationsDelta {
+            nodes: vec![(3, 2)],
+            edges: vec![(1, 5)],
+        });
+        let generations_bytes = rmp_serde::to_vec(&generations).expect("generations");
         let mut payload = 42u64.to_le_bytes().to_vec();
+        payload.extend((generations_bytes.len() as u64).to_le_bytes());
+        payload.extend(&generations_bytes);
         payload.extend(project.serialize_to_bytes().expect("bytes"));
-        let (rev, decoded) = decode_project_state(&payload).expect("decode");
-        assert_eq!(rev, 42);
-        assert_eq!(decoded.metadata.id, project.metadata.id);
+        let decoded = decode_project_state(&payload).expect("decode");
+        assert_eq!(decoded.rev, 42);
+        assert_eq!(decoded.generations, generations);
+        assert_eq!(decoded.project.metadata.id, project.metadata.id);
         assert!(decode_project_state(&[1, 2]).is_err());
+        assert!(decode_project_state(&payload[..20]).is_err());
     }
 
     #[test]

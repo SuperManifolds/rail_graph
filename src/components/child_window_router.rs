@@ -169,7 +169,7 @@ fn render_child_content(window_type: &str, session: &str, init_data: &str) -> le
                 leptos::logging::error!("Failed to deserialize LineEditorInit");
                 return leptos::view! { <div>"Failed to load data"</div> }.into_view();
             };
-            leptos::view! { <LineEditorChild init=init session=session.to_string() /> }.into_view()
+            leptos::view! { <LineEditorChild init=init /> }.into_view()
         }
         "settings" => {
             let Ok(init) = serde_json::from_str::<crate::window_protocol::SettingsInit>(init_data)

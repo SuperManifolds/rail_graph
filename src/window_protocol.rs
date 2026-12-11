@@ -5,7 +5,7 @@
 use crate::import::csv::CsvImportConfig;
 use crate::import::nimby::{NimbyImportConfig, NimbyImportData};
 use crate::models::{
-    Line, Platform, ProjectSettings, RailwayGraph, RoutingRule, Track, TrackHandedness,
+    Platform, ProjectSettings, RailwayGraph, RoutingRule, Track, TrackHandedness,
 };
 use serde::{Deserialize, Serialize};
 
@@ -90,17 +90,12 @@ pub enum EditStationResult {
 
 // --- Line Editor ---
 
+/// The line editor loads the line, graph and settings from the backend and
+/// changes the line through ops, so it needs only the line's id.
 #[derive(Serialize, Deserialize)]
 pub struct LineEditorInit {
-    pub line: Line,
-    pub graph: RailwayGraph,
-    pub settings: ProjectSettings,
     pub initial_tab: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub enum LineEditorResult {
-    Save(Line),
+    pub line_id: uuid::Uuid,
 }
 
 // --- Settings ---

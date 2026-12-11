@@ -11,6 +11,9 @@ Target forms:
 
 Op variants that are not built yet return `OpError::NotYetImplemented`. The parity test rejects any that remain.
 
+Ops with no UI action of their own (agent-only):
+- `LineOp::ShiftLine`: moves a line's auto-schedule departures by a number of seconds, one direction or both; both directions also move its manual departures.
+
 | id | action | kind | target |
 |---|---|---|---|
 | PM1 | Open Projects window (button / `manage_projects` Cmd/Ctrl+Shift+M) | app/window | UiAction::OpenProjectManager |
@@ -59,12 +62,12 @@ Op variants that are not built yet return `OpError::NotYetImplemented`. The pari
 | L9 | Set label position for selected nodes (8 directions or Auto) | data-changing (graph) | LayoutOp::SetLabelPosition |
 | L10 | (automatic) Relayout when topology changes and Auto Layout is on | data-changing (graph) | hook:topology_relayout |
 | L11 | (automatic) MIP layout after a NIMBY import with infrastructure creation | data-changing (graph) | hook:post_import_layout |
-| S1 | Create line (button / `create_line` Cmd/Ctrl+Shift+L). Opens editor with a "Line N" draft. The line is added on the first save | data-changing (lines) | LineOp::CreateLine |
+| S1 | Create line (button / `create_line` Cmd/Ctrl+Shift+L). Adds a "Line N" line and opens its editor | data-changing (lines) | LineOp::CreateLine |
 | S2 | Open line editor (double-click line header or menu "Edit") | view-only | UiAction::OpenLineEditor |
 | S3 | Open line editor on the Schedule tab by double-clicking a train path in a graph view | view-only | UiAction::OpenLineEditor |
 | S4 | Toggle line visibility | data-changing (lines) | LineOp::SetLineVisible |
 | S5 | Duplicate line | data-changing (lines) | LineOp::DuplicateLine |
-| S6 | Delete line (confirm; dialog says "cannot be undone") | destructive (lines) | LineOp::DeleteLine |
+| S6 | Delete line (confirm; undoable) | destructive (lines) | LineOp::DeleteLine |
 | S7 | Create folder (name + colour; Enter or Create) | data-changing (folders) | FolderOp::CreateFolder |
 | S8 | Edit folder (name, colour) | data-changing (folders) | FolderOp::EditFolder |
 | S9 | Delete folder (confirm; child lines and subfolders move to parent) | destructive (folders + lines) | FolderOp::DeleteFolder |

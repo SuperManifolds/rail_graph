@@ -16,8 +16,8 @@ use railgraph_core::models::{
     UndoManager, ViewportState, WindowLayout,
 };
 use railgraph_core::ops::{
-    self, FieldSet, GenerationsDelta, IdGenerations, ObjectId, Op, OpError, OpOutcome, ProjectData,
-    ProjectField, Source,
+    self, ApplyCtx, FieldSet, GenerationsDelta, IdGenerations, ObjectId, Op, OpError, OpOutcome,
+    ProjectData, ProjectField, Source,
 };
 use serde::Serialize;
 
@@ -58,8 +58,9 @@ pub struct ProjectChanged {
     pub touched: Vec<String>,
 }
 
-/// Result of a successful commit.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Result of a successful commit: the project's rev after it and the ids of
+/// objects it created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CommitResult {
     pub rev: u64,
     pub created: Vec<ObjectId>,
@@ -239,15 +240,21 @@ fn legacy_label(field: ProjectField) -> &'static str {
     }
 }
 
-/// Apply `ops` in order and fold their outcomes. Stops at the first error,
-/// leaving `project` partly changed; callers restore or discard it.
+/// Apply `ops` in order, resolving graph ids against `generations`, and fold
+/// their outcomes. Stops at the first error, leaving `project` partly
+/// changed; callers restore or discard it.
 ///
 /// # Errors
 /// The first op error.
-pub fn apply_all(project: &mut Project, ops: &[Op]) -> Result<OpOutcome, OpError> {
+pub fn apply_all(
+    project: &mut Project,
+    generations: &IdGenerations,
+    ops: &[Op],
+) -> Result<OpOutcome, OpError> {
+    let ctx = ApplyCtx { generations };
     let mut outcome = OpOutcome::default();
     for op in ops {
-        outcome.merge(ops::apply(project, op)?);
+        outcome.merge(ops::apply(project, op, &ctx)?);
     }
     Ok(outcome)
 }
@@ -313,11 +320,12 @@ impl ProjectState {
         })
     }
 
-    /// The current rev and the versioned project bytes, for window start-up.
-    pub fn snapshot_bytes(&self) -> Result<(u64, Vec<u8>), String> {
+    /// The current rev, id generations and versioned project bytes, for
+    /// window start-up.
+    pub fn snapshot_bytes(&self) -> Result<(u64, IdGenerations, Vec<u8>), String> {
         let inner = self.lock();
         let bytes = inner.project.serialize_to_bytes()?;
-        Ok((inner.rev, bytes))
+        Ok((inner.rev, inner.generations.clone(), bytes))
     }
 
     fn emit(&self, event: ProjectChanged) {
@@ -387,9 +395,10 @@ impl ProjectState {
         label: &str,
         ops: &[Op],
     ) -> Result<CommitResult, OpError> {
-        let mut inner = self.lock();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
         let before = ProjectData::capture(&inner.project, FieldSet::all());
-        let outcome = match apply_all(&mut inner.project, ops) {
+        let outcome = match apply_all(&mut inner.project, &inner.generations, ops) {
             Ok(outcome) => outcome,
             Err(e) => {
                 before.restore_into(&mut inner.project);
@@ -402,8 +411,31 @@ impl ProjectState {
                 created: outcome.created,
             });
         }
-        self.finish(&mut inner, source, label, ChangeKind::Op, before, outcome)
+        self.finish(inner, source, label, ChangeKind::Op, before, outcome)
             .map_err(OpError::Internal)
+    }
+
+    /// Apply `ops` as one change labelled `label`, like [`Self::commit`].
+    /// Heavy ops run on a clone in a blocking task, outside the lock.
+    ///
+    /// # Errors
+    /// The first op error, `Busy`, or `Internal` when the task fails.
+    pub async fn commit_ops(
+        self: Arc<Self>,
+        source: Source,
+        label: String,
+        ops: Vec<Op>,
+    ) -> Result<CommitResult, OpError> {
+        if !ops.iter().any(is_heavy) {
+            return self.commit(&source, &label, &ops);
+        }
+        tauri::async_runtime::spawn_blocking(move || {
+            self.commit_on_clone(&source, &label, |project, ctx| {
+                apply_all(project, ctx.generations, &ops)
+            })
+        })
+        .await
+        .map_err(|e| OpError::Internal(format!("task failed: {e}")))?
     }
 
     /// Run a heavy change on a clone of the project without holding the lock,
@@ -417,14 +449,16 @@ impl ProjectState {
         &self,
         source: &Source,
         label: &str,
-        apply: impl Fn(&mut Project) -> Result<OpOutcome, OpError>,
+        apply: impl Fn(&mut Project, &ApplyCtx) -> Result<OpOutcome, OpError>,
     ) -> Result<CommitResult, OpError> {
         for _ in 0..HEAVY_ATTEMPTS {
-            let (start_rev, mut working) = {
+            let (start_rev, mut working, generations) = {
                 let inner = self.lock();
-                (inner.rev, inner.project.clone())
+                (inner.rev, inner.project.clone(), inner.generations.clone())
             };
-            let outcome = apply(&mut working)?;
+            let outcome = apply(&mut working, &ApplyCtx {
+                generations: &generations,
+            })?;
             let mut inner = self.lock();
             if inner.rev != start_rev {
                 continue;
@@ -893,7 +927,7 @@ pub(crate) mod tests {
         assert_stale(&id_b);
 
         // Reload the project from MessagePack: every earlier id goes stale.
-        let (_, bytes) = state.snapshot_bytes().expect("bytes");
+        let (_, _, bytes) = state.snapshot_bytes().expect("bytes");
         let reloaded = Project::from_bytes(&bytes).expect("reload");
         let id_a = state.read(|view| view.generations.node_id(a));
         state.replace(&window(), reloaded).expect("replace");
@@ -917,7 +951,7 @@ pub(crate) mod tests {
         let (state, _events) = state_with_events(Project::empty());
         let attempts = std::sync::atomic::AtomicUsize::new(0);
         let interfering = Arc::clone(&state);
-        let result = state.commit_on_clone(&window(), "Heavy", |project| {
+        let result = state.commit_on_clone(&window(), "Heavy", |project, _| {
             if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 interfering
                     .commit(&window(), "Meanwhile", &[margin(60)])
@@ -934,7 +968,7 @@ pub(crate) mod tests {
         });
 
         let always = Arc::clone(&state);
-        let busy = state.commit_on_clone(&window(), "Heavy", |_| {
+        let busy = state.commit_on_clone(&window(), "Heavy", |_, _| {
             always
                 .commit(&window(), "Meanwhile", &[margin(61)])
                 .expect("commit");
@@ -979,5 +1013,65 @@ pub(crate) mod tests {
             );
             assert_eq!(view.project.lines.len(), project.lines.len());
         });
+    }
+
+    #[test]
+    fn agent_shift_and_window_rename_both_survive_and_undo_one_at_a_time() {
+        use railgraph_core::models::Line;
+        use railgraph_core::ops::{LineField, LineOp};
+
+        let mut project = Project::empty();
+        project.lines = Line::create_from_ids(&["R10".to_string()], 0);
+        let first_departure = project.lines[0].first_departure;
+        let line = ObjectId::Line(project.lines[0].id);
+        let (state, _events) = state_with_events(project);
+        let agent = Source::Agent("claude-code".to_string());
+        let shift = Op::Line(LineOp::ShiftLine {
+            line,
+            direction: None,
+            delta_s: 240,
+        });
+        let rename = Op::Line(LineOp::SetLineField {
+            line,
+            field: LineField::Name("R10 Vossebanen".to_string()),
+        });
+        state.commit(&agent, "agent: shift R10", &[shift]).expect("shift");
+        state.commit(&window(), "Rename line", &[rename]).expect("rename");
+        let shifted = first_departure + chrono::Duration::seconds(240);
+        let read = |state: &ProjectState| {
+            state.read(|view| {
+                let line = &view.project.lines[0];
+                (line.name.clone(), line.first_departure)
+            })
+        };
+        assert_eq!(read(&state), ("R10 Vossebanen".to_string(), shifted));
+
+        assert_eq!(state.undo(&window()).expect("undo").as_deref(), Some("Rename line"));
+        assert_eq!(read(&state), ("R10".to_string(), shifted));
+        assert_eq!(
+            state.undo(&window()).expect("undo").as_deref(),
+            Some("agent: shift R10")
+        );
+        assert_eq!(read(&state), ("R10".to_string(), first_departure));
+    }
+
+    #[test]
+    fn agent_line_edits_never_coalesce() {
+        use railgraph_core::models::Line;
+        use railgraph_core::ops::{LineField, LineOp};
+
+        let mut project = Project::empty();
+        project.lines = Line::create_from_ids(&["R10".to_string()], 0);
+        let line = ObjectId::Line(project.lines[0].id);
+        let (state, _events) = state_with_events(project);
+        let agent = Source::Agent("claude-code".to_string());
+        for name in ["R11", "R12"] {
+            let op = Op::Line(LineOp::SetLineField {
+                line,
+                field: LineField::Name(name.to_string()),
+            });
+            state.commit(&agent, "agent: rename", &[op]).expect("rename");
+        }
+        state.read(|view| assert_eq!(view.undo.undo_entries().count(), 2));
     }
 }

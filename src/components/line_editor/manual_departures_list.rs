@@ -1,29 +1,40 @@
-use super::ManualDepartureEditor;
-use crate::constants::DEFAULT_DEPARTURE_TIME;
-use crate::models::{Line, ManualDeparture, RailwayGraph, Stations, Tracks};
-use leptos::{component, view, ReadSignal, WriteSignal, IntoView, SignalGet, SignalGetUntracked, SignalSet, For, Signal, store_value};
-use std::rc::Rc;
+use super::{EditTarget, ManualDepartureEditor};
+use crate::models::{Line, ManualDeparture, RailwayGraph, Stations};
+use leptos::{
+    component, create_memo, view, For, IntoView, ReadSignal, Signal, SignalGet, SignalWith,
+};
+use std::collections::HashMap;
+use railgraph_core::ops::ScheduleOp;
 
 #[component]
 pub fn ManualDeparturesList(
-    edited_line: ReadSignal<Option<Line>>,
-    set_edited_line: WriteSignal<Option<Line>>,
+    edited_line: Signal<Option<Line>>,
     graph: ReadSignal<RailwayGraph>,
-    on_save: Rc<dyn Fn(Line)>,
+    target: EditTarget,
 ) -> impl IntoView {
-    let on_save_stored = store_value(on_save.clone());
-
-    // Derive station names from current line using get_station_path
-    let station_names = Signal::derive(move || {
+    // Derive station names from current line using get_station_path, once per change
+    let station_names: Signal<Vec<String>> = create_memo(move |_| {
         let Some(line) = edited_line.get() else {
             return Vec::new();
         };
 
-        let current_graph = graph.get();
-        line.get_station_path(&current_graph)
-            .iter()
-            .filter_map(|&node_idx| current_graph.get_station_name(node_idx).map(String::from))
-            .collect()
+        graph.with(|current_graph| {
+            line.get_station_path(current_graph)
+                .iter()
+                .filter_map(|&node_idx| current_graph.get_station_name(node_idx).map(String::from))
+                .collect()
+        })
+    })
+    .into();
+
+    // One lookup table per change, so each editor finds its departure in O(1)
+    let departures_by_id = create_memo(move |_| {
+        edited_line.with(|line| {
+            line.iter()
+                .flat_map(|l| &l.manual_departures)
+                .map(|d| (d.id, d.clone()))
+                .collect::<HashMap<_, _>>()
+        })
     });
 
     view! {
@@ -33,44 +44,23 @@ pub fn ManualDeparturesList(
                 <For
                     each=move || {
                         edited_line.get()
-                            .map(|line| line.manual_departures.iter().enumerate()
-                                .map(|(idx, dep)| (idx, dep.clone()))
-                                .collect::<Vec<_>>())
+                            .map(|line| line.manual_departures)
                             .unwrap_or_default()
                     }
-                    key=|item| item.1.id
-                    children=move |(idx, dep)| {
-                        let on_save = on_save_stored.get_value();
-                        let current_graph = graph.get();
-                        let current_station_names = station_names.get();
-
+                    key=|departure| departure.id
+                    children=move |initial: ManualDeparture| {
+                        let departure_id = initial.id;
+                        let departure = Signal::derive(move || {
+                            departures_by_id
+                                .with(|departures| departures.get(&departure_id).cloned())
+                                .unwrap_or_else(|| initial.clone())
+                        });
                         view! {
                             <ManualDepartureEditor
-                                index=idx
-                                departure=dep
-                                station_names=current_station_names
-                                graph=current_graph
-                                on_update={
-                                    let on_save = on_save.clone();
-                                    move |idx, updated_dep| {
-                                        if let Some(mut updated_line) = edited_line.get_untracked() {
-                                            if let Some(departure) = updated_line.manual_departures.get_mut(idx) {
-                                                *departure = updated_dep;
-                                            }
-                                            set_edited_line.set(Some(updated_line.clone()));
-                                            on_save(updated_line);
-                                        }
-                                    }
-                                }
-                                on_remove={
-                                    move |idx| {
-                                        if let Some(mut updated_line) = edited_line.get_untracked() {
-                                            updated_line.manual_departures.remove(idx);
-                                            set_edited_line.set(Some(updated_line.clone()));
-                                            on_save(updated_line);
-                                        }
-                                    }
-                                }
+                                departure=departure
+                                station_names=station_names
+                                graph=graph
+                                target=target
                             />
                         }
                     }
@@ -78,42 +68,11 @@ pub fn ManualDeparturesList(
             </div>
             <button
                 class="add-departure"
-                on:click={
-                    let on_save = on_save.clone();
-                    move |_| {
-                        if let Some(mut updated_line) = edited_line.get_untracked() {
-                            let current_graph = graph.get();
-
-                            // Get first and last station NodeIndex from forward route
-                            let from_station = updated_line.forward_route.first()
-                                .and_then(|segment| {
-                                    let edge_idx = petgraph::graph::EdgeIndex::new(segment.edge_index);
-                                    current_graph.get_track_endpoints(edge_idx).map(|(from, _)| from)
-                                })
-                                .unwrap_or_else(|| petgraph::graph::NodeIndex::new(0));
-
-                            let to_station = updated_line.forward_route.last()
-                                .and_then(|segment| {
-                                    let edge_idx = petgraph::graph::EdgeIndex::new(segment.edge_index);
-                                    current_graph.get_track_endpoints(edge_idx).map(|(_, to)| to)
-                                })
-                                .unwrap_or_else(|| petgraph::graph::NodeIndex::new(1));
-
-                            let new_departure = ManualDeparture {
-                                id: uuid::Uuid::new_v4(),
-                                time: DEFAULT_DEPARTURE_TIME,
-                                from_station,
-                                to_station,
-                                days_of_week: crate::models::DaysOfWeek::ALL_DAYS,
-                                train_number: None,
-                                repeat_interval: None,
-                                repeat_until: None,
-                            };
-                            updated_line.manual_departures.push(new_departure);
-                            set_edited_line.set(Some(updated_line.clone()));
-                            on_save(updated_line);
-                        }
-                    }
+                on:click=move |_| {
+                    target.schedule_op(
+                        "Add departure",
+                        ScheduleOp::AddManualDeparture { line: target.line, time_s: None },
+                    );
                 }
             >
                 "+ Add Departure"

@@ -2,7 +2,8 @@ use crate::state_sync::LegacyWrite;
 use leptos::{component, view, ReadSignal, WriteSignal, IntoView, create_memo, Signal, SignalGet, SignalGetUntracked, SignalSet, SignalWith, For, store_value, Callback, Callable};
 use crate::models::{Line, LineFolder, RailwayGraph, GraphView, ViewportState, LineSortMode, Routes};
 use crate::components::dropdown_menu::{DropdownMenu, MenuItem};
-use crate::components::line_controls::{handle_drop_into_folder, handle_drop_in_zone};
+use crate::components::line_controls::{dispatch_line_op, handle_drop_into_folder, handle_drop_in_zone};
+use railgraph_core::ops::{LineOp, ObjectId};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -266,7 +267,6 @@ pub fn find_item_context(
 pub fn LineControl(
     line_id: uuid::Uuid,
     lines: ReadSignal<Vec<Line>>,
-    set_lines: LegacyWrite<Vec<Line>>,
     graph: ReadSignal<RailwayGraph>,
     set_settings: LegacyWrite<crate::models::ProjectSettings>,
     dragged_item: ReadSignal<Option<DraggedItem>>,
@@ -326,12 +326,10 @@ pub fn LineControl(
                                 <button
                                     class="visibility-toggle"
                                     on:click={
+                                        let visible = !line.visible;
                                         move |_| {
-                                            set_lines.legacy_set_lines_with(|lines_vec| {
-                                                if let Some(line) = lines_vec.iter_mut().find(|l| l.id == line_id) {
-                                                    line.visible = !line.visible;
-                                                }
-                                            });
+                                            let label = if visible { "Show line" } else { "Hide line" };
+                                            dispatch_line_op(label, LineOp::SetLineVisible { line: ObjectId::Line(line_id), visible });
                                         }
                                     }
                                     title=if line.visible { "Hide line" } else { "Show line" }
@@ -426,7 +424,6 @@ pub fn TreeItem(
                 <LineControl
                     line_id=line.id
                     lines=lines
-                    set_lines=set_lines
                     graph=graph
                     set_settings=set_settings
                     dragged_item=dragged_item

@@ -1,20 +1,35 @@
-use crate::components::line_editor::{GeneralTab, ScheduleTab, StopsTab, TimeDisplayMode};
-use crate::components::tab_view::{Tab, TabView};
-use crate::models::RouteDirection;
-use crate::window_protocol::{LineEditorInit, LineEditorResult};
-use leptos::{
-    component, create_rw_signal, create_signal, store_value, view, IntoView, Show, SignalGet,
-    SignalSet,
+use crate::components::line_editor::{
+    EditTarget, GeneralTab, ScheduleTab, StopsTab, TimeDisplayMode,
 };
-use std::rc::Rc;
+use crate::components::tab_view::{Tab, TabView};
+use crate::models::{Line, RouteDirection};
+use crate::window_protocol::LineEditorInit;
+use leptos::{
+    component, create_memo, create_rw_signal, store_value, view, IntoView, Show, Signal, SignalGet,
+    SignalWith,
+};
+use railgraph_core::ops::ObjectId;
 
+/// The line editor window. It mirrors the backend's project, so its line,
+/// graph and settings follow every change from any window or agent, and it
+/// sends each edit as an op.
 #[component]
 #[must_use]
-pub fn LineEditorChild(init: LineEditorInit, session: String) -> impl IntoView {
+pub fn LineEditorChild(init: LineEditorInit) -> impl IntoView {
     let initial_tab = init.initial_tab.unwrap_or_else(|| "general".to_string());
-    let (edited_line, set_edited_line) = create_signal(Some(init.line));
-    let (graph, _) = create_signal(init.graph);
-    let (settings, _) = create_signal(init.settings);
+    let line_id = init.line_id;
+    let window_label = crate::tauri_bridge::get_current_window_label().unwrap_or_default();
+    let project = crate::state_sync::mirror(&window_label);
+    let edited_line: Signal<Option<Line>> = create_memo(move |_| {
+        project
+            .lines
+            .with(|lines| lines.iter().find(|line| line.id == line_id).cloned())
+    })
+    .into();
+    let target = EditTarget {
+        line: ObjectId::Line(line_id),
+        generations: project.generations,
+    };
     let active_tab = create_rw_signal(initial_tab);
 
     // Persistent UI state for StopsTab
@@ -22,18 +37,6 @@ pub fn LineEditorChild(init: LineEditorInit, session: String) -> impl IntoView {
     let route_direction = create_rw_signal(RouteDirection::Forward);
     let first_station = create_rw_signal(None::<String>);
 
-    let session_save = session;
-    let on_save: Rc<dyn Fn(crate::models::Line)> = Rc::new(move |line: crate::models::Line| {
-        set_edited_line.set(Some(line.clone()));
-        let result = LineEditorResult::Save(line);
-        let json = serde_json::to_string(&result).unwrap_or_default();
-        let event_name = format!("result:{session_save}");
-        leptos::spawn_local(async move {
-            let _ = crate::tauri_bridge::emit_event(&event_name, &json).await;
-        });
-    });
-
-    let on_save_stored = store_value(on_save);
     let tabs = store_value(vec![
         Tab {
             id: "general".to_string(),
@@ -55,25 +58,22 @@ pub fn LineEditorChild(init: LineEditorInit, session: String) -> impl IntoView {
                 <TabView tabs=tabs.get_value() active_tab=active_tab>
                     <GeneralTab
                         edited_line=edited_line
-                        set_edited_line=set_edited_line
-                        on_save=on_save_stored.get_value()
+                        target=target
                         active_tab=active_tab
                     />
                     <StopsTab
                         edited_line=edited_line
-                        graph=graph
+                        graph=project.graph
                         active_tab=active_tab
-                        on_save=on_save_stored.get_value()
+                        target=target
                         time_mode=time_mode
                         route_direction=route_direction
                         first_station=first_station
-                        settings=settings
                     />
                     <ScheduleTab
                         edited_line=edited_line
-                        set_edited_line=set_edited_line
-                        graph=graph
-                        on_save=on_save_stored.get_value()
+                        graph=project.graph
+                        target=target
                         active_tab=active_tab
                     />
                 </TabView>

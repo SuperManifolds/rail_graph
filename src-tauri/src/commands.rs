@@ -8,7 +8,7 @@ use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::Manager;
 
 use crate::conflicts::{self, ConflictInput};
-use crate::project_state;
+use crate::project_state::CommitResult;
 
 /// Get the projects directory, creating it if needed.
 fn projects_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -298,13 +298,22 @@ pub fn update_field(
 }
 
 /// The full project state for window start-up: the current rev as 8
-/// little-endian bytes, then the versioned project bytes.
+/// little-endian bytes, the length of the id generations as 8 little-endian
+/// bytes, the generations as `MessagePack`, then the versioned project bytes.
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 pub fn load_project_state(state: tauri::State<'_, crate::AppState>) -> Result<Response, String> {
-    let (rev, project_bytes) = state.project.snapshot_bytes()?;
-    let mut bytes = Vec::with_capacity(project_bytes.len() + std::mem::size_of::<u64>());
+    let (rev, generations, project_bytes) = state.project.snapshot_bytes()?;
+    let generations = rmp_serde::to_vec(&generations)
+        .map_err(|e| format!("Failed to serialize id generations: {e}"))?;
+    let generations_len = u64::try_from(generations.len())
+        .map_err(|_| "Id generations too large".to_string())?;
+    let mut bytes = Vec::with_capacity(
+        2 * std::mem::size_of::<u64>() + generations.len() + project_bytes.len(),
+    );
     bytes.extend_from_slice(&rev.to_le_bytes());
+    bytes.extend_from_slice(&generations_len.to_le_bytes());
+    bytes.extend_from_slice(&generations);
     bytes.extend_from_slice(&project_bytes);
     Ok(Response::new(bytes))
 }
@@ -365,15 +374,9 @@ pub fn save_project_as(
     Ok(id)
 }
 
-/// Result of `apply_ops`.
-#[derive(serde::Serialize)]
-pub struct CommitResultDto {
-    rev: u64,
-    created: Vec<String>,
-}
-
-/// Apply a batch of ops atomically as one undo step labelled `label`. Heavy
-/// ops run on a clone in a blocking task, outside the project lock.
+/// Apply a batch of ops atomically as one undo step labelled `label`, with
+/// the calling window as the source. Heavy ops run on a clone in a blocking
+/// task, outside the project lock.
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 pub async fn apply_ops(
@@ -381,25 +384,12 @@ pub async fn apply_ops(
     state: tauri::State<'_, crate::AppState>,
     ops: Vec<Op>,
     label: String,
-) -> Result<CommitResultDto, String> {
+) -> Result<CommitResult, String> {
     let source = Source::parse(window.label());
-    let project_state = std::sync::Arc::clone(&state.project);
-    let result = if ops.iter().any(project_state::is_heavy) {
-        tauri::async_runtime::spawn_blocking(move || {
-            project_state.commit_on_clone(&source, &label, |project| {
-                project_state::apply_all(project, &ops)
-            })
-        })
+    std::sync::Arc::clone(&state.project)
+        .commit_ops(source, label, ops)
         .await
-        .map_err(|e| format!("Task join error: {e}"))?
-    } else {
-        project_state.commit(&source, &label, &ops)
-    };
-    let result = result.map_err(|e| e.to_string())?;
-    Ok(CommitResultDto {
-        rev: result.rev,
-        created: result.created.iter().map(ToString::to_string).collect(),
-    })
+        .map_err(|e| e.to_string())
 }
 
 /// Undo the newest change. Returns its label, or `None` when there is

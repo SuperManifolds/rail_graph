@@ -8,6 +8,7 @@ mod auth;
 mod dto;
 mod read_tools;
 pub mod server;
+mod write_tools;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};

@@ -34,12 +34,15 @@ const SERVER_NAME: &str = "railgraph";
 const SERVER_INSTRUCTIONS: &str = "Rail Graph project in the running app, shared live with its owner. \
 Read tools return JSON. Graph ids look like node:12@3 and edge:57@1; the @n part is a generation that \
 changes when the object at that index changes, so re-read ids after edits. Lines, views and folders use \
-line:<uuid>, view:<uuid> and folder:<uuid>. List tools page with limit (at most 500) and cursor.";
+line:<uuid>, view:<uuid> and folder:<uuid>. List tools page with limit (at most 500) and cursor. \
+Write tools (edit_line, edit_schedule, apply_ops) apply ops atomically as one step on the undo stack \
+the owner shares; an error result means nothing changed.";
 
-/// The MCP server: read tools over a shared [`ProjectState`].
+/// The MCP server: read tools here and write tools in `write_tools`, over a
+/// shared [`ProjectState`].
 #[derive(Clone)]
 pub struct AgentServer {
-    state: Arc<ProjectState>,
+    pub(super) state: Arc<ProjectState>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -120,11 +123,11 @@ pub struct CrossingsParams {
 }
 
 /// A tool error the agent can read (protocol errors reach it opaquely).
-fn tool_error(message: impl Into<String>) -> CallToolResult {
+pub(super) fn tool_error(message: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(message.into())])
 }
 
-fn json_result<T: Serialize>(value: &T) -> Result<CallToolResult, ErrorData> {
+pub(super) fn json_result<T: Serialize>(value: &T) -> Result<CallToolResult, ErrorData> {
     let value = serde_json::to_value(value)
         .map_err(|e| ErrorData::internal_error(format!("serialize result: {e}"), None))?;
     Ok(CallToolResult::structured(value))
@@ -265,7 +268,7 @@ impl AgentServer {
     pub fn new(state: Arc<ProjectState>) -> Self {
         Self {
             state,
-            tool_router: Self::tool_router(),
+            tool_router: Self::tool_router() + Self::write_tool_router(),
         }
     }
 

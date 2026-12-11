@@ -1,11 +1,11 @@
-use super::{PlatformColumn, TimeColumn, TimeDisplayMode, TrackColumn, WaitTimeColumn};
+use super::{EditTarget, PlatformColumn, TimeColumn, TimeDisplayMode, TrackColumn, WaitTimeColumn};
 use crate::models::{Line, RailwayGraph, RouteDirection, RouteSegment};
 use chrono::Duration;
 use leptos::{
-    component, create_memo, view, IntoView, ReadSignal, SignalGet, SignalGetUntracked,
-    SignalWith, SignalWithUntracked,
+    component, create_memo, view, IntoView, ReadSignal, Signal, SignalGet, SignalWith,
+    SignalWithUntracked,
 };
-use std::rc::Rc;
+use railgraph_core::ops::{LineOp, RouteEnd};
 
 pub(super) fn calculate_cumulative_seconds(
     display_durations: &[Option<Duration>],
@@ -29,59 +29,30 @@ pub(super) fn calculate_cumulative_seconds(
         .sum()
 }
 
-fn delete_stop(
-    edited_line: ReadSignal<Option<Line>>,
-    route_direction: RouteDirection,
-    is_first: bool,
-    is_last: bool,
-    on_save: &Rc<dyn Fn(Line)>,
-) {
-    if let Some(mut updated_line) = edited_line.get_untracked() {
-        match route_direction {
-            RouteDirection::Forward => {
-                if is_first && !updated_line.forward_route.is_empty() {
-                    updated_line.forward_route.remove(0);
-                } else if is_last && !updated_line.forward_route.is_empty() {
-                    updated_line.forward_route.pop();
-                }
-            }
-            RouteDirection::Return => {
-                if is_first && !updated_line.return_route.is_empty() {
-                    updated_line.return_route.remove(0);
-                } else if is_last && !updated_line.return_route.is_empty() {
-                    updated_line.return_route.pop();
-                }
-            }
-        }
-
-        if matches!(route_direction, RouteDirection::Forward) {
-            updated_line.apply_route_sync_if_enabled();
-        }
-
-        on_save(updated_line);
-    }
-}
-
 #[component]
 fn DeleteButton(
     is_first: bool,
     is_last: bool,
     route_len: usize,
     route_direction: RouteDirection,
-    edited_line: ReadSignal<Option<Line>>,
-    on_save: Rc<dyn Fn(Line)>,
+    target: EditTarget,
 ) -> impl IntoView {
     let can_delete = (is_first || is_last) && route_len > 1;
 
     if can_delete {
+        let at = if is_first { RouteEnd::Start } else { RouteEnd::End };
         view! {
             <button
                 class="delete-stop-button"
-                on:click={
-                    let on_save = on_save.clone();
-                    move |_| {
-                        delete_stop(edited_line, route_direction, is_first, is_last, &on_save);
-                    }
+                on:click=move |_| {
+                    target.line_op(
+                        "Remove stop",
+                        LineOp::RemoveEndStop {
+                            line: target.line,
+                            direction: route_direction.into(),
+                            at,
+                        },
+                    );
                 }
                 title=if is_first { "Remove first stop" } else { "Remove last stop" }
             >
@@ -101,9 +72,9 @@ pub fn StopRow(
     station_idx: petgraph::graph::NodeIndex,
     time_mode: TimeDisplayMode,
     route_direction: RouteDirection,
-    edited_line: ReadSignal<Option<Line>>,
+    edited_line: Signal<Option<Line>>,
     graph: ReadSignal<RailwayGraph>,
-    on_save: Rc<dyn Fn(Line)>,
+    target: EditTarget,
     is_first: bool,
     is_last: bool,
 ) -> impl IntoView {
@@ -156,7 +127,13 @@ pub fn StopRow(
     // Separate structural data (rarely changes) from duration data (changes often)
     // This allows Leptos to skip re-rendering structural elements when only durations change
     #[allow(clippy::items_after_statements)]
-    type StructData = (Option<usize>, Option<usize>, Option<petgraph::graph::EdgeIndex>, Option<usize>, Option<usize>);
+    type StructData = (
+        Option<usize>,
+        Option<usize>,
+        Option<petgraph::graph::EdgeIndex>,
+        Option<usize>,
+        Option<usize>,
+    );
 
     #[allow(clippy::excessive_nesting)]
     let struct_data: leptos::Memo<Option<StructData>> = create_memo(move |_| {
@@ -195,8 +172,8 @@ pub fn StopRow(
                     Some((
                         Some(prev_segment.destination_platform),
                         prev_dest_platform,
-                        None,  // No outgoing edge
-                        None,  // No outgoing track
+                        None, // No outgoing edge
+                        None, // No outgoing track
                         Some(route.len()),
                     ))
                 } else {
@@ -222,8 +199,7 @@ pub fn StopRow(
                                     is_first=is_first
                                     is_last=is_last
                                     route_direction=route_direction
-                                    edited_line=edited_line
-                                    on_save=on_save.clone()
+                                    target=target
                                 />
                                 <TrackColumn
                                     graph=graph
@@ -231,21 +207,20 @@ pub fn StopRow(
                                     current_track=*current_track
                                     index=index
                                     route_direction=route_direction
-                                    edited_line=edited_line
-                                    on_save=on_save.clone()
+                                    target=target
                                 />
                                 <TimeColumn
                                     time_mode=time_mode
                                     index=index
                                     route_direction=route_direction
                                     edited_line=edited_line
-                                    on_save=on_save.clone()
+                                    target=target
                                 />
                                 <WaitTimeColumn
                                     index=index
                                     route_direction=route_direction
                                     edited_line=edited_line
-                                    on_save=on_save.clone()
+                                    target=target
                                     is_junction=is_junction
                                     is_first=is_first
                                 />
@@ -254,8 +229,7 @@ pub fn StopRow(
                                     is_last=is_last
                                     route_len=route_len.unwrap_or(0)
                                     route_direction=route_direction
-                                    edited_line=edited_line
-                                    on_save=on_save.clone()
+                                    target=target
                                 />
                             </>
                         }

@@ -1,79 +1,35 @@
-use crate::models::{Platform, Line, RouteDirection};
-use leptos::{component, view, ReadSignal, IntoView, event_target_value, SignalGetUntracked};
-use std::rc::Rc;
+use super::EditTarget;
+use crate::models::{Platform, RouteDirection};
+use leptos::{component, event_target_value, view, IntoView};
+use railgraph_core::ops::{LineOp, PlatformEnd};
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum PlatformField {
-    Origin,       // Update origin_platform of segment at index
-    Destination,  // Update destination_platform of segment at index
-    Both,         // Update both destination of segment at index-1 and origin of segment at index
-}
-
+/// A platform picker for one end of a route segment. `index` is the segment,
+/// or for [`PlatformEnd::Both`] the stop between segments `index - 1` and
+/// `index`.
 #[component]
 pub fn PlatformSelect(
     #[prop(into)] platforms: Vec<Platform>,
     current_platform: usize,
     index: usize,
-    field: PlatformField,
+    field: PlatformEnd,
     route_direction: RouteDirection,
-    edited_line: ReadSignal<Option<Line>>,
-    on_save: Rc<dyn Fn(Line)>,
+    target: EditTarget,
 ) -> impl IntoView {
     view! {
         <select
             class="platform-select"
             on:change=move |ev| {
-                if let Ok(platform_idx) = event_target_value(&ev).parse::<usize>() {
-                    if let Some(mut updated_line) = edited_line.get_untracked() {
-                        match route_direction {
-                            RouteDirection::Forward => {
-                                match field {
-                                    PlatformField::Origin => {
-                                        if index < updated_line.forward_route.len() {
-                                            updated_line.forward_route[index].origin_platform = platform_idx;
-                                        }
-                                    }
-                                    PlatformField::Destination => {
-                                        if index < updated_line.forward_route.len() {
-                                            updated_line.forward_route[index].destination_platform = platform_idx;
-                                        }
-                                    }
-                                    PlatformField::Both => {
-                                        if index > 0 && index - 1 < updated_line.forward_route.len() {
-                                            updated_line.forward_route[index - 1].destination_platform = platform_idx;
-                                        }
-                                        if index < updated_line.forward_route.len() {
-                                            updated_line.forward_route[index].origin_platform = platform_idx;
-                                        }
-                                    }
-                                }
-                            }
-                            RouteDirection::Return => {
-                                match field {
-                                    PlatformField::Origin => {
-                                        if index < updated_line.return_route.len() {
-                                            updated_line.return_route[index].origin_platform = platform_idx;
-                                        }
-                                    }
-                                    PlatformField::Destination => {
-                                        if index < updated_line.return_route.len() {
-                                            updated_line.return_route[index].destination_platform = platform_idx;
-                                        }
-                                    }
-                                    PlatformField::Both => {
-                                        if index > 0 && index - 1 < updated_line.return_route.len() {
-                                            updated_line.return_route[index - 1].destination_platform = platform_idx;
-                                        }
-                                        if index < updated_line.return_route.len() {
-                                            updated_line.return_route[index].origin_platform = platform_idx;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        on_save(updated_line);
-                    }
-                }
+                let Ok(platform) = event_target_value(&ev).parse::<usize>() else { return };
+                target.line_op(
+                    "Set platform",
+                    LineOp::SetPlatform {
+                        line: target.line,
+                        direction: route_direction.into(),
+                        segment: index,
+                        end: field,
+                        platform,
+                    },
+                );
             }
         >
             {platforms.iter().enumerate().map(|(i, platform)| {

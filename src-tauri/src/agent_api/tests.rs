@@ -15,6 +15,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(20);
 const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"railgraph-test","version":"1.0"}}}"#;
 const TOOLS_LIST: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
 const SUMMARY_CALL: &str = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_project_summary","arguments":{}}}"#;
+const WRITE_TOOLS: [&str; 3] = ["edit_line", "edit_schedule", "apply_ops"];
 const READ_TOOLS: [&str; 13] = [
     "get_project_summary",
     "list_nodes",
@@ -149,8 +150,8 @@ fn server_requires_token_rejects_browsers_and_serves_read_tools() {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    for tool in READ_TOOLS {
-        assert!(names.contains(&tool), "{tool} missing from {names:?}");
+    for tool in READ_TOOLS.iter().chain(&WRITE_TOOLS) {
+        assert!(names.contains(tool), "{tool} missing from {names:?}");
     }
 
     // (e) get_project_summary reports the fixture
@@ -160,6 +161,73 @@ fn server_requires_token_rejects_browsers_and_serves_read_tools() {
     assert_eq!(content["stations"], 3);
     assert_eq!(content["sections"], 2);
     assert_eq!(content["lines"], 1);
+
+    handle.stop();
+}
+
+/// A `tools/call` request with the client's name in `_meta`, as stateless MCP
+/// clients send it.
+fn tool_call(id: u64, name: &str, arguments: &serde_json::Value) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {
+            "name": name,
+            "arguments": arguments,
+            "_meta": {
+                "io.modelcontextprotocol/clientInfo": {"name": "railgraph-test", "version": "1.0"}
+            }
+        }
+    })
+    .to_string()
+}
+
+#[test]
+fn edit_line_commits_one_agent_undo_entry() {
+    let project = fixture();
+    let line_id = format!("line:{}", project.lines[0].id);
+    let (state, _events) = state_with_events(project);
+    let handle = tauri::async_runtime::block_on(server::start(state, 0, TOKEN)).expect("start");
+    let (auth_name, auth_value) = authorized();
+    let auth = [(auth_name, auth_value.as_str())];
+    let call = |id, name, arguments: serde_json::Value| {
+        json(&post(handle.addr, &tool_call(id, name, &arguments), &auth))
+    };
+
+    let rename = serde_json::json!({
+        "ops": [{"op": "SetLineField", "line": line_id, "field": {"field": "name", "value": "R10"}}],
+        "label": "Rename L1 to R10"
+    });
+    let edited = call(10, "edit_line", rename);
+    assert_eq!(edited["result"]["isError"], false, "edit: {edited}");
+    assert_eq!(edited["result"]["structuredContent"]["rev"], 1);
+
+    let line = call(11, "get_line", serde_json::json!({"line": line_id}));
+    assert_eq!(line["result"]["structuredContent"]["name"], "R10", "line: {line}");
+
+    let history = call(12, "get_undo_history", serde_json::json!({}));
+    let undo = history["result"]["structuredContent"]["undo"]
+        .as_array()
+        .expect("undo entries")
+        .clone();
+    assert_eq!(undo.len(), 1, "history: {history}");
+    assert_eq!(undo[0]["label"], "agent: Rename L1 to R10");
+    assert_eq!(undo[0]["source"], "agent:railgraph-test");
+
+    // An error the agent can act on comes back as a tool error and changes nothing.
+    let unknown = serde_json::json!({
+        "ops": [{"op": "DeleteLine", "line": format!("line:{}", uuid::Uuid::nil())}]
+    });
+    let failed = call(13, "edit_line", unknown);
+    assert_eq!(failed["result"]["isError"], true, "failed: {failed}");
+    let history = call(14, "get_undo_history", serde_json::json!({}));
+    assert_eq!(
+        history["result"]["structuredContent"]["undo"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
 
     handle.stop();
 }

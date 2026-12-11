@@ -1,17 +1,37 @@
+use super::EditTarget;
 use crate::components::{
-    days_of_week_selector::DaysOfWeekSelector,
-    duration_input::DurationInput,
-    time_input::TimeInput,
+    days_of_week_selector::DaysOfWeekSelector, duration_input::DurationInput, time_input::TimeInput,
 };
-use crate::models::{Line, DaysOfWeek};
-use leptos::{component, view, IntoView, Signal, SignalGet, event_target_value, SignalGetUntracked, Callback, Callable};
+use crate::constants::BASE_MIDNIGHT;
+use crate::models::{DaysOfWeek, Line};
+use chrono::NaiveDateTime;
+use leptos::{component, event_target_value, view, IntoView, Signal, SignalGet};
+use railgraph_core::ops::{day_names, AutoScheduleField, ScheduleOp};
+
+fn set_auto(target: EditTarget, field: AutoScheduleField) {
+    target.schedule_op(
+        "Edit auto schedule",
+        ScheduleOp::SetAutoSchedule {
+            line: target.line,
+            field,
+        },
+    );
+}
+
+/// A time-of-day field setter for a [`TimeInput`].
+fn time_setter(
+    target: EditTarget,
+    field: fn(i64) -> AutoScheduleField,
+) -> Box<dyn Fn(NaiveDateTime)> {
+    Box::new(move |time| set_auto(target, field((time - BASE_MIDNIGHT).num_seconds())))
+}
 
 #[component]
 #[allow(clippy::too_many_lines)]
-pub fn AutoScheduleForm(
-    edited_line: Signal<Option<Line>>,
-    on_update: Callback<Line>,
-) -> impl IntoView {
+pub fn AutoScheduleForm(edited_line: Signal<Option<Line>>, target: EditTarget) -> impl IntoView {
+    let offsets_locked =
+        Signal::derive(move || edited_line.get().is_some_and(|l| l.sync_departure_offsets));
+
     view! {
         <div class="form-group">
             <label>"Train Number Format"</label>
@@ -21,11 +41,7 @@ pub fn AutoScheduleForm(
                 placeholder="e.g., {line} {seq:04}"
                 value=move || edited_line.get().map(|l| l.auto_train_number_format).unwrap_or_default()
                 on:input=move |ev| {
-                    let format = event_target_value(&ev);
-                    if let Some(mut updated_line) = edited_line.get_untracked() {
-                        updated_line.auto_train_number_format = format;
-                        on_update.call(updated_line);
-                    }
+                    set_auto(target, AutoScheduleField::TrainNumberFormat(event_target_value(&ev)));
                 }
             />
             <small class="help-text">"Format: {line} for line ID, {seq:04} for sequence number"</small>
@@ -36,10 +52,7 @@ pub fn AutoScheduleForm(
             <DaysOfWeekSelector
                 days_of_week=Signal::derive(move || edited_line.get().map(|l| l.days_of_week).unwrap_or_default())
                 set_days_of_week=move |days: DaysOfWeek| {
-                    if let Some(mut updated_line) = edited_line.get_untracked() {
-                        updated_line.days_of_week = days;
-                        on_update.call(updated_line);
-                    }
+                    set_auto(target, AutoScheduleField::DaysOfWeek(day_names(days)));
                 }
             />
         </div>
@@ -48,11 +61,8 @@ pub fn AutoScheduleForm(
             <label>"Frequency"</label>
             <DurationInput
                 duration=Signal::derive(move || edited_line.get().map(|l| l.frequency).unwrap_or_default())
-                on_change=move |freq| {
-                    if let Some(mut updated_line) = edited_line.get_untracked() {
-                        updated_line.frequency = freq;
-                        on_update.call(updated_line);
-                    }
+                on_change=move |frequency: chrono::Duration| {
+                    set_auto(target, AutoScheduleField::FrequencyS(frequency.num_seconds()));
                 }
             />
         </div>
@@ -64,40 +74,22 @@ pub fn AutoScheduleForm(
                     label=""
                     value=Signal::derive(move || edited_line.get().map(|l| l.first_departure).unwrap_or_default())
                     default_time="05:00"
-                    on_change=Box::new(move |new_time| {
-                        if let Some(mut updated_line) = edited_line.get_untracked() {
-                            if updated_line.sync_departure_offsets {
-                                let offset = new_time.signed_duration_since(updated_line.first_departure);
-                                updated_line.first_departure = new_time;
-                                updated_line.return_first_departure += offset;
-                            } else {
-                                updated_line.first_departure = new_time;
-                            }
-                            on_update.call(updated_line);
-                        }
-                    })
+                    on_change=time_setter(target, AutoScheduleField::FirstDepartureS)
                 />
             </div>
 
             <button
-                class=move || if edited_line.get().is_some_and(|l| l.sync_departure_offsets) {
-                    "sync-toggle active"
-                } else {
-                    "sync-toggle"
-                }
+                class=move || if offsets_locked.get() { "sync-toggle active" } else { "sync-toggle" }
                 on:click=move |_| {
-                    if let Some(mut updated_line) = edited_line.get_untracked() {
-                        updated_line.sync_departure_offsets = !updated_line.sync_departure_offsets;
-                        on_update.call(updated_line);
-                    }
+                    set_auto(target, AutoScheduleField::SyncDepartureOffsets(!offsets_locked.get()));
                 }
-                title=move || if edited_line.get().is_some_and(|l| l.sync_departure_offsets) {
+                title=move || if offsets_locked.get() {
                     "Unlock departure offset (times change independently)"
                 } else {
                     "Lock departure offset (times change together)"
                 }
             >
-                <i class=move || if edited_line.get().is_some_and(|l| l.sync_departure_offsets) {
+                <i class=move || if offsets_locked.get() {
                     "fa-solid fa-lock"
                 } else {
                     "fa-solid fa-unlock"
@@ -110,18 +102,7 @@ pub fn AutoScheduleForm(
                     label=""
                     value=Signal::derive(move || edited_line.get().map(|l| l.return_first_departure).unwrap_or_default())
                     default_time="06:00"
-                    on_change=Box::new(move |new_time| {
-                        if let Some(mut updated_line) = edited_line.get_untracked() {
-                            if updated_line.sync_departure_offsets {
-                                let offset = new_time.signed_duration_since(updated_line.return_first_departure);
-                                updated_line.return_first_departure = new_time;
-                                updated_line.first_departure += offset;
-                            } else {
-                                updated_line.return_first_departure = new_time;
-                            }
-                            on_update.call(updated_line);
-                        }
-                    })
+                    on_change=time_setter(target, AutoScheduleField::ReturnFirstDepartureS)
                 />
             </div>
         </div>
@@ -133,18 +114,7 @@ pub fn AutoScheduleForm(
                     label=""
                     value=Signal::derive(move || edited_line.get().map(|l| l.last_departure).unwrap_or_default())
                     default_time="22:00"
-                    on_change=Box::new(move |new_time| {
-                        if let Some(mut updated_line) = edited_line.get_untracked() {
-                            if updated_line.sync_departure_offsets {
-                                let offset = new_time.signed_duration_since(updated_line.last_departure);
-                                updated_line.last_departure = new_time;
-                                updated_line.return_last_departure += offset;
-                            } else {
-                                updated_line.last_departure = new_time;
-                            }
-                            on_update.call(updated_line);
-                        }
-                    })
+                    on_change=time_setter(target, AutoScheduleField::LastDepartureS)
                     show_next_day_indicator=Signal::derive(move || {
                         edited_line.get().is_some_and(|l| l.last_departure.time() < l.first_departure.time())
                     })
@@ -159,18 +129,7 @@ pub fn AutoScheduleForm(
                     label=""
                     value=Signal::derive(move || edited_line.get().map(|l| l.return_last_departure).unwrap_or_default())
                     default_time="22:00"
-                    on_change=Box::new(move |new_time| {
-                        if let Some(mut updated_line) = edited_line.get_untracked() {
-                            if updated_line.sync_departure_offsets {
-                                let offset = new_time.signed_duration_since(updated_line.return_last_departure);
-                                updated_line.return_last_departure = new_time;
-                                updated_line.last_departure += offset;
-                            } else {
-                                updated_line.return_last_departure = new_time;
-                            }
-                            on_update.call(updated_line);
-                        }
-                    })
+                    on_change=time_setter(target, AutoScheduleField::ReturnLastDepartureS)
                     show_next_day_indicator=Signal::derive(move || {
                         edited_line.get().is_some_and(|l| l.return_last_departure.time() < l.return_first_departure.time())
                     })

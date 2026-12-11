@@ -273,7 +273,8 @@ pub async fn update_field(field: &str, bytes: &[u8], source_window: &str) -> Res
 }
 
 /// Load the full project state from the backend (for window initialization):
-/// the rev as 8 little-endian bytes, then the versioned project bytes.
+/// the rev, the id generations and the versioned project bytes (see
+/// `state_sync::logic::decode_project_state`).
 ///
 /// # Errors
 /// Returns an error if the Tauri command fails.
@@ -323,6 +324,29 @@ pub async fn save_project_as(name: &str) -> Result<String, String> {
         .map_err(|_| "Failed to set name")?;
     let result = invoke_json("save_project_as", &args.into()).await?;
     result.as_string().ok_or_else(|| "Save As returned no project id".to_string())
+}
+
+/// The part of an `apply_ops` result windows use: the ids of the objects the
+/// commit created.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct CommitResult {
+    pub created: Vec<railgraph_core::ops::ObjectId>,
+}
+
+/// Apply ops in the backend as one undoable step labelled `label`, with this
+/// window as the source.
+///
+/// # Errors
+/// Returns the op error, or an error if the Tauri command fails.
+pub async fn apply_ops(ops: &[railgraph_core::ops::Op], label: &str) -> Result<CommitResult, String> {
+    let args = serde_json::json!({ "ops": ops, "label": label }).to_string();
+    let args = js_sys::JSON::parse(&args).map_err(|e| format!("Failed to encode ops: {e:?}"))?;
+    let result = invoke_json("apply_ops", &args).await?;
+    let json = js_sys::JSON::stringify(&result)
+        .ok()
+        .and_then(|value| value.as_string())
+        .ok_or("apply_ops returned no result")?;
+    serde_json::from_str(&json).map_err(|e| format!("Malformed apply_ops result: {e}"))
 }
 
 /// Save per-window metadata (viewport states, window layouts) to the backend.

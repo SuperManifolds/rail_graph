@@ -1,7 +1,7 @@
-use crate::models::{Line, RouteDirection};
-use super::{PlatformSelect, PlatformField};
-use leptos::{component, view, ReadSignal, IntoView};
-use std::rc::Rc;
+use super::{EditTarget, PlatformSelect};
+use crate::models::RouteDirection;
+use leptos::{component, view, IntoView};
+use railgraph_core::ops::PlatformEnd;
 
 #[component]
 pub fn PlatformColumn(
@@ -12,8 +12,7 @@ pub fn PlatformColumn(
     is_first: bool,
     is_last: bool,
     route_direction: RouteDirection,
-    edited_line: ReadSignal<Option<Line>>,
-    on_save: Rc<dyn Fn(Line)>,
+    target: EditTarget,
 ) -> impl IntoView {
     if platforms.is_empty() {
         return view! { <span class="platform-placeholder">"-"</span> }.into_view();
@@ -26,12 +25,12 @@ pub fn PlatformColumn(
                     platforms=platforms
                     current_platform=current_platform
                     index=index
-                    field=PlatformField::Origin
+                    field=PlatformEnd::Origin
                     route_direction=route_direction
-                    edited_line=edited_line
-                    on_save=on_save
+                    target=target
                 />
-            }.into_view();
+            }
+            .into_view();
         }
     } else if is_last {
         if let Some(current_platform) = current_platform_dest {
@@ -40,12 +39,12 @@ pub fn PlatformColumn(
                     platforms=platforms
                     current_platform=current_platform
                     index=index - 1
-                    field=PlatformField::Destination
+                    field=PlatformEnd::Destination
                     route_direction=route_direction
-                    edited_line=edited_line
-                    on_save=on_save
+                    target=target
                 />
-            }.into_view();
+            }
+            .into_view();
         }
     } else if !is_first && !is_last {
         if let Some(current_platform) = current_platform_dest {
@@ -54,12 +53,12 @@ pub fn PlatformColumn(
                     platforms=platforms
                     current_platform=current_platform
                     index=index
-                    field=PlatformField::Both
+                    field=PlatformEnd::Both
                     route_direction=route_direction
-                    edited_line=edited_line
-                    on_save=on_save
+                    target=target
                 />
-            }.into_view();
+            }
+            .into_view();
         }
     }
 

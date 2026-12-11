@@ -1,17 +1,22 @@
-use crate::models::{Line, RailwayGraph, RouteDirection, StationPosition, ProjectSettings};
-use leptos::{component, view, ReadSignal, IntoView, event_target_value, SignalGetUntracked, SignalGet};
+use super::EditTarget;
+use crate::models::{RouteDirection, StationPosition};
+use leptos::{component, view, IntoView, event_target_value};
 use petgraph::stable_graph::NodeIndex;
-use std::rc::Rc;
+use railgraph_core::ops::{LineOp, RouteEnd};
+
+fn route_end(position: StationPosition) -> RouteEnd {
+    match position {
+        StationPosition::Start => RouteEnd::Start,
+        StationPosition::End => RouteEnd::End,
+    }
+}
 
 #[component]
 pub fn StationSelect(
     available_stations: Vec<(String, NodeIndex)>,
     position: StationPosition,
     route_direction: RouteDirection,
-    graph: ReadSignal<RailwayGraph>,
-    edited_line: ReadSignal<Option<Line>>,
-    on_save: Rc<dyn Fn(Line)>,
-    settings: ReadSignal<ProjectSettings>,
+    target: EditTarget,
 ) -> impl IntoView {
 
     if available_stations.is_empty() {
@@ -28,26 +33,17 @@ pub fn StationSelect(
         <div class="add-stop-row">
             <select
                 class="station-select"
-                on:change={
-                    move |ev| {
-                        let value = event_target_value(&ev);
-                        if let Ok(idx) = value.parse::<usize>() {
-                            if let Some(mut line) = edited_line.get_untracked() {
-                                let node_idx = NodeIndex::new(idx);
-                                let handedness = settings.get_untracked().track_handedness;
-
-                                if line.add_station_to_route(
-                                    node_idx,
-                                    &graph.get(),
-                                    route_direction,
-                                    position,
-                                    handedness,
-                                ) {
-                                    on_save(line);
-                                }
-                            }
-                        }
-                    }
+                on:change=move |ev| {
+                    let Ok(idx) = event_target_value(&ev).parse::<usize>() else { return };
+                    target.line_op(
+                        "Add stop",
+                        LineOp::ExtendRoute {
+                            line: target.line,
+                            direction: route_direction.into(),
+                            at: route_end(position),
+                            station: target.node_id(NodeIndex::new(idx)),
+                        },
+                    );
                 }
             >
                 <option value="">{label}</option>

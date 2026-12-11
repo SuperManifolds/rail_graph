@@ -1,9 +1,14 @@
 use super::{
-    empty_route_setup::EmptyRouteSetup, StationPosition, StationSelect, StopRow, TimeDisplayMode,
+    empty_route_setup::EmptyRouteSetup, EditTarget, StationPosition, StationSelect, StopRow,
+    TimeDisplayMode,
 };
 use crate::components::tab_view::TabPanel;
 use crate::models::{Line, RailwayGraph, RouteDirection, Routes};
-use leptos::*;
+use leptos::{
+    component, create_memo, event_target_checked, view, For, IntoView, ReadSignal, RwSignal, Show,
+    Signal, SignalGet, SignalGetUntracked, SignalUpdate, SignalWith,
+};
+use railgraph_core::ops::LineField;
 
 fn get_column_header(mode: TimeDisplayMode) -> &'static str {
     match mode {
@@ -12,15 +17,13 @@ fn get_column_header(mode: TimeDisplayMode) -> &'static str {
     }
 }
 
-
 #[component]
 fn RouteStopsList(
     route_direction: RwSignal<RouteDirection>,
-    edited_line: ReadSignal<Option<Line>>,
+    edited_line: Signal<Option<Line>>,
     graph: ReadSignal<RailwayGraph>,
     time_mode: RwSignal<TimeDisplayMode>,
-    on_save: std::rc::Rc<dyn Fn(Line)>,
-    settings: ReadSignal<crate::models::ProjectSettings>,
+    target: EditTarget,
 ) -> impl IntoView {
     let route_data = create_memo(move |_| {
         edited_line.with(|line| {
@@ -39,7 +42,7 @@ fn RouteStopsList(
     let stations_data = create_memo(move |_| {
         route_data.with(|route_opt| {
             route_opt.as_ref().map(|route| {
-                graph.with_untracked(|g| g.get_stations_from_route(route, dir.get_untracked()))
+                graph.with(|g| g.get_stations_from_route(route, dir.get_untracked()))
             })
         })
     });
@@ -47,7 +50,7 @@ fn RouteStopsList(
     let available_start = create_memo(move |_| {
         route_data.with(|route_opt| {
             route_opt.as_ref().map(|route| {
-                graph.with_untracked(|g| g.get_available_start_stations(route, dir.get()))
+                graph.with(|g| g.get_available_start_stations(route, dir.get()))
             })
         })
     });
@@ -55,18 +58,10 @@ fn RouteStopsList(
     let available_end = create_memo(move |_| {
         route_data.with(|route_opt| {
             route_opt.as_ref().map(|route| {
-                graph.with_untracked(|g| g.get_available_end_stations(route, dir.get()))
+                graph.with(|g| g.get_available_end_stations(route, dir.get()))
             })
         })
     });
-
-    let on_save_stored = store_value(on_save);
-
-    let on_save = on_save_stored.get_value();
-    let on_save_for_start = on_save.clone();
-    let on_save_for_list = on_save.clone();
-    let on_save_for_end = on_save.clone();
-    let on_save_for_turnaround = on_save;
 
     view! {
         <p class="help-text travel-time-info">
@@ -90,10 +85,7 @@ fn RouteStopsList(
                     available_stations=avail
                     position=StationPosition::Start
                     route_direction=current_dir
-                    graph=graph
-                    edited_line=edited_line
-                    on_save=on_save_for_start.clone()
-                    settings=settings
+                    target=target
                 />
             })
         }}
@@ -122,7 +114,7 @@ fn RouteStopsList(
                         route_direction=current_dir
                         edited_line=edited_line
                         graph=graph
-                        on_save=on_save_for_list.clone()
+                        target=target
                         is_first=is_first
                         is_last=is_last
                     />
@@ -138,10 +130,7 @@ fn RouteStopsList(
                     available_stations=avail
                     position=StationPosition::End
                     route_direction=current_dir
-                    graph=graph
-                    edited_line=edited_line
-                    on_save=on_save_for_end.clone()
-                    settings=settings
+                    target=target
                 />
             })
         }}
@@ -155,8 +144,6 @@ fn RouteStopsList(
                         RouteDirection::Forward => line.forward_turnaround,
                         RouteDirection::Return => line.return_turnaround,
                     };
-                    let on_save_clone = on_save_for_turnaround.clone();
-
                     view! {
                         <div class="turnaround-section">
                             <label>
@@ -165,13 +152,11 @@ fn RouteStopsList(
                                     checked=is_turnaround
                                     on:change=move |ev| {
                                         let checked = event_target_checked(&ev);
-                                        if let Some(mut updated_line) = edited_line.get_untracked() {
-                                            match current_dir {
-                                                RouteDirection::Forward => updated_line.forward_turnaround = checked,
-                                                RouteDirection::Return => updated_line.return_turnaround = checked,
-                                            }
-                                            on_save_clone(updated_line);
-                                        }
+                                        let field = match current_dir {
+                                            RouteDirection::Forward => LineField::ForwardTurnaround(checked),
+                                            RouteDirection::Return => LineField::ReturnTurnaround(checked),
+                                        };
+                                        target.set_field("Set turnaround", field);
                                     }
                                 />
                                 " Turnaround: Hold at terminus for opposite-direction service"
@@ -188,18 +173,14 @@ fn RouteStopsList(
 #[component]
 #[allow(clippy::too_many_lines)]
 pub fn StopsTab(
-    edited_line: ReadSignal<Option<Line>>,
+    edited_line: Signal<Option<Line>>,
     graph: ReadSignal<RailwayGraph>,
     active_tab: RwSignal<String>,
-    on_save: std::rc::Rc<dyn Fn(Line)>,
+    target: EditTarget,
     time_mode: RwSignal<TimeDisplayMode>,
     route_direction: RwSignal<RouteDirection>,
     first_station: RwSignal<Option<String>>,
-    settings: ReadSignal<crate::models::ProjectSettings>,
 ) -> impl IntoView {
-    // Store on_save in a reactive context so it can be accessed from closures
-    let on_save_stored = store_value(on_save);
-
     // Memo to check if current route is empty
     let route_is_empty = create_memo(move |_| {
         edited_line.with(|line| {
@@ -273,18 +254,15 @@ pub fn StopsTab(
                                 edited_line=edited_line
                                 graph=graph
                                 time_mode=time_mode
-                                on_save=on_save_stored.get_value()
-                                settings=settings
+                                target=target
                             />
                         }
                     >
                         <EmptyRouteSetup
                             first_station=first_station
                             route_direction=route_direction
-                            edited_line=edited_line
                             graph=graph
-                            on_save=on_save_stored.get_value()
-                            settings=settings
+                            target=target
                         />
                     </Show>
                 </div>

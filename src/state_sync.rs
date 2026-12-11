@@ -1,10 +1,11 @@
 //! The six project signals and their sync with the backend.
 //!
 //! This module owns the only `WriteSignal`s for `graph`, `lines`, `views`,
-//! `folders`, `settings` and `legend`. Components write through
-//! [`LegacyWrite`], whose `legacy_set_*` methods send the whole field to the
-//! backend (kind `field-write`). Every window applies the backend's
-//! `project-changed` events in rev order through one handler.
+//! `folders`, `settings` and `legend`. Components change the project with
+//! [`dispatch`], which sends ops to the backend, or through [`LegacyWrite`],
+//! whose `legacy_set_*` methods send the whole field (kind `field-write`).
+//! Every window applies the backend's `project-changed` events in rev order
+//! through one handler, and keeps the graph id generations those events carry.
 
 pub mod logic;
 
@@ -18,6 +19,7 @@ use leptos::{
 
 use crate::models::{GraphView, Legend, Line, LineFolder, Project, ProjectSettings, RailwayGraph};
 use logic::{FieldUpdate, ProjectChangedEvent, RevTracker, Step};
+use railgraph_core::ops::{IdGenerations, Op};
 
 /// Delay that merges rapid writes of one field into one backend call.
 const WRITE_DEBOUNCE_MS: u64 = 16;
@@ -89,6 +91,30 @@ pub struct ProjectSignals {
     pub conflict_inputs_rev: ReadSignal<u64>,
 }
 
+/// Read-only project signals for a window that changes the project only
+/// through ops, such as the line editor.
+#[derive(Clone, Copy)]
+pub struct ProjectMirror {
+    pub graph: ReadSignal<RailwayGraph>,
+    pub lines: ReadSignal<Vec<Line>>,
+    /// Graph id generations as of the last applied event, for naming nodes
+    /// and edges in ops.
+    pub generations: ReadSignal<IdGenerations>,
+}
+
+#[derive(Clone, Copy)]
+struct Readers {
+    graph: ReadSignal<RailwayGraph>,
+    lines: ReadSignal<Vec<Line>>,
+    views: ReadSignal<Vec<GraphView>>,
+    folders: ReadSignal<Vec<LineFolder>>,
+    settings: ReadSignal<ProjectSettings>,
+    legend: ReadSignal<Legend>,
+    generations: ReadSignal<IdGenerations>,
+    is_from_backend: ReadSignal<bool>,
+    conflict_inputs_rev: ReadSignal<u64>,
+}
+
 #[derive(Clone, Copy)]
 struct Writers {
     graph: WriteSignal<RailwayGraph>,
@@ -97,6 +123,7 @@ struct Writers {
     folders: WriteSignal<Vec<LineFolder>>,
     settings: WriteSignal<ProjectSettings>,
     legend: WriteSignal<Legend>,
+    generations: WriteSignal<IdGenerations>,
     is_from_backend: WriteSignal<bool>,
     conflict_inputs_rev: WriteSignal<u64>,
 }
@@ -135,6 +162,26 @@ impl Writers {
     fn bump_conflict_inputs(self) {
         self.conflict_inputs_rev.update(|rev| *rev += 1);
     }
+
+    /// Track the generation changes of an event, applied or the window's own.
+    fn apply_generations(self, event: &ProjectChangedEvent) {
+        if !event.generations_delta.is_empty() {
+            self.generations
+                .update(|generations| generations.apply_delta(&event.generations_delta));
+        }
+    }
+}
+
+/// Send `ops` to the backend as one undoable step labelled `label`. The
+/// change reaches this window, like every other, as a `project-changed`
+/// event; failures are logged.
+pub fn dispatch(ops: Vec<Op>, label: impl Into<String>) {
+    let label = label.into();
+    spawn_local(async move {
+        if let Err(e) = crate::tauri_bridge::apply_ops(&ops, &label).await {
+            leptos::logging::error!("{label} failed: {e}");
+        }
+    });
 }
 
 /// Send a field to the backend whenever a component changes it.
@@ -178,13 +225,19 @@ fn load_full(
         let loaded = crate::tauri_bridge::load_project_state()
             .await
             .and_then(|bytes| logic::decode_project_state(&bytes));
-        let (rev, project) = match loaded {
-            Ok(state) => state,
-            Err(e) => {
-                leptos::logging::error!("Failed to load project state from backend: {e}");
-                (0, Project::empty())
+        let logic::ProjectState {
+            rev,
+            generations,
+            project,
+        } = loaded.unwrap_or_else(|e| {
+            leptos::logging::error!("Failed to load project state from backend: {e}");
+            logic::ProjectState {
+                rev: 0,
+                generations: IdGenerations::default(),
+                project: Project::empty(),
             }
-        };
+        });
+        writers.generations.set(generations);
         writers.apply_backend_values(|| writers.set_project(&project));
         writers.bump_conflict_inputs();
         on_full_load(&project, kind);
@@ -228,12 +281,14 @@ fn run_steps(
     for step in steps {
         match step {
             Step::Apply(event) => {
+                writers.apply_generations(&event);
                 apply_event(&event, writers, on_full_load);
                 if event.touches_conflict_inputs() {
                     writers.bump_conflict_inputs();
                 }
             }
             Step::Advance(event) => {
+                writers.apply_generations(&event);
                 if event.touches_conflict_inputs() {
                     writers.bump_conflict_inputs();
                 }
@@ -250,19 +305,27 @@ fn run_steps(
     }
 }
 
-/// Create the project signals for this window, load the project from the
-/// backend and keep the signals in sync. `on_full_load` runs after each
-/// whole-project load with the loaded project.
-pub fn create(window_label: &str, on_full_load: impl Fn(&Project, FullLoad) + 'static) -> ProjectSignals {
+fn create_signals() -> (Readers, Writers) {
     let (graph, set_graph) = create_signal(RailwayGraph::new());
     let (lines, set_lines) = create_signal(Vec::new());
     let (views, set_views) = create_signal(Vec::new());
     let (folders, set_folders) = create_signal(Vec::new());
     let (settings, set_settings) = create_signal(ProjectSettings::default());
     let (legend, set_legend) = create_signal(Legend::default());
+    let (generations, set_generations) = create_signal(IdGenerations::default());
     let (is_from_backend, set_is_from_backend) = create_signal(false);
     let (conflict_inputs_rev, set_conflict_inputs_rev) = create_signal(0u64);
-
+    let readers = Readers {
+        graph,
+        lines,
+        views,
+        folders,
+        settings,
+        legend,
+        generations,
+        is_from_backend,
+        conflict_inputs_rev,
+    };
     let writers = Writers {
         graph: set_graph,
         lines: set_lines,
@@ -270,19 +333,16 @@ pub fn create(window_label: &str, on_full_load: impl Fn(&Project, FullLoad) + 's
         folders: set_folders,
         settings: set_settings,
         legend: set_legend,
+        generations: set_generations,
         is_from_backend: set_is_from_backend,
         conflict_inputs_rev: set_conflict_inputs_rev,
     };
+    (readers, writers)
+}
 
-    intercept(graph, "graph", window_label.to_string(), is_from_backend);
-    intercept(lines, "lines", window_label.to_string(), is_from_backend);
-    intercept(views, "views", window_label.to_string(), is_from_backend);
-    intercept(folders, "folders", window_label.to_string(), is_from_backend);
-    intercept(settings, "settings", window_label.to_string(), is_from_backend);
-    intercept(legend, "legend", window_label.to_string(), is_from_backend);
-
+/// Listen for `project-changed`, then load the project from the backend.
+fn start_sync(window_label: &str, writers: Writers, on_full_load: FullLoadHandler) {
     let tracker = Rc::new(RefCell::new(RevTracker::new(window_label.to_string())));
-    let on_full_load: FullLoadHandler = Rc::new(on_full_load);
     spawn_local(async move {
         let listener_tracker = Rc::clone(&tracker);
         let listener_handler = Rc::clone(&on_full_load);
@@ -296,20 +356,48 @@ pub fn create(window_label: &str, on_full_load: impl Fn(&Project, FullLoad) + 's
         }
         load_full(writers, tracker, on_full_load, FullLoad::Initial);
     });
+}
+
+/// Create the project signals for this window, load the project from the
+/// backend and keep the signals in sync. `on_full_load` runs after each
+/// whole-project load with the loaded project.
+pub fn create(window_label: &str, on_full_load: impl Fn(&Project, FullLoad) + 'static) -> ProjectSignals {
+    let (readers, writers) = create_signals();
+    let is_from_backend = readers.is_from_backend;
+    intercept(readers.graph, "graph", window_label.to_string(), is_from_backend);
+    intercept(readers.lines, "lines", window_label.to_string(), is_from_backend);
+    intercept(readers.views, "views", window_label.to_string(), is_from_backend);
+    intercept(readers.folders, "folders", window_label.to_string(), is_from_backend);
+    intercept(readers.settings, "settings", window_label.to_string(), is_from_backend);
+    intercept(readers.legend, "legend", window_label.to_string(), is_from_backend);
+    start_sync(window_label, writers, Rc::new(on_full_load));
 
     ProjectSignals {
-        graph,
-        set_graph: LegacyWrite(set_graph),
-        lines,
-        set_lines: LegacyWrite(set_lines),
-        views,
-        set_views: LegacyWrite(set_views),
-        folders,
-        set_folders: LegacyWrite(set_folders),
-        settings,
-        set_settings: LegacyWrite(set_settings),
-        legend,
-        set_legend: LegacyWrite(set_legend),
-        conflict_inputs_rev,
+        graph: readers.graph,
+        set_graph: LegacyWrite(writers.graph),
+        lines: readers.lines,
+        set_lines: LegacyWrite(writers.lines),
+        views: readers.views,
+        set_views: LegacyWrite(writers.views),
+        folders: readers.folders,
+        set_folders: LegacyWrite(writers.folders),
+        settings: readers.settings,
+        set_settings: LegacyWrite(writers.settings),
+        legend: readers.legend,
+        set_legend: LegacyWrite(writers.legend),
+        conflict_inputs_rev: readers.conflict_inputs_rev,
+    }
+}
+
+/// Read-only project signals for this window, loaded from the backend and
+/// kept in sync. The window changes the project only through [`dispatch`].
+#[must_use]
+pub fn mirror(window_label: &str) -> ProjectMirror {
+    let (readers, writers) = create_signals();
+    start_sync(window_label, writers, Rc::new(|_: &Project, _: FullLoad| {}));
+    ProjectMirror {
+        graph: readers.graph,
+        lines: readers.lines,
+        generations: readers.generations,
     }
 }

@@ -32,7 +32,7 @@ pub use layout::{LayoutOp, LayoutScope, NodePosition};
 pub use legend::LegendOp;
 pub use line::{LineField, LineOp, PlatformEnd, RouteDirection, RouteEnd};
 pub use project::ProjectOp;
-pub use schedule::{AutoScheduleField, ManualDepartureField, ScheduleOp};
+pub use schedule::{day_names, parse_days, AutoScheduleField, ManualDepartureField, ScheduleOp};
 pub use settings::{SettingsOp, MAX_NODE_DISTANCE_GRID_SQUARES, MIN_NODE_DISTANCE_GRID_SQUARES};
 pub use view::ViewOp;
 
@@ -236,20 +236,19 @@ impl ApplyCtx<'_> {
     }
 }
 
-/// Apply one op to `project`. The implemented groups so far (settings and
-/// legend) name no graph objects, so this takes no [`ApplyCtx`] yet.
+/// Apply one op to `project`, resolving graph ids through `ctx`.
 ///
 /// # Errors
 /// Returns the op's error. `project` may be partly changed on error; the
 /// sequencer restores its before-copy.
-pub fn apply(project: &mut Project, op: &Op) -> Result<OpOutcome, OpError> {
+pub fn apply(project: &mut Project, op: &Op, ctx: &ApplyCtx) -> Result<OpOutcome, OpError> {
     match op {
         Op::Settings(op) => settings::apply(project, op),
         Op::Legend(op) => Ok(legend::apply(project, op)),
+        Op::Line(op) => line::apply(project, op, ctx),
+        Op::Schedule(op) => schedule::apply(project, op, ctx),
         Op::Infra(_)
         | Op::Layout(_)
-        | Op::Line(_)
-        | Op::Schedule(_)
         | Op::Folder(_)
         | Op::View(_)
         | Op::Project(_)
@@ -280,8 +279,9 @@ mod tests {
         let op = Op::Infra(InfraOp::DeleteStation {
             node: ObjectId::Node(1, 0),
         });
+        let generations = IdGenerations::default();
         assert_eq!(
-            apply(&mut project, &op),
+            apply(&mut project, &op, &ApplyCtx { generations: &generations }),
             Err(OpError::NotYetImplemented(
                 "InfraOp::DeleteStation".to_string()
             ))

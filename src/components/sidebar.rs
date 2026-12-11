@@ -1,7 +1,6 @@
 use crate::state_sync::LegacyWrite;
-use leptos::{component, view, IntoView, ReadSignal, WriteSignal, create_signal, create_effect, SignalGet, SignalGetUntracked, SignalSet, SignalWith, Callable, Fragment, Signal};
+use leptos::{component, view, IntoView, ReadSignal, WriteSignal, create_signal, create_effect, SignalGet, SignalGetUntracked, SignalSet, Callable, Fragment};
 use crate::components::line_controls::LineControls;
-use crate::components::line_editor::LineEditor;
 use crate::components::button::Button;
 use crate::components::importer::Importer;
 use crate::components::settings::Settings;
@@ -9,8 +8,27 @@ use crate::models::{RailwayGraph, Line, LineFolder, ProjectSettings, GraphView};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use web_sys::MouseEvent;
+use railgraph_core::ops::{LineOp, ObjectId, Op};
 
 type ViewFn = Box<dyn Fn() -> Fragment>;
+
+/// Tab a new line's editor opens on.
+const NEW_LINE_EDITOR_TAB: &str = "general";
+
+/// Create a line named "Line N" with the lowest free N, then open its editor.
+fn create_line(set_editor_request: WriteSignal<Option<(uuid::Uuid, String)>>) {
+    leptos::spawn_local(async move {
+        let ops = [Op::Line(LineOp::CreateLine { name: None })];
+        match crate::tauri_bridge::apply_ops(&ops, "Create line").await {
+            Ok(result) => {
+                if let Some(ObjectId::Line(id)) = result.created.first() {
+                    set_editor_request.set(Some((*id, NEW_LINE_EDITOR_TAB.to_string())));
+                }
+            }
+            Err(e) => leptos::logging::error!("Create line failed: {e}"),
+        }
+    });
+}
 
 #[component]
 #[must_use]
@@ -46,9 +64,15 @@ pub fn Sidebar(
     let (is_resizing_sidebar, set_is_resizing_sidebar) = create_signal(false);
     let (resize_start_x, set_resize_start_x) = create_signal(0.0);
 
-    // Line editor state
-    let (new_line_dialog_open, set_new_line_dialog_open) = create_signal(false);
-    let (next_line_number, set_next_line_number) = create_signal(1);
+    // Requests to open a line editor: from the caller, or for a line just created here
+    let (editor_request, set_editor_request) = create_signal(None::<(uuid::Uuid, String)>);
+    if let Some(external_request) = open_editor_request {
+        create_effect(move |_| {
+            if let Some(request) = external_request.get() {
+                set_editor_request.set(Some(request));
+            }
+        });
+    }
     let (resize_start_width, set_resize_start_width) = create_signal(0.0);
     let (is_hovering_resize_edge, set_is_hovering_resize_edge) = create_signal(false);
 
@@ -157,7 +181,7 @@ pub fn Sidebar(
                 set_settings=set_settings
                 on_line_editor_opened=on_line_editor_opened
                 on_line_editor_closed=on_line_editor_closed
-                open_editor_request=open_editor_request
+                open_editor_request=Some(editor_request)
             />
             <div class="sidebar-footer">
                 <Button
@@ -174,9 +198,7 @@ pub fn Sidebar(
                 </Button>
                 <Button
                     class="import-button"
-                    on_click=leptos::Callback::new(move |_| {
-                        set_new_line_dialog_open.set(true);
-                    })
+                    on_click=leptos::Callback::new(move |_| create_line(set_editor_request))
                     shortcut_id="create_line"
                     title="Create new line"
                 >
@@ -194,62 +216,6 @@ pub fn Sidebar(
                     }
                 />
             </div>
-
-            <LineEditor
-                initial_line=Signal::derive(move || {
-                    if new_line_dialog_open.get() {
-                        let line_num = next_line_number.get();
-                        let line_id = format!("Line {line_num}");
-                        let existing_line_count = lines.get().len();
-
-                        Some(Line::create_from_ids(&[line_id], existing_line_count)[0].clone())
-                    } else {
-                        None
-                    }
-                })
-                is_open=Signal::derive(move || new_line_dialog_open.get())
-                set_is_open=move |open: bool| {
-                    if open {
-                        // Find next available line number when opening
-                        let current_lines = lines.get();
-                        let mut num = 1;
-                        loop {
-                            let candidate = format!("Line {num}");
-                            if !current_lines.iter().any(|l| l.name == candidate) {
-                                set_next_line_number.set(num);
-                                break;
-                            }
-                            num += 1;
-                        }
-                        set_new_line_dialog_open.set(true);
-                    } else {
-                        set_new_line_dialog_open.set(false);
-                    }
-                }
-                graph=graph
-                on_save=move |mut new_line: Line| {
-                    set_lines.legacy_set_lines_with(|lines_vec| {
-                        // Check if this is a new line or an existing one
-                        if let Some(existing) = lines_vec.iter_mut().find(|l| l.id == new_line.id) {
-                            // Update existing line
-                            *existing = new_line;
-                        } else {
-                            // Add new line - assign sort_index if in Manual mode
-                            if settings.with(|s| s.line_sort_mode == crate::models::LineSortMode::Manual) {
-                                #[allow(clippy::cast_precision_loss)]
-                                let max_sort_index = lines_vec
-                                    .iter()
-                                    .filter_map(|l| l.sort_index)
-                                    .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                                    .unwrap_or(-1.0);
-                                new_line.sort_index = Some(max_sort_index + 1.0);
-                            }
-                            lines_vec.push(new_line);
-                        }
-                    });
-                }
-                settings=settings
-            />
         </div>
     }
 }

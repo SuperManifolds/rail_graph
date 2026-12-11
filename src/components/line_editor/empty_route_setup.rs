@@ -1,5 +1,38 @@
-use crate::models::{Line, RailwayGraph, RouteDirection, Stations};
-use leptos::*;
+use super::EditTarget;
+use crate::models::{RailwayGraph, RouteDirection, Stations};
+use leptos::{
+    component, create_memo, event_target_value, view, IntoView, ReadSignal, RwSignal, SignalGet,
+    SignalGetUntracked, SignalSet, SignalWith, SignalWithUntracked,
+};
+use railgraph_core::ops::LineOp;
+
+/// Send the op that builds the route between two stations picked by name.
+/// Returns false when either name is not a station.
+fn create_route(
+    target: EditTarget,
+    graph: ReadSignal<RailwayGraph>,
+    direction: RouteDirection,
+    (first_name, second_name): (&str, &str),
+) -> bool {
+    let Some((from, to)) = graph.with_untracked(|g| {
+        Some((
+            g.get_station_index(first_name)?,
+            g.get_station_index(second_name)?,
+        ))
+    }) else {
+        return false;
+    };
+    target.line_op(
+        "Create route",
+        LineOp::CreateRouteBetween {
+            line: target.line,
+            direction: direction.into(),
+            from: target.node_id(from),
+            to: target.node_id(to),
+        },
+    );
+    true
+}
 
 #[component]
 fn NoStationsMessage() -> impl IntoView {
@@ -37,18 +70,16 @@ fn FirstStationSelect(
 }
 
 #[component]
-#[allow(clippy::too_many_arguments)]
 fn SecondStationSelect(
     first_name: String,
     all_stations: Vec<String>,
     first_station: RwSignal<Option<String>>,
     route_direction: RwSignal<RouteDirection>,
-    edited_line: ReadSignal<Option<Line>>,
     graph: ReadSignal<RailwayGraph>,
-    on_save: std::rc::Rc<dyn Fn(Line)>,
-    settings: ReadSignal<crate::models::ProjectSettings>,
+    target: EditTarget,
 ) -> impl IntoView {
-    let other_stations: Vec<String> = all_stations.iter()
+    let other_stations: Vec<String> = all_stations
+        .iter()
         .filter(|name| *name != &first_name)
         .cloned()
         .collect();
@@ -59,14 +90,8 @@ fn SecondStationSelect(
         if second_name.is_empty() {
             return;
         }
-
-        let Some(mut line) = edited_line.get_untracked() else { return };
-        let graph_data = graph.get();
-        let direction = route_direction.get();
-        let handedness = settings.get().track_handedness;
-
-        if line.create_route_between_stations(&first_name_for_handler, &second_name, &graph_data, direction, handedness) {
-            on_save(line);
+        let names = (first_name_for_handler.as_str(), second_name.as_str());
+        if create_route(target, graph, route_direction.get_untracked(), names) {
             first_station.set(None);
         }
     };
@@ -99,15 +124,11 @@ fn SecondStationSelect(
 pub fn EmptyRouteSetup(
     first_station: RwSignal<Option<String>>,
     route_direction: RwSignal<RouteDirection>,
-    edited_line: ReadSignal<Option<Line>>,
     graph: ReadSignal<RailwayGraph>,
-    on_save: std::rc::Rc<dyn Fn(Line)>,
-    settings: ReadSignal<crate::models::ProjectSettings>,
+    target: EditTarget,
 ) -> impl IntoView {
     // Extract data before the view
-    let all_stations = create_memo(move |_| {
-        graph.with_untracked(RailwayGraph::get_all_station_names)
-    });
+    let all_stations = create_memo(move |_| graph.with(RailwayGraph::get_all_station_names));
 
     view! {
         {move || {
@@ -125,10 +146,8 @@ pub fn EmptyRouteSetup(
                             all_stations=stations
                             first_station=first_station
                             route_direction=route_direction
-                            edited_line=edited_line
                             graph=graph
-                            on_save=on_save.clone()
-                            settings=settings
+                            target=target
                         />
                     }.into_view()
                 } else {
