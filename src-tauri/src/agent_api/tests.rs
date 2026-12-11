@@ -7,16 +7,21 @@ use std::time::Duration;
 
 use railgraph_core::models::{Line, Project, Stations, Track, TrackDirection, Tracks};
 
+use std::sync::Arc;
+
+use railgraph_core::ui_actions::ActivityKind;
+
+use super::presence::{tests::FakeHost, Presence};
 use super::server;
 use crate::file_access::SharedRoots;
-use crate::project_state::tests::state_with_events;
+use crate::project_state::tests::{state_with_events, state_with_library};
 
 const TOKEN: &str = "known-test-token-for-the-agent-api";
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
 const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"railgraph-test","version":"1.0"}}}"#;
 const TOOLS_LIST: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
 const SUMMARY_CALL: &str = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_project_summary","arguments":{}}}"#;
-const WRITE_TOOLS: [&str; 13] = [
+const WRITE_TOOLS: [&str; 15] = [
     "edit_line",
     "edit_schedule",
     "edit_infrastructure",
@@ -30,7 +35,10 @@ const WRITE_TOOLS: [&str; 13] = [
     "export_project",
     "restore_from_trash",
     "apply_ops",
+    "undo",
+    "redo",
 ];
+const UI_TOOLS: [&str; 3] = ["get_ui_state", "ui_action", "agent_status"];
 const READ_TOOLS: [&str; 16] = [
     "get_project_summary",
     "list_nodes",
@@ -49,6 +57,12 @@ const READ_TOOLS: [&str; 16] = [
     "list_trash",
     "analyze_csv",
 ];
+
+/// Presence over a fake app with one focused main window, `main`.
+fn presence() -> (Arc<FakeHost>, Arc<Presence>) {
+    let host = FakeHost::with_windows(&[("main", true)]);
+    (Arc::clone(&host), Arc::new(Presence::new(host)))
+}
 
 fn fixture() -> Project {
     let mut project = Project::empty();
@@ -133,7 +147,7 @@ fn server_requires_token_rejects_browsers_and_serves_read_tools() {
     let project = fixture();
     let node_count = project.graph.graph.node_count();
     let (state, _events) = state_with_events(project);
-    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), 0, TOKEN)).expect("start");
+    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, TOKEN)).expect("start");
     let addr = handle.addr;
     assert!(addr.ip().is_loopback());
     let (auth_name, auth_value) = authorized();
@@ -168,7 +182,7 @@ fn server_requires_token_rejects_browsers_and_serves_read_tools() {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    for tool in READ_TOOLS.iter().chain(&WRITE_TOOLS) {
+    for tool in READ_TOOLS.iter().chain(&WRITE_TOOLS).chain(&UI_TOOLS) {
         assert!(names.contains(tool), "{tool} missing from {names:?}");
     }
 
@@ -206,7 +220,7 @@ fn edit_line_commits_one_agent_undo_entry() {
     let project = fixture();
     let line_id = format!("line:{}", project.lines[0].id);
     let (state, _events) = state_with_events(project);
-    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), 0, TOKEN)).expect("start");
+    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, TOKEN)).expect("start");
     let (auth_name, auth_value) = authorized();
     let auth = [(auth_name, auth_value.as_str())];
     let call = |id, name, arguments: serde_json::Value| {
@@ -261,7 +275,7 @@ fn edit_infrastructure_round_trips_and_stale_ids_fail() {
         let index = view.project.graph.get_station_index("Arna").expect("arna");
         view.generations.node_id(index).to_string()
     });
-    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), 0, TOKEN)).expect("start");
+    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, TOKEN)).expect("start");
     let (auth_name, auth_value) = authorized();
     let auth = [(auth_name, auth_value.as_str())];
     let call = |id, name, arguments: serde_json::Value| {
@@ -316,7 +330,7 @@ fn edit_folders_round_trips_and_file_tools_need_a_root() {
     let line_id = format!("line:{}", project.lines[0].id);
     let (state, _events) = state_with_events(project);
     let roots = SharedRoots::default();
-    let handle = tauri::async_runtime::block_on(server::start(state, roots.clone(), 0, TOKEN))
+    let handle = tauri::async_runtime::block_on(server::start(state, roots.clone(), presence().1, 0, TOKEN))
         .expect("start");
     let (auth_name, auth_value) = authorized();
     let auth = [(auth_name, auth_value.as_str())];
@@ -380,6 +394,158 @@ fn edit_folders_round_trips_and_file_tools_need_a_root() {
         .clone();
     assert_eq!(undo.len(), 3, "history: {history}");
     assert_eq!(undo[2]["label"], "agent: Add Vossebanen folder");
+
+    handle.stop();
+}
+
+#[test]
+fn ui_tools_reach_windows_and_feed_the_activity_log() {
+    let project = fixture();
+    let line_id = format!("line:{}", project.lines[0].id);
+    let (state, _events) = state_with_events(project);
+    let (host, presence) = presence();
+    let handle = tauri::async_runtime::block_on(server::start(
+        state,
+        SharedRoots::default(),
+        Arc::clone(&presence),
+        0,
+        TOKEN,
+    ))
+    .expect("start");
+    let (auth_name, auth_value) = authorized();
+    let auth = [(auth_name, auth_value.as_str())];
+    let call = |id, name, arguments: serde_json::Value| {
+        json(&post(handle.addr, &tool_call(id, name, &arguments), &auth))
+    };
+
+    // A window that does not exist is an error the agent can read.
+    let missing = call(
+        40,
+        "ui_action",
+        serde_json::json!({"window": "main-404", "action": {"action": "ResetView"}}),
+    );
+    assert_eq!(missing["result"]["isError"], true, "missing: {missing}");
+    assert!(host.sent.lock().expect("sent").is_empty());
+
+    // Without a window, the action goes to the focused main window.
+    let open = call(
+        41,
+        "ui_action",
+        serde_json::json!({"action": {"action": "OpenLineEditor", "line": line_id, "tab": "schedule"}}),
+    );
+    assert_eq!(open["result"]["isError"], false, "open: {open}");
+    assert_eq!(open["result"]["structuredContent"]["window"], "main");
+    let sent = host.sent.lock().expect("sent").clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].action.name(), "OpenLineEditor");
+
+    // Bad arguments are refused before anything reaches a window.
+    let bad = call(
+        42,
+        "ui_action",
+        serde_json::json!({"action": {"action": "OpenNodeEditor", "node": line_id}}),
+    );
+    assert_eq!(bad["result"]["isError"], true, "bad: {bad}");
+
+    let status = call(
+        43,
+        "agent_status",
+        serde_json::json!({"message": "Checking crossings at Arna", "focus": "node:1@0"}),
+    );
+    assert_eq!(status["result"]["isError"], false, "status: {status}");
+
+    presence.report(
+        "main",
+        railgraph_core::ui_actions::UiState {
+            focused: true,
+            sidebar_visible: true,
+            ..Default::default()
+        },
+    );
+    let ui_state = call(44, "get_ui_state", serde_json::json!({}));
+    let content = &ui_state["result"]["structuredContent"];
+    assert_eq!(content["window"], "main", "ui state: {ui_state}");
+    assert_eq!(content["state"]["sidebar_visible"], true);
+    assert_eq!(content["windows"][0]["reported"], true);
+
+    // Undo with nothing to undo reports no step.
+    let undo = call(45, "undo", serde_json::json!({}));
+    assert_eq!(undo["result"]["isError"], false, "undo: {undo}");
+    assert!(undo["result"]["structuredContent"]["step"].is_null());
+
+    let paged = call(46, "list_nodes", serde_json::json!({"limit": 2}));
+    let page = &paged["result"]["structuredContent"];
+    assert_eq!(page["total"], 3, "nodes: {paged}");
+    assert_eq!(page["items"].as_array().map(Vec::len), Some(2));
+    assert_eq!(page["next_cursor"], "2");
+    let sections = call(47, "list_sections", serde_json::json!({"limit": 5}));
+    assert_eq!(sections["result"]["structuredContent"]["total"], 2, "sections: {sections}");
+    assert!(sections["result"]["structuredContent"]["next_cursor"].is_null());
+
+    let kinds: Vec<ActivityKind> = presence.activity().iter().map(|entry| entry.kind).collect();
+    assert_eq!(kinds, [ActivityKind::UiAction, ActivityKind::Status]);
+    assert_eq!(presence.activity()[1].source, "agent:railgraph-test");
+
+    handle.stop();
+}
+
+#[test]
+fn agent_commits_and_project_file_ops_show_in_the_activity_log() {
+    let project = fixture();
+    let line_id = format!("line:{}", project.lines[0].id);
+    let open_id = project.metadata.id.clone();
+    let (state, _events, _library) = state_with_library(project);
+    let (host, presence) = presence();
+    let handle = tauri::async_runtime::block_on(server::start(
+        state,
+        SharedRoots::default(),
+        Arc::clone(&presence),
+        0,
+        TOKEN,
+    ))
+    .expect("start");
+    let (auth_name, auth_value) = authorized();
+    let auth = [(auth_name, auth_value.as_str())];
+    let call = |id, name, arguments: serde_json::Value| {
+        json(&post(handle.addr, &tool_call(id, name, &arguments), &auth))
+    };
+
+    let rename = serde_json::json!({
+        "ops": [{"op": "SetLineField", "line": line_id, "field": {"field": "name", "value": "R10"}}],
+        "label": "Rename L1 to R10"
+    });
+    let edited = call(50, "edit_line", rename);
+    assert_eq!(edited["result"]["isError"], false, "edit: {edited}");
+    let log = presence.activity();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].kind, ActivityKind::Commit);
+    assert_eq!(log[0].message, "Rename L1 to R10");
+    assert_eq!(log[0].touched, vec![line_id.clone()]);
+    assert_eq!(host.broadcast.lock().expect("broadcast").len(), 1);
+
+    let undone = call(51, "undo", serde_json::json!({}));
+    assert_eq!(
+        undone["result"]["structuredContent"]["step"], "agent: Rename L1 to R10",
+        "undo: {undone}"
+    );
+    assert_eq!(presence.activity().len(), 2);
+
+    // File-level project ops emit no project change, so the log records them.
+    let duplicate = serde_json::json!({"op": {"op": "Duplicate", "id": open_id, "name": "Vossebanen copy"}});
+    let copied = call(52, "manage_projects", duplicate);
+    assert_eq!(copied["result"]["isError"], false, "duplicate: {copied}");
+    let copy = copied["result"]["structuredContent"]["created"][0]
+        .as_str()
+        .expect("copy id")
+        .to_string();
+    let copy_id = copy.trim_start_matches("project:").to_string();
+    let delete = serde_json::json!({"op": {"op": "DeleteProject", "id": copy_id}});
+    let deleted = call(53, "manage_projects", delete);
+    assert_eq!(deleted["result"]["isError"], false, "delete: {deleted}");
+    let last = presence.activity().last().cloned().expect("entry");
+    assert_eq!(last.kind, ActivityKind::ProjectFile);
+    assert_eq!(last.message, "ProjectOp::DeleteProject");
+    assert_eq!(last.touched, vec![copy]);
 
     handle.stop();
 }

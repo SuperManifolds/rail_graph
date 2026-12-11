@@ -199,6 +199,49 @@ pub enum LineOp {
     },
 }
 
+impl LineOp {
+    /// Every variant name, in declaration order. [`Self::name`] matches
+    /// exhaustively, and the agent API's parity test checks this list
+    /// against the schema.
+    pub const VARIANTS: &'static [&'static str] = &[
+        "CreateLine",
+        "DuplicateLine",
+        "DeleteLine",
+        "SetLineVisible",
+        "SetLineField",
+        "CreateRouteBetween",
+        "ExtendRoute",
+        "RemoveEndStop",
+        "SetSegmentDuration",
+        "SetCumulativeTime",
+        "SetWaitTime",
+        "SetTrack",
+        "SetPlatform",
+        "ShiftLine",
+    ];
+
+    /// The variant name, as in the `op` tag.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::CreateLine { .. } => "CreateLine",
+            Self::DuplicateLine { .. } => "DuplicateLine",
+            Self::DeleteLine { .. } => "DeleteLine",
+            Self::SetLineVisible { .. } => "SetLineVisible",
+            Self::SetLineField { .. } => "SetLineField",
+            Self::CreateRouteBetween { .. } => "CreateRouteBetween",
+            Self::ExtendRoute { .. } => "ExtendRoute",
+            Self::RemoveEndStop { .. } => "RemoveEndStop",
+            Self::SetSegmentDuration { .. } => "SetSegmentDuration",
+            Self::SetCumulativeTime { .. } => "SetCumulativeTime",
+            Self::SetWaitTime { .. } => "SetWaitTime",
+            Self::SetTrack { .. } => "SetTrack",
+            Self::SetPlatform { .. } => "SetPlatform",
+            Self::ShiftLine { .. } => "ShiftLine",
+        }
+    }
+}
+
 /// The UUID of a line id.
 ///
 /// # Errors

@@ -1,6 +1,6 @@
 use leptos::SignalGet;
 use wasm_bindgen::JsCast;
-use railgraph_core::models::{KeyboardShortcut, KeyboardShortcuts};
+use railgraph_core::models::{KeyboardShortcut, KeyboardShortcuts, ShortcutScope};
 
 /// Create a `KeyboardShortcut` from a `KeyboardEvent`
 #[must_use]
@@ -51,10 +51,12 @@ pub fn is_input_field_target(ev: &web_sys::KeyboardEvent) -> bool {
     tag_name == "input" || tag_name == "textarea"
 }
 
-/// Helper function to setup keyboard shortcut handlers with common filtering logic
+/// Helper function to setup keyboard shortcut handlers with common filtering
+/// logic, for a view of `scope`
 pub fn setup_shortcut_handler<F, S>(
     is_capturing_shortcut: leptos::ReadSignal<bool>,
     shortcuts: S,
+    scope: ShortcutScope,
     handler: F,
 ) where
     F: Fn(&str, &web_sys::KeyboardEvent) + 'static,
@@ -88,6 +90,7 @@ pub fn setup_shortcut_handler<F, S>(
             ev.shift_key(),
             ev.alt_key(),
             ev.meta_key(),
+            scope,
         );
 
         // Call handler if action found

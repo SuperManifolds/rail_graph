@@ -845,3 +845,73 @@ pub async fn copy_to_clipboard(text: &str) -> Result<(), String> {
     call_js_method(&clipboard, "writeText", &[text.into()]).await?;
     Ok(())
 }
+
+// --- Presence (agent activity, UI state, view actions) ---
+
+/// Tell the backend what this window shows, for the agent's `get_ui_state`.
+///
+/// # Errors
+/// Returns an error if the Tauri command fails.
+pub async fn report_ui_state(ui_state: &railgraph_core::ui_actions::UiState) -> Result<(), String> {
+    let args = js_args(&serde_json::json!({ "uiState": ui_state }))?;
+    invoke_json("report_ui_state", &args).await?;
+    Ok(())
+}
+
+/// The agent activity log, oldest first.
+///
+/// # Errors
+/// Returns an error if the Tauri command fails.
+pub async fn agent_activity() -> Result<Vec<railgraph_core::ui_actions::ActivityEntry>, String> {
+    from_js_json(&invoke_json("agent_activity", &JsValue::UNDEFINED).await?)
+}
+
+/// Listen for view and app actions the agent sends to windows.
+///
+/// # Errors
+/// Returns an error if the listener cannot be registered.
+pub async fn listen_agent_ui_actions(
+    callback: impl Fn(railgraph_core::ui_actions::UiActionEnvelope) + 'static,
+) -> Result<JsValue, String> {
+    listen_event_object(railgraph_core::ui_actions::UI_ACTION_EVENT, move |json| {
+        match serde_json::from_str(&json) {
+            Ok(envelope) => callback(envelope),
+            Err(e) => leptos::logging::error!("Malformed agent action: {e}"),
+        }
+    })
+    .await
+}
+
+/// Listen for new agent activity entries.
+///
+/// # Errors
+/// Returns an error if the listener cannot be registered.
+pub async fn listen_agent_activity(
+    callback: impl Fn(railgraph_core::ui_actions::ActivityEntry) + 'static,
+) -> Result<JsValue, String> {
+    listen_event_object(railgraph_core::ui_actions::ACTIVITY_EVENT, move |json| {
+        match serde_json::from_str(&json) {
+            Ok(entry) => callback(entry),
+            Err(e) => leptos::logging::error!("Malformed agent activity: {e}"),
+        }
+    })
+    .await
+}
+
+/// Check for updates, as the menu item does.
+///
+/// # Errors
+/// Returns an error if the Tauri command fails.
+pub async fn check_for_updates() -> Result<(), String> {
+    invoke_json("check_for_updates", &JsValue::UNDEFINED).await?;
+    Ok(())
+}
+
+/// Open the issue tracker in the browser.
+///
+/// # Errors
+/// Returns an error if the Tauri command fails.
+pub async fn open_issue_tracker() -> Result<(), String> {
+    invoke_json("open_issue_tracker", &JsValue::UNDEFINED).await?;
+    Ok(())
+}

@@ -20,6 +20,7 @@ use super::dto::{
     UndoHistoryDto, ViewDto,
 };
 use crate::conflicts::{self, ConflictInput};
+use super::presence::Presence;
 use crate::file_access::SharedRoots;
 use crate::project_state::{ProjectState, ReadView};
 
@@ -40,7 +41,9 @@ Write tools (edit_line, edit_schedule, edit_infrastructure, edit_layout, edit_fo
 edit_settings, edit_legend, import, apply_ops) apply ops atomically as one step on the undo stack the \
 owner shares; an error result means nothing changed. manage_projects opens, creates, copies and deletes \
 project files; deleted projects stay in the trash for 30 days (list_trash, restore_from_trash). File \
-paths must sit in a folder the owner listed in Settings.";
+paths must sit in a folder the owner listed in Settings. undo and redo step through the shared history. \
+get_ui_state shows what a window displays, ui_action does view and app actions there (tabs, zoom, editors, \
+selection), and agent_status tells the owner what you are doing; the owner sees each step in an activity log.";
 
 /// The MCP server: read tools here, write tools in `write_tools` and
 /// project-file tools in `project_tools`, over a shared [`ProjectState`].
@@ -49,7 +52,9 @@ pub struct AgentServer {
     pub(super) state: Arc<ProjectState>,
     /// The folders the owner lets the agent read and write files in.
     pub(super) roots: SharedRoots,
-    tool_router: ToolRouter<Self>,
+    /// Window UI states and the activity log.
+    pub(super) presence: Arc<Presence>,
+    pub(super) tool_router: ToolRouter<Self>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
@@ -67,6 +72,18 @@ pub struct ListNodesParams {
     pub kind: Option<NodeKind>,
     /// Only passing loops (true) or only other nodes (false).
     pub passing_loop: Option<bool>,
+    /// Page size, at most 500. Default 100.
+    pub limit: Option<usize>,
+    /// `next_cursor` from the previous page.
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct ListSectionsParams {
+    /// Page size, at most 500. Default 100.
+    pub limit: Option<usize>,
+    /// `next_cursor` from the previous page.
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -203,12 +220,30 @@ impl PageRequest {
         Ok(Self { offset, limit })
     }
 
+    /// The page's index range within `len` items and the cursor for the
+    /// next page.
+    fn bounds(&self, len: usize) -> (std::ops::Range<usize>, Option<String>) {
+        let start = self.offset.min(len);
+        let end = start.saturating_add(self.limit).min(len);
+        let next = (end < len).then(|| end.to_string());
+        (start..end, next)
+    }
+
     /// The page's slice of `items` and the cursor for the next page.
     fn slice<'a, T>(&self, items: &'a [T]) -> (&'a [T], Option<String>) {
-        let start = self.offset.min(items.len());
-        let end = start.saturating_add(self.limit).min(items.len());
-        let next = (end < items.len()).then(|| end.to_string());
-        (&items[start..end], next)
+        let (range, next) = self.bounds(items.len());
+        (&items[range], next)
+    }
+
+    /// The page of `items`, with their total.
+    fn page<T>(&self, mut items: Vec<T>) -> Page<T> {
+        let total = items.len();
+        let (range, next_cursor) = self.bounds(total);
+        Page {
+            total,
+            items: items.drain(range).collect(),
+            next_cursor,
+        }
     }
 }
 
@@ -271,11 +306,15 @@ pub(super) async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send
 }
 
 impl AgentServer {
-    pub fn new(state: Arc<ProjectState>, roots: SharedRoots) -> Self {
+    pub fn new(state: Arc<ProjectState>, roots: SharedRoots, presence: Arc<Presence>) -> Self {
         Self {
             state,
             roots,
-            tool_router: Self::tool_router() + Self::write_tool_router() + Self::project_tool_router(),
+            presence,
+            tool_router: Self::tool_router()
+                + Self::write_tool_router()
+                + Self::project_tool_router()
+                + Self::ui_tool_router(),
         }
     }
 
@@ -560,19 +599,26 @@ impl AgentServer {
         json_result(&self.state.read(Self::summary))
     }
 
-    #[tool(description = "List stations and junctions with ids, platforms and positions. Filter by name part, kind or passing_loop.")]
+    #[tool(description = "List stations and junctions with ids, platforms and positions. Filter by name part, kind or passing_loop. Paged.")]
     async fn list_nodes(
         &self,
         Parameters(params): Parameters<ListNodesParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let nodes = self.state.read(|view| Self::nodes(view, &params));
-        json_result(&serde_json::json!({ "nodes": nodes }))
+        respond(PageRequest::parse(params.limit, params.cursor.as_deref()).map(|page| {
+            let nodes = self.state.read(|view| Self::nodes(view, &params));
+            page.page(nodes)
+        }))
     }
 
-    #[tool(description = "List track sections (graph edges) with ids, end nodes, track directions, distance and default platforms.")]
-    async fn list_sections(&self) -> Result<CallToolResult, ErrorData> {
-        let sections = self.state.read(Self::sections);
-        json_result(&serde_json::json!({ "sections": sections }))
+    #[tool(description = "List track sections (graph edges) with ids, end nodes, track directions, distance and default platforms. Paged.")]
+    async fn list_sections(
+        &self,
+        Parameters(params): Parameters<ListSectionsParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        respond(PageRequest::parse(params.limit, params.cursor.as_deref()).map(|page| {
+            let sections = self.state.read(Self::sections);
+            page.page(sections)
+        }))
     }
 
     #[tool(description = "List lines with ids, names, codes, visibility, folder and schedule summary.")]
@@ -664,12 +710,17 @@ impl ServerHandler for AgentServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_api::presence::tests::FakeHost;
     use crate::project_state::tests::state_with_events;
     use railgraph_core::models::{
         Line, Project, RouteSegment, Stations, Track, TrackDirection, Tracks,
     };
 
     const PAGE: usize = 500;
+
+    fn test_presence() -> Arc<Presence> {
+        Arc::new(Presence::new(FakeHost::with_windows(&[("main", true)])))
+    }
     const RUN_MINUTES: i64 = 5;
     const HEADWAY_MINUTES: i64 = 1;
     const LINE_COUNT: u8 = 4;
@@ -724,7 +775,7 @@ mod tests {
     #[test]
     fn conflicts_page_through_a_truncated_list() {
         let (state, _events) = state_with_events(crowded_single_track(LINE_COUNT));
-        let server = AgentServer::new(state, SharedRoots::default());
+        let server = AgentServer::new(state, SharedRoots::default(), test_presence());
         let mut params = ConflictsParams {
             day: Some("monday".to_string()),
             limit: Some(PAGE),
@@ -761,7 +812,7 @@ mod tests {
     #[test]
     fn conflict_filters_narrow_the_total() {
         let (state, _events) = state_with_events(crowded_single_track(1));
-        let server = AgentServer::new(state, SharedRoots::default());
+        let server = AgentServer::new(state, SharedRoots::default(), test_presence());
         let morning = ConflictsParams {
             day: Some("monday".to_string()),
             from: Some("05:00".to_string()),
@@ -781,7 +832,7 @@ mod tests {
     #[test]
     fn journeys_page_and_filter_by_time() {
         let (state, _events) = state_with_events(crowded_single_track(LINE_COUNT));
-        let server = AgentServer::new(state, SharedRoots::default());
+        let server = AgentServer::new(state, SharedRoots::default(), test_presence());
         let params = JourneysParams {
             day: Some("monday".to_string()),
             from: Some("06:00".to_string()),

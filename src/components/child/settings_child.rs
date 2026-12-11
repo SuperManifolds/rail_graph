@@ -2,6 +2,7 @@ use crate::components::duration_input::DurationInput;
 use crate::components::keyboard_shortcuts_editor::KeyboardShortcutsEditor;
 use crate::components::tab_view::{Tab, TabPanel, TabView};
 use crate::models::TrackHandedness;
+use crate::ui_dispatch::{save_app_setting, CHECK_FOR_UPDATES_KEY, CRASH_REPORTING_KEY};
 use chrono::Duration;
 use railgraph_core::ops::{Op, SettingsOp};
 use leptos::{
@@ -9,22 +10,13 @@ use leptos::{
     WriteSignal,
 };
 
-/// Store key gating the startup update check (read by the backend).
-const CHECK_FOR_UPDATES_KEY: &str = "check_for_updates";
-/// Store key gating crash reporting (read by the backend before Tauri starts).
-const CRASH_REPORTING_KEY: &str = "crash_reporting";
-
 /// How long the "Copied" confirmation stays on the copy button.
 const COPIED_NOTICE_MS: u32 = 2000;
 
 /// Persist an application toggle to the shared settings store.
 fn save_app_toggle(key: &'static str, setter: WriteSignal<bool>, checked: bool) {
     setter.set(checked);
-    leptos::spawn_local(async move {
-        if let Err(e) = crate::tauri_bridge::settings_store_set_bool(key, checked).await {
-            leptos::logging::error!("failed to save {key}: {e}");
-        }
-    });
+    save_app_setting(key, checked);
 }
 
 /// Status line for the agent API.

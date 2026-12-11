@@ -1,0 +1,48 @@
+.agent-presence {
+    padding: var(--spacing-sm) var(--spacing-xl);
+    border-top: 1px solid var(--color-bg-tertiary);
+    font-size: var(--font-size-sm);
+    color: var(--color-text-tertiary);
+
+    .agent-status {
+        margin: 0 0 var(--spacing-xs);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        color: var(--color-warning);
+    }
+
+    .agent-follow {
+        display: flex;
+        align-items: center;
+        gap: var(--spacing-xs);
+        cursor: pointer;
+    }
+
+    .agent-activity {
+        margin-top: var(--spacing-xs);
+
+        summary {
+            cursor: pointer;
+            color: var(--color-text-muted);
+        }
+
+        ol {
+            list-style: none;
+            margin: var(--spacing-xs) 0 0;
+            padding: 0;
+            max-height: 12rem;
+            overflow-y: auto;
+        }
+
+        li {
+            padding: var(--spacing-xs) 0;
+            border-bottom: 1px solid var(--color-bg-tertiary);
+        }
+
+        time {
+            color: var(--color-text-muted);
+            font-variant-numeric: tabular-nums;
+        }
+    }
+}

@@ -4,6 +4,52 @@ const POPOVER_ESTIMATED_WIDTH: f64 = 300.0;
 const POPOVER_ESTIMATED_HEIGHT: f64 = 250.0;
 const POPOVER_SPACING: f64 = 8.0;
 
+/// Where the popover opens: below `button` when there is room, else above,
+/// kept inside the viewport.
+fn popover_position_for(button_el: &web_sys::HtmlButtonElement) -> (f64, f64) {
+    let rect = button_el.get_bounding_client_rect();
+    let button_top = rect.top();
+    let button_bottom = rect.bottom();
+    let button_left = rect.left();
+    let button_right = rect.right();
+
+    // Get viewport dimensions
+    let viewport_width = web_sys::window()
+        .and_then(|w| w.inner_width().ok())
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1920.0);
+    let viewport_height = web_sys::window()
+        .and_then(|w| w.inner_height().ok())
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1080.0);
+
+    // Check vertical positioning: prefer below, but use above if not enough space
+    let y = if button_bottom + POPOVER_SPACING + POPOVER_ESTIMATED_HEIGHT <= viewport_height {
+        // Enough space below
+        button_bottom + POPOVER_SPACING
+    } else if button_top - POPOVER_SPACING - POPOVER_ESTIMATED_HEIGHT >= 0.0 {
+        // Not enough space below, but enough above
+        button_top - POPOVER_SPACING - POPOVER_ESTIMATED_HEIGHT
+    } else {
+        // Not enough space either direction, position at top with some margin
+        10.0
+    };
+
+    // Check horizontal positioning: prefer left-aligned with button, but right-align if it would overflow
+    let x = if button_left + POPOVER_ESTIMATED_WIDTH <= viewport_width {
+        // Enough space when left-aligned with button
+        button_left
+    } else if button_right - POPOVER_ESTIMATED_WIDTH >= 0.0 {
+        // Not enough space left-aligned, right-align with button
+        button_right - POPOVER_ESTIMATED_WIDTH
+    } else {
+        // Not enough space, position from right edge of viewport
+        viewport_width - POPOVER_ESTIMATED_WIDTH - 10.0
+    };
+
+    (x, y)
+}
+
 #[component]
 pub fn Legend(
     show_conflicts: Signal<bool>,
@@ -17,58 +63,26 @@ pub fn Legend(
     let (popover_position, set_popover_position) = create_signal((0.0, 0.0));
     let button_ref = create_node_ref::<html::Button>();
 
-    let toggle_popover = move |_| {
-        let new_state = !is_open.get_untracked();
-
-        // Calculate position when opening
-        if new_state {
-            if let Some(button_el) = button_ref.get() {
-                let rect = button_el.get_bounding_client_rect();
-                let button_top = rect.top();
-                let button_bottom = rect.bottom();
-                let button_left = rect.left();
-                let button_right = rect.right();
-
-                // Get viewport dimensions
-                let viewport_width = web_sys::window()
-                    .and_then(|w| w.inner_width().ok())
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(1920.0);
-                let viewport_height = web_sys::window()
-                    .and_then(|w| w.inner_height().ok())
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(1080.0);
-
-                // Check vertical positioning: prefer below, but use above if not enough space
-                let y = if button_bottom + POPOVER_SPACING + POPOVER_ESTIMATED_HEIGHT <= viewport_height {
-                    // Enough space below
-                    button_bottom + POPOVER_SPACING
-                } else if button_top - POPOVER_SPACING - POPOVER_ESTIMATED_HEIGHT >= 0.0 {
-                    // Not enough space below, but enough above
-                    button_top - POPOVER_SPACING - POPOVER_ESTIMATED_HEIGHT
-                } else {
-                    // Not enough space either direction, position at top with some margin
-                    10.0
-                };
-
-                // Check horizontal positioning: prefer left-aligned with button, but right-align if it would overflow
-                let x = if button_left + POPOVER_ESTIMATED_WIDTH <= viewport_width {
-                    // Enough space when left-aligned with button
-                    button_left
-                } else if button_right - POPOVER_ESTIMATED_WIDTH >= 0.0 {
-                    // Not enough space left-aligned, right-align with button
-                    button_right - POPOVER_ESTIMATED_WIDTH
-                } else {
-                    // Not enough space, position from right edge of viewport
-                    viewport_width - POPOVER_ESTIMATED_WIDTH - 10.0
-                };
-
-                set_popover_position.set((x, y));
-            }
+    let open_popover = move || {
+        if let Some(position) = button_ref.get().map(|button| popover_position_for(&button)) {
+            set_popover_position.set(position);
         }
-
-        set_is_open.set(new_state);
+        set_is_open.set(true);
     };
+
+    let toggle_popover = move |_| {
+        if is_open.get_untracked() {
+            set_is_open.set(false);
+        } else {
+            open_popover();
+        }
+    };
+
+    crate::ui_dispatch::subscribe(move |action| {
+        if matches!(action, railgraph_core::ui_actions::UiAction::OpenDisplayOptions) {
+            open_popover();
+        }
+    });
 
     view! {
         <div class="legend-container">

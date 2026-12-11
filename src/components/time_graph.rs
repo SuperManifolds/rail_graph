@@ -8,11 +8,17 @@ use crate::components::{
 use crate::conflict::Conflict;
 #[allow(unused_imports)]
 use crate::logging::log;
-use railgraph_core::ops::LegendOp;
+use railgraph_core::ops::{IdGenerations, LegendOp, ObjectId};
+use railgraph_core::ui_actions::{parse_conflict_time, UiAction};
+use crate::constants::BASE_MIDNIGHT;
 use crate::models::{Line, RailwayGraph, GraphView, Stations, Routes};
 use crate::train_journey::TrainJourney;
-use leptos::{component, view, Signal, IntoView, SignalGet, SignalGetUntracked, create_signal, create_memo, ReadSignal, WriteSignal, SignalUpdate, SignalSet, create_effect, Callable};
+use leptos::{component, view, Signal, IntoView, SignalGet, SignalGetUntracked, SignalWith, SignalWithUntracked, create_signal, create_memo, ReadSignal, WriteSignal, SignalUpdate, SignalSet, create_effect, Callable};
 use petgraph::visit::EdgeRef;
+
+/// How long a view waits for a conflict the agent named to appear in its
+/// conflict list.
+const CONFLICT_WAIT_MS: u64 = 5_000;
 
 #[inline]
 fn compute_display_nodes(
@@ -131,6 +137,38 @@ fn compute_station_index_map(
     })
 }
 
+/// The conflict in `conflicts` that `get_conflicts` reported with these
+/// fields, matched by its stations, weekday and time of day.
+fn find_reported_conflict<'a>(
+    conflicts: &'a [Conflict],
+    graph: &RailwayGraph,
+    generations: &IdGenerations,
+    reported: (&str, &ObjectId, &ObjectId),
+) -> Option<&'a Conflict> {
+    use chrono::Datelike;
+    let (time, node1, node2) = reported;
+    let (day, clock) = parse_conflict_time(time).ok()?;
+    let detection_index = |id: &ObjectId| {
+        let node = generations.resolve_node(graph, id).ok()?;
+        graph.graph.node_indices().position(|index| index == node)
+    };
+    let (first, second) = (detection_index(node1)?, detection_index(node2)?);
+    conflicts.iter().find(|conflict| {
+        conflict.station1_idx == first
+            && conflict.station2_idx == second
+            && conflict.time.time() == clock
+            && day.is_none_or(|day| conflict.time.weekday() == day)
+    })
+}
+
+/// Seconds of `time` after midnight of the first day, when on the time axis.
+fn visualization_seconds(time: chrono::NaiveDateTime) -> Option<i64> {
+    let seconds = (time - BASE_MIDNIGHT).num_seconds();
+    (0..=railgraph_core::ui_actions::MAX_VISUALIZATION_TIME_S)
+        .contains(&seconds)
+        .then_some(seconds)
+}
+
 /// Change a display option. Display options are not undoable.
 fn dispatch_legend(op: LegendOp) {
     crate::state_sync::dispatch(vec![railgraph_core::ops::Op::Legend(op)], "Display options");
@@ -156,12 +194,18 @@ pub fn TimeGraph(
     on_viewport_change: leptos::Callback<crate::models::ViewportState>,
     #[prop(optional)]
     on_open_changelog: Option<leptos::Callback<()>>,
-    #[prop(optional)]
-    on_open_project_manager: Option<leptos::Callback<()>>,
     sidebar_visible: ReadSignal<bool>,
+    generations: ReadSignal<IdGenerations>,
+    highlights: Signal<crate::presence::Highlights>,
 ) -> impl IntoView {
     let (visualization_time, set_visualization_time) =
         create_signal(chrono::Local::now().naive_local());
+
+    create_effect(move |_| {
+        let seconds = visualization_seconds(visualization_time.get());
+        crate::ui_dispatch::update_state(|state| state.visualization_time_s = seconds);
+    });
+    leptos::on_cleanup(|| crate::ui_dispatch::update_state(|state| state.visualization_time_s = None));
 
     // Extract legend signals
     let show_conflicts = Signal::derive(move || legend.get().show_conflicts);
@@ -177,6 +221,11 @@ pub fn TimeGraph(
 
     // Track which lines currently have editors open (for dimming other journeys)
     let (edited_line_ids, set_edited_line_ids) = create_signal(std::collections::HashSet::<uuid::Uuid>::new());
+
+    create_effect(move |_| {
+        let editors: Vec<ObjectId> = edited_line_ids.get().into_iter().map(ObjectId::Line).collect();
+        crate::ui_dispatch::update_state(|state| state.open_editors = editors);
+    });
 
     // Callbacks for line editor open/close
     let on_line_editor_opened = leptos::Callback::new(move |line_id: uuid::Uuid| {
@@ -240,12 +289,50 @@ pub fn TimeGraph(
     // Signal for panning to conflicts
     let (pan_to_conflict, set_pan_to_conflict) = create_signal(None::<(f64, f64)>);
 
-    // Signal for opening editor from graph double-click
-    let (open_editor_request, set_open_editor_request) = create_signal(None::<(uuid::Uuid, String)>);
+    let (reported_conflict, set_reported_conflict) = create_signal(None::<(String, ObjectId, ObjectId)>);
+    let pending_conflict = leptos::store_value(0u64);
+    crate::ui_dispatch::subscribe(move |action| match action {
+        UiAction::SetVisualizationTime { time_s } => {
+            set_visualization_time.set(BASE_MIDNIGHT + chrono::Duration::seconds(*time_s));
+        }
+        UiAction::GoToConflict { time, node1, node2, position: _ } => {
+            pending_conflict.update_value(|pending| *pending += 1);
+            set_reported_conflict.set(Some((time.clone(), *node1, *node2)));
+            let serial = pending_conflict.get_value();
+            let give_up = move || {
+                if pending_conflict.try_get_value() == Some(serial) && reported_conflict.get_untracked().is_some() {
+                    leptos::logging::warn!("GoToConflict: no such conflict in this view");
+                    set_reported_conflict.set(None);
+                }
+            };
+            leptos::set_timeout(give_up, std::time::Duration::from_millis(CONFLICT_WAIT_MS));
+        }
+        _ => {}
+    });
 
-    // Callback for double-clicking on a journey in the graph
+    // Go to the conflict the agent named once this view's conflict list has
+    // it (detection may still be running after a tab switch).
+    create_effect(move |_| {
+        let Some((time, node1, node2)) = reported_conflict.get() else { return };
+        let target = conflicts_memo.with(|conflicts| {
+            let current_graph = graph.get_untracked();
+            let conflict = generations.with_untracked(|generations| {
+                find_reported_conflict(conflicts, &current_graph, generations, (&time, &node1, &node2))
+            })?;
+            station_idx_map.with(|idx_map| crate::components::error_list::conflict_target(conflict, idx_map))
+        });
+        if let Some(target) = target {
+            set_reported_conflict.set(None);
+            set_pan_to_conflict.set(Some(target));
+        }
+    });
+
+    // Double-clicking a journey opens its line's editor on the Schedule tab
     let on_journey_double_click = leptos::Callback::new(move |line_id: uuid::Uuid| {
-        set_open_editor_request.set(Some((line_id, "schedule".to_string())));
+        crate::ui_dispatch::run(UiAction::OpenLineEditor {
+            line: ObjectId::Line(line_id),
+            tab: railgraph_core::ui_actions::LineEditorTab::Schedule,
+        });
     });
 
     // Sidebar width state
@@ -262,6 +349,14 @@ pub fn TimeGraph(
         let mut updated_state = viewport_state;
         updated_state.sidebar_width = new_width;
         on_viewport_change.call(updated_state);
+    });
+
+    crate::ui_dispatch::subscribe(move |action| {
+        if let UiAction::SetSidebarWidth { width } = action {
+            let width = width.clamp(crate::components::sidebar::MIN_SIDEBAR_WIDTH, crate::components::sidebar::MAX_SIDEBAR_WIDTH);
+            set_sidebar_width.set(width);
+            on_sidebar_width_change.call(width);
+        }
     });
 
     // Wrap on_viewport_change to always include current sidebar_width
@@ -293,6 +388,8 @@ pub fn TimeGraph(
                     edited_line_ids=edited_line_ids
                     sidebar_width=sidebar_width
                     on_journey_double_click=on_journey_double_click
+                    generations=generations
+                    highlights=highlights
                 />
             </div>
             {move || sidebar_visible.get().then(|| view! {
@@ -307,8 +404,6 @@ pub fn TimeGraph(
                     set_sidebar_width=set_sidebar_width
                     on_width_change=Some(on_sidebar_width_change)
                     on_open_changelog=on_open_changelog
-                    on_open_project_manager=on_open_project_manager
-                    open_editor_request=Some(open_editor_request)
                     header_children=Some(Box::new(move || view! {
                         <DaySelector
                             selected_day=selected_day

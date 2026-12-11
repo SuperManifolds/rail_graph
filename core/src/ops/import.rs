@@ -87,6 +87,27 @@ pub enum ImportOp {
     ImportJTrainGraph { path: String },
 }
 
+impl ImportOp {
+    /// Every variant name, in declaration order. [`Self::name`] matches
+    /// exhaustively, and the agent API's parity test checks this list
+    /// against the schema.
+    pub const VARIANTS: &'static [&'static str] = &[
+        "ImportNimby",
+        "ImportCsv",
+        "ImportJTrainGraph",
+    ];
+
+    /// The variant name, as in the `op` tag.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::ImportNimby { .. } => "ImportNimby",
+            Self::ImportCsv { .. } => "ImportCsv",
+            Self::ImportJTrainGraph { .. } => "ImportJTrainGraph",
+        }
+    }
+}
+
 impl Default for NimbyImportOptions {
     fn default() -> Self {
         Self {

@@ -16,6 +16,8 @@ use tauri::{Emitter, Manager};
 pub struct AppState {
     pub project: Arc<project_state::ProjectState>,
     pub agent_api: agent_api::AgentApi,
+    /// Window UI states and the agent activity log.
+    pub presence: Arc<agent_api::presence::Presence>,
 }
 
 /// The project files under the app data folder, with trash entries older
@@ -194,6 +196,9 @@ fn main() {
             app.manage(AppState {
                 project: create_project_state(app.handle()),
                 agent_api: agent_api::AgentApi::default(),
+                presence: Arc::new(agent_api::presence::Presence::new(
+                    agent_api::presence::TauriHost(app.handle().clone()),
+                )),
             });
             agent_api::load_file_roots(app.handle());
             let agent_api_item =
@@ -219,6 +224,7 @@ fn main() {
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 let label = window.label();
+                window.app_handle().state::<AppState>().presence.forget(label);
                 let _ = window
                     .app_handle()
                     .emit(&format!("window-closed:{label}"), ());
@@ -239,6 +245,10 @@ fn main() {
             commands::redo,
             commands::save_window_metadata,
             commands::apply_ops,
+            commands::report_ui_state,
+            commands::agent_activity,
+            commands::check_for_updates,
+            commands::open_issue_tracker,
             agent_api::agent_api_status,
             agent_api::agent_api_set_enabled,
             agent_api::agent_api_set_port,

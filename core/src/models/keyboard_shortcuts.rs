@@ -3,6 +3,7 @@ use std::collections::HashMap;
 
 /// Keyboard shortcut definition
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[allow(clippy::struct_excessive_bools)]
 pub struct KeyboardShortcut {
     /// The key code (e.g., `"KeyW"`, `"Equal"`, `"Space"`)
@@ -178,18 +179,64 @@ impl ShortcutCategory {
     }
 }
 
+/// Where a shortcut works. Shortcuts of different views may share a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShortcutScope {
+    /// Every view.
+    Global,
+    /// Graph (time-distance) views only.
+    GraphView,
+    /// The infrastructure view only.
+    Infrastructure,
+}
+
+impl ShortcutScope {
+    /// Whether shortcuts of both scopes can fire in the same view.
+    #[must_use]
+    pub fn overlaps(self, other: Self) -> bool {
+        self == Self::Global || other == Self::Global || self == other
+    }
+}
+
 /// Shortcut entry with metadata
 pub struct ShortcutEntry {
     pub id: &'static str,
     pub description: &'static str,
     pub category: ShortcutCategory,
+    pub scope: ShortcutScope,
+    /// What the shortcut does, as a target in `docs/agent-api/actions.md`:
+    /// `UiAction::<Variant>`, `<Group>Op::<Variant>` or `tool:<name>`.
+    pub target: &'static str,
     pub default_shortcut: KeyboardShortcut,
+}
+
+/// Key of the hard-coded new-window shortcut, pressed with Cmd or Ctrl and
+/// Shift.
+const NEW_WINDOW_KEY_CODE: &str = "KeyN";
+
+/// Whether `shortcut` is the hard-coded new-window shortcut
+/// (Cmd/Ctrl+Shift+N).
+#[must_use]
+pub fn is_new_window_shortcut(shortcut: &KeyboardShortcut) -> bool {
+    shortcut.code == NEW_WINDOW_KEY_CODE
+        && shortcut.shift
+        && (shortcut.ctrl || shortcut.meta)
+        && !shortcut.alt
+}
+
+/// The scope of the shortcut `id`; unknown ids are global.
+fn scope_of(id: &str) -> ShortcutScope {
+    get_all_shortcut_definitions(false)
+        .into_iter()
+        .find(|entry| entry.id == id)
+        .map_or(ShortcutScope::Global, |entry| entry.scope)
 }
 
 /// Get all shortcut definitions
 /// TO ADD A NEW SHORTCUT: Just add one entry to this function!
+#[must_use]
 #[allow(clippy::too_many_lines)]
-fn get_all_shortcut_definitions(is_mac: bool) -> Vec<ShortcutEntry> {
+pub fn get_all_shortcut_definitions(is_mac: bool) -> Vec<ShortcutEntry> {
     let primary_shift = if is_mac {
         KeyboardShortcut::meta_shift
     } else {
@@ -202,60 +249,80 @@ fn get_all_shortcut_definitions(is_mac: bool) -> Vec<ShortcutEntry> {
             id: "pan_up",
             description: "Pan Up",
             category: ShortcutCategory::Navigation,
+            scope: ShortcutScope::Global,
+            target: "UiAction::Pan",
             default_shortcut: KeyboardShortcut::key_only("KeyW"),
         },
         ShortcutEntry {
             id: "pan_left",
             description: "Pan Left",
             category: ShortcutCategory::Navigation,
+            scope: ShortcutScope::Global,
+            target: "UiAction::Pan",
             default_shortcut: KeyboardShortcut::key_only("KeyA"),
         },
         ShortcutEntry {
             id: "pan_down",
             description: "Pan Down",
             category: ShortcutCategory::Navigation,
+            scope: ShortcutScope::Global,
+            target: "UiAction::Pan",
             default_shortcut: KeyboardShortcut::key_only("KeyS"),
         },
         ShortcutEntry {
             id: "pan_right",
             description: "Pan Right",
             category: ShortcutCategory::Navigation,
+            scope: ShortcutScope::Global,
+            target: "UiAction::Pan",
             default_shortcut: KeyboardShortcut::key_only("KeyD"),
         },
         ShortcutEntry {
             id: "pan_toggle",
             description: "Toggle Pan Mode",
             category: ShortcutCategory::Navigation,
+            scope: ShortcutScope::Global,
+            target: "UiAction::Pan",
             default_shortcut: KeyboardShortcut::key_only("Space"),
         },
         ShortcutEntry {
             id: "zoom_in",
             description: "Zoom In",
             category: ShortcutCategory::Navigation,
+            scope: ShortcutScope::Global,
+            target: "UiAction::Zoom",
             default_shortcut: KeyboardShortcut::key_only("Equal"),
         },
         ShortcutEntry {
             id: "zoom_out",
             description: "Zoom Out",
             category: ShortcutCategory::Navigation,
+            scope: ShortcutScope::Global,
+            target: "UiAction::Zoom",
             default_shortcut: KeyboardShortcut::key_only("Minus"),
         },
         ShortcutEntry {
             id: "horizontal_scale_increase",
             description: "Horizontal Scale Increase",
             category: ShortcutCategory::Navigation,
+            scope: ShortcutScope::GraphView,
+            target: "UiAction::SetTimeScale",
             default_shortcut: KeyboardShortcut::key_only("BracketRight"),
         },
         ShortcutEntry {
             id: "horizontal_scale_decrease",
             description: "Horizontal Scale Decrease",
             category: ShortcutCategory::Navigation,
+            scope: ShortcutScope::GraphView,
+            target: "UiAction::SetTimeScale",
             default_shortcut: KeyboardShortcut::key_only("BracketLeft"),
         },
         ShortcutEntry {
             id: "reset_view",
             description: "Reset View",
             category: ShortcutCategory::Navigation,
+            scope: ShortcutScope::Global,
+            target: "UiAction::ResetView",
             default_shortcut: KeyboardShortcut::key_only("KeyR"),
         },
         // Infrastructure
@@ -263,85 +330,113 @@ fn get_all_shortcut_definitions(is_mac: bool) -> Vec<ShortcutEntry> {
             id: "add_station",
             description: "Add Station",
             category: ShortcutCategory::Infrastructure,
+            scope: ShortcutScope::Global,
+            target: "UiAction::OpenAddStation",
             default_shortcut: primary_shift("KeyS"),
         },
         ShortcutEntry {
             id: "add_track",
             description: "Add Track",
             category: ShortcutCategory::Infrastructure,
+            scope: ShortcutScope::Global,
+            target: "UiAction::SetEditMode",
             default_shortcut: primary_shift("KeyT"),
         },
         ShortcutEntry {
             id: "add_junction",
             description: "Add Junction",
             category: ShortcutCategory::Infrastructure,
+            scope: ShortcutScope::Global,
+            target: "UiAction::SetEditMode",
             default_shortcut: primary_shift("KeyJ"),
         },
         ShortcutEntry {
             id: "create_view",
             description: "Create View",
             category: ShortcutCategory::Infrastructure,
-            default_shortcut: primary_shift("KeyN"),
+            scope: ShortcutScope::Global,
+            target: "UiAction::SetEditMode",
+            default_shortcut: primary_shift("KeyV"),
         },
         // Multi-select
         ShortcutEntry {
             id: "multi_select_rotate_cw",
             description: "Rotate Selected Clockwise",
             category: ShortcutCategory::Infrastructure,
+            scope: ShortcutScope::Infrastructure,
+            target: "LayoutOp::RotateNodes",
             default_shortcut: KeyboardShortcut::key_only("Period"),
         },
         ShortcutEntry {
             id: "multi_select_rotate_ccw",
             description: "Rotate Selected Counter-Clockwise",
             category: ShortcutCategory::Infrastructure,
+            scope: ShortcutScope::Infrastructure,
+            target: "LayoutOp::RotateNodes",
             default_shortcut: KeyboardShortcut::key_only("Comma"),
         },
         ShortcutEntry {
             id: "multi_select_align",
             description: "Align Selected Stations",
             category: ShortcutCategory::Infrastructure,
+            scope: ShortcutScope::Infrastructure,
+            target: "LayoutOp::AlignNodes",
             default_shortcut: KeyboardShortcut::key_only("Slash"),
         },
         ShortcutEntry {
             id: "multi_select_increase_spacing",
             description: "Increase Spacing Between Selected",
             category: ShortcutCategory::Infrastructure,
+            scope: ShortcutScope::Infrastructure,
+            target: "LayoutOp::AdjustSpacing",
             default_shortcut: KeyboardShortcut::key_only("BracketRight"),
         },
         ShortcutEntry {
             id: "multi_select_decrease_spacing",
             description: "Decrease Spacing Between Selected",
             category: ShortcutCategory::Infrastructure,
+            scope: ShortcutScope::Infrastructure,
+            target: "LayoutOp::AdjustSpacing",
             default_shortcut: KeyboardShortcut::key_only("BracketLeft"),
         },
         ShortcutEntry {
             id: "multi_select_delete",
             description: "Delete Selected Stations",
             category: ShortcutCategory::Infrastructure,
+            scope: ShortcutScope::Infrastructure,
+            target: "InfraOp::DeleteNodes",
             default_shortcut: KeyboardShortcut::key_only("Backspace"),
         },
         ShortcutEntry {
             id: "multi_select_add_platform",
             description: "Add Platform to Selected",
             category: ShortcutCategory::Infrastructure,
+            scope: ShortcutScope::Infrastructure,
+            target: "InfraOp::AddPlatformToNodes",
             default_shortcut: KeyboardShortcut::none(),
         },
         ShortcutEntry {
             id: "multi_select_remove_platform",
             description: "Remove Platform from Selected",
             category: ShortcutCategory::Infrastructure,
+            scope: ShortcutScope::Infrastructure,
+            target: "InfraOp::RemovePlatformFromNodes",
             default_shortcut: KeyboardShortcut::none(),
         },
         ShortcutEntry {
             id: "multi_select_add_track",
             description: "Add Track Between Selected",
             category: ShortcutCategory::Infrastructure,
+            scope: ShortcutScope::Infrastructure,
+            target: "InfraOp::AddTrackBetween",
             default_shortcut: KeyboardShortcut::none(),
         },
         ShortcutEntry {
             id: "multi_select_remove_track",
             description: "Remove Track Between Selected",
             category: ShortcutCategory::Infrastructure,
+            scope: ShortcutScope::Infrastructure,
+            target: "InfraOp::RemoveTrackBetween",
             default_shortcut: KeyboardShortcut::none(),
         },
         // Project
@@ -349,30 +444,40 @@ fn get_all_shortcut_definitions(is_mac: bool) -> Vec<ShortcutEntry> {
             id: "manage_projects",
             description: "Manage Projects",
             category: ShortcutCategory::Project,
+            scope: ShortcutScope::Global,
+            target: "UiAction::OpenProjectManager",
             default_shortcut: primary_shift("KeyM"),
         },
         ShortcutEntry {
             id: "create_line",
             description: "Create Line",
             category: ShortcutCategory::Project,
+            scope: ShortcutScope::Global,
+            target: "LineOp::CreateLine",
             default_shortcut: primary_shift("KeyL"),
         },
         ShortcutEntry {
             id: "import_data",
             description: "Import Data",
             category: ShortcutCategory::Project,
+            scope: ShortcutScope::Global,
+            target: "ImportOp::ImportNimby",
             default_shortcut: primary_shift("KeyO"),
         },
         ShortcutEntry {
             id: "open_settings",
             description: "Open Settings",
             category: ShortcutCategory::Project,
+            scope: ShortcutScope::Global,
+            target: "UiAction::OpenSettings",
             default_shortcut: KeyboardShortcut::new("Comma".to_string(), true, false, false, false),
         },
         ShortcutEntry {
             id: "undo",
             description: "Undo",
             category: ShortcutCategory::Project,
+            scope: ShortcutScope::Global,
+            target: "tool:undo",
             default_shortcut: if is_mac {
                 KeyboardShortcut::new("KeyZ".to_string(), false, false, false, true)
             } else {
@@ -383,6 +488,8 @@ fn get_all_shortcut_definitions(is_mac: bool) -> Vec<ShortcutEntry> {
             id: "redo",
             description: "Redo",
             category: ShortcutCategory::Project,
+            scope: ShortcutScope::Global,
+            target: "tool:redo",
             default_shortcut: if is_mac {
                 KeyboardShortcut::new("KeyZ".to_string(), false, true, false, true)
             } else {
@@ -403,8 +510,9 @@ pub struct ShortcutMetadata {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct KeyboardShortcuts {
     pub shortcuts: HashMap<String, Option<KeyboardShortcut>>,
+    /// Ids by key, sorted. Shortcuts of different views share a key.
     #[serde(skip)]
-    index: HashMap<KeyboardShortcut, String>,
+    index: HashMap<KeyboardShortcut, Vec<String>>,
 }
 
 // Custom Deserialize implementation to rebuild index after deserialization
@@ -450,8 +558,11 @@ impl KeyboardShortcuts {
         self.index.clear();
         for (id, shortcut_opt) in &self.shortcuts {
             if let Some(shortcut) = shortcut_opt {
-                self.index.insert(shortcut.clone(), id.clone());
+                self.index.entry(shortcut.clone()).or_default().push(id.clone());
             }
+        }
+        for ids in self.index.values_mut() {
+            ids.sort_unstable();
         }
     }
 
@@ -504,27 +615,64 @@ impl KeyboardShortcuts {
         self.rebuild_index();
     }
 
-    /// Find which action matches the given keyboard event (O(1) lookup)
+    /// Find which action the given keyboard event triggers in a view of
+    /// `scope` (O(1) lookup): the id bound to the key whose scope overlaps
+    /// `scope`.
     #[must_use]
     #[allow(clippy::fn_params_excessive_bools)]
-    pub fn find_action(&self, code: &str, ctrl: bool, shift: bool, alt: bool, meta: bool) -> Option<&str> {
+    pub fn find_action(
+        &self,
+        code: &str,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        meta: bool,
+        scope: ShortcutScope,
+    ) -> Option<&str> {
         let shortcut = KeyboardShortcut::new(code.to_string(), ctrl, shift, alt, meta);
-        self.index.get(&shortcut).map(String::as_str)
+        self.index
+            .get(&shortcut)?
+            .iter()
+            .find(|id| scope_of(id).overlaps(scope))
+            .map(String::as_str)
     }
 
-    /// Check if a shortcut would conflict with any existing shortcuts
+    /// Ids bound to `new_shortcut` that would fire in the same view as
+    /// `exclude_id` (every bound id when `exclude_id` is `None`), other than
+    /// `exclude_id` itself.
     #[must_use]
     pub fn check_conflicts(&self, new_shortcut: &KeyboardShortcut, exclude_id: Option<&str>) -> Vec<String> {
-        if let Some(conflicting_id) = self.index.get(new_shortcut) {
-            if let Some(exclude) = exclude_id {
-                if conflicting_id == exclude {
-                    return Vec::new();
-                }
-            }
-            vec![conflicting_id.clone()]
-        } else {
-            Vec::new()
+        let scope = exclude_id.map_or(ShortcutScope::Global, scope_of);
+        self.index
+            .get(new_shortcut)
+            .into_iter()
+            .flatten()
+            .filter(|id| Some(id.as_str()) != exclude_id && scope_of(id).overlaps(scope))
+            .cloned()
+            .collect()
+    }
+
+    /// Bind `id` to `shortcut`.
+    ///
+    /// # Errors
+    /// The ids already bound to `shortcut` in the same view; nothing changes.
+    pub fn rebind(&mut self, id: &str, shortcut: KeyboardShortcut) -> Result<(), Vec<String>> {
+        let conflicts = self.check_conflicts(&shortcut, Some(id));
+        if !conflicts.is_empty() {
+            return Err(conflicts);
         }
+        self.set(id, Some(shortcut));
+        Ok(())
+    }
+
+    /// Put `id` back on its default key. Returns false for an unknown id.
+    pub fn reset(&mut self, id: &str, is_mac: bool) -> bool {
+        let defaults = Self::default_shortcuts_for_platform(is_mac);
+        let Some(default_shortcut) = defaults.shortcuts.get(id) else {
+            return false;
+        };
+        self.set(id, default_shortcut.clone());
+        true
     }
 
     /// Merge in any new shortcuts from defaults that aren't in the current settings
@@ -549,5 +697,108 @@ impl KeyboardShortcuts {
 impl Default for KeyboardShortcuts {
     fn default() -> Self {
         Self::default_shortcuts_for_platform(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLATFORMS: [bool; 2] = [true, false];
+
+    fn shortcut_of(shortcuts: &KeyboardShortcuts, id: &str) -> KeyboardShortcut {
+        shortcuts.get(id).cloned().expect("bound by default")
+    }
+
+    #[test]
+    fn create_view_is_cmd_shift_v_and_leaves_cmd_shift_n_to_new_window() {
+        for is_mac in PLATFORMS {
+            let shortcuts = KeyboardShortcuts::default_shortcuts_for_platform(is_mac);
+            let create_view = shortcut_of(&shortcuts, "create_view");
+            assert_eq!(create_view.code, "KeyV");
+            assert!(create_view.shift && (create_view.ctrl || create_view.meta));
+            assert!(shortcuts
+                .shortcuts
+                .values()
+                .flatten()
+                .all(|shortcut| !is_new_window_shortcut(shortcut)));
+        }
+    }
+
+    #[test]
+    fn brackets_pick_the_shortcut_of_the_active_view() {
+        let shortcuts = KeyboardShortcuts::default_shortcuts_for_platform(false);
+        let find = |code, scope| shortcuts.find_action(code, false, false, false, false, scope);
+        assert_eq!(
+            find("BracketRight", ShortcutScope::GraphView),
+            Some("horizontal_scale_increase")
+        );
+        assert_eq!(
+            find("BracketRight", ShortcutScope::Infrastructure),
+            Some("multi_select_increase_spacing")
+        );
+        assert_eq!(
+            find("BracketLeft", ShortcutScope::GraphView),
+            Some("horizontal_scale_decrease")
+        );
+        assert_eq!(
+            find("BracketLeft", ShortcutScope::Infrastructure),
+            Some("multi_select_decrease_spacing")
+        );
+        assert_eq!(find("KeyR", ShortcutScope::Infrastructure), Some("reset_view"));
+        assert_eq!(find("Period", ShortcutScope::GraphView), None);
+    }
+
+    #[test]
+    fn conflicts_count_only_shortcuts_of_overlapping_views() {
+        let mut shortcuts = KeyboardShortcuts::default_shortcuts_for_platform(false);
+        let bracket = KeyboardShortcut::key_only("BracketRight");
+        assert_eq!(
+            shortcuts.check_conflicts(&bracket, Some("horizontal_scale_increase")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            shortcuts.check_conflicts(&bracket, Some("zoom_in")).len(),
+            2,
+            "a global shortcut clashes with both views"
+        );
+        let reset_key = KeyboardShortcut::key_only("KeyR");
+        assert_eq!(
+            shortcuts.rebind("zoom_in", reset_key),
+            Err(vec!["reset_view".to_string()])
+        );
+        let free_key = KeyboardShortcut::key_only("KeyQ");
+        assert_eq!(shortcuts.rebind("zoom_in", free_key.clone()), Ok(()));
+        assert_eq!(
+            shortcuts.find_action("KeyQ", false, false, false, false, ShortcutScope::GraphView),
+            Some("zoom_in")
+        );
+        assert!(shortcuts.reset("zoom_in", false));
+        assert_eq!(shortcuts.get("zoom_in"), Some(&KeyboardShortcut::key_only("Equal")));
+        assert!(!shortcuts.reset("no_such_shortcut", false));
+    }
+
+    #[test]
+    fn merging_defaults_keeps_a_saved_create_view_binding() {
+        let mut saved = KeyboardShortcuts::default_shortcuts_for_platform(true);
+        saved.set("create_view", Some(KeyboardShortcut::meta_shift("KeyN")));
+        saved.shortcuts.remove("redo");
+        saved.merge_with_defaults(true);
+        assert_eq!(
+            saved.get("create_view"),
+            Some(&KeyboardShortcut::meta_shift("KeyN"))
+        );
+        assert!(saved.get("redo").is_some(), "missing ids get their default");
+    }
+
+    #[test]
+    fn deserialized_shortcuts_index_shared_keys() {
+        let shortcuts = KeyboardShortcuts::default_shortcuts_for_platform(false);
+        let json = serde_json::to_string(&shortcuts).expect("serialize");
+        let back: KeyboardShortcuts = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(
+            back.find_action("BracketLeft", false, false, false, false, ShortcutScope::Infrastructure),
+            Some("multi_select_decrease_spacing")
+        );
     }
 }

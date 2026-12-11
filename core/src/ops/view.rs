@@ -25,6 +25,27 @@ pub enum ViewOp {
     },
 }
 
+impl ViewOp {
+    /// Every variant name, in declaration order. [`Self::name`] matches
+    /// exhaustively, and the agent API's parity test checks this list
+    /// against the schema.
+    pub const VARIANTS: &'static [&'static str] = &[
+        "CreateViewFromWaypoints",
+        "OpenLineInView",
+        "RenameView",
+    ];
+
+    /// The variant name, as in the `op` tag.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::CreateViewFromWaypoints { .. } => "CreateViewFromWaypoints",
+            Self::OpenLineInView { .. } => "OpenLineInView",
+            Self::RenameView { .. } => "RenameView",
+        }
+    }
+}
+
 fn view_name(name: &str) -> Result<String, OpError> {
     let trimmed = name.trim();
     if trimmed.is_empty() {

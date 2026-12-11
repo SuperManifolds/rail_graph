@@ -16,6 +16,8 @@ pub mod tauri_bridge;
 pub mod state_sync;
 pub mod window_protocol;
 pub mod sync;
+pub mod ui_dispatch;
+pub mod presence;
 
 // Re-export core modules
 pub use railgraph_core::conflict;

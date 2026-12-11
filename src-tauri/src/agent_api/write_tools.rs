@@ -11,13 +11,15 @@ use railgraph_core::ops::{
     FolderOp, ImportOp, InfraOp, LayoutOp, LegendOp, LineOp, Op, ScheduleOp, SettingsOp, Source,
     ViewOp,
 };
+use railgraph_core::ui_actions::ActivityKind;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
 use rmcp::service::RequestContext;
 use rmcp::{schemars, tool, tool_router, ErrorData, RoleServer};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use super::read_tools::{json_result, tool_error, AgentServer};
+use super::read_tools::{json_result, respond, tool_error, AgentServer};
+use crate::project_state::CommitResult;
 
 /// Prefix of every undo label an agent commit gets.
 const AGENT_LABEL_PREFIX: &str = "agent: ";
@@ -124,6 +126,32 @@ pub(super) fn agent_source(ctx: &RequestContext<RoleServer>) -> Source {
     Source::Agent(client_name(ctx.meta.client_info().map(|info| info.name)))
 }
 
+/// What `undo` and `redo` report: the label of the step, or `None` when
+/// there was nothing to undo or redo.
+#[derive(Debug, Serialize)]
+struct HistoryStepResult {
+    step: Option<String>,
+}
+
+/// The activity kind of a committed batch: a lone file-level project op
+/// leaves the open project alone.
+fn activity_kind(ops: &[Op]) -> ActivityKind {
+    match ops {
+        [Op::Project(op)] if !op.replaces_open_project() => ActivityKind::ProjectFile,
+        _ => ActivityKind::Commit,
+    }
+}
+
+/// The ids a commit created and touched, for highlights.
+fn changed_ids(result: &CommitResult) -> Vec<String> {
+    result
+        .touched
+        .iter()
+        .chain(&result.created)
+        .map(ToString::to_string)
+        .collect()
+}
+
 /// The undo label: the agent's own label, or the distinct op paths.
 fn agent_label(label: Option<String>, ops: &[Op]) -> String {
     let summary = label.filter(|l| !l.trim().is_empty()).unwrap_or_else(|| {
@@ -149,13 +177,36 @@ impl AgentServer {
             return Ok(tool_error("ops is empty: pass at least one op"));
         }
         let label = agent_label(label, &ops);
+        let source = agent_source(ctx);
+        let kind = activity_kind(&ops);
         let result = Arc::clone(&self.state)
-            .commit_ops(agent_source(ctx), label, ops, self.roots.access())
+            .commit_ops(source.clone(), label.clone(), ops, self.roots.access())
             .await;
         match result {
-            Ok(result) => json_result(&result),
+            Ok(result) => {
+                let message = label.trim_start_matches(AGENT_LABEL_PREFIX).to_string();
+                self.presence
+                    .record(&source, kind, message, changed_ids(&result), None);
+                json_result(&result)
+            }
             Err(e) => Ok(tool_error(e.to_string())),
         }
+    }
+
+    /// Undo or redo the newest step on the shared stack, whoever made it.
+    fn history_step(&self, ctx: &RequestContext<RoleServer>, redo: bool) -> Result<CallToolResult, ErrorData> {
+        let source = agent_source(ctx);
+        let step = if redo {
+            self.state.redo(&source)
+        } else {
+            self.state.undo(&source)
+        };
+        if let Ok(Some(label)) = &step {
+            let verb = if redo { "Redo" } else { "Undo" };
+            self.presence
+                .record(&source, ActivityKind::Commit, format!("{verb}: {label}"), Vec::new(), None);
+        }
+        respond(step.map(|step| HistoryStepResult { step }))
     }
 }
 
@@ -267,6 +318,20 @@ impl AgentServer {
     ) -> Result<CallToolResult, ErrorData> {
         self.commit_as_agent(&ctx, vec![Op::Import(params.op)], params.label)
             .await
+    }
+
+    #[tool(
+        description = "Undo the newest step on the undo stack the owner shares, whoever made it (read it first with get_undo_history). Returns the undone step's label, or null when there is nothing to undo."
+    )]
+    async fn undo(&self, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
+        self.history_step(&ctx, false)
+    }
+
+    #[tool(
+        description = "Redo the newest undone step. Returns its label, or null when there is nothing to redo."
+    )]
+    async fn redo(&self, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
+        self.history_step(&ctx, true)
     }
 
     #[tool(

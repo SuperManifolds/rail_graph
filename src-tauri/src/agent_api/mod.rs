@@ -6,9 +6,13 @@
 
 mod auth;
 mod dto;
+#[cfg(test)]
+mod parity;
+pub mod presence;
 mod project_tools;
 mod read_tools;
 pub mod server;
+mod ui_tools;
 mod write_tools;
 
 use std::path::PathBuf;
@@ -154,6 +158,7 @@ impl AgentApi {
         let handle = server::start(
             project_state(app),
             self.file_roots.clone(),
+            Arc::clone(&app.state::<crate::AppState>().presence),
             stored_port(app),
             &token,
         )

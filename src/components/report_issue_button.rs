@@ -1,13 +1,12 @@
 use leptos::{component, view, IntoView};
-
-const GITHUB_ISSUES_URL: &str = "https://github.com/SuperManifolds/rail_graph/issues/new/choose";
+use railgraph_core::ui_actions::ISSUE_TRACKER_URL;
 
 #[component]
 #[must_use]
 pub fn ReportIssueButton() -> impl IntoView {
     view! {
         <a
-            href=GITHUB_ISSUES_URL
+            href=ISSUE_TRACKER_URL
             target="_blank"
             rel="noopener noreferrer"
             class="report-issue-button"

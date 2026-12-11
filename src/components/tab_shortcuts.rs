@@ -1,14 +1,35 @@
-use leptos::{ReadSignal, WriteSignal, SignalGet, SignalSet};
+use leptos::{ReadSignal, SignalGet, SignalWithUntracked};
 use crate::models::GraphView;
-use crate::components::app::AppTab;
+use railgraph_core::ops::ObjectId;
+use railgraph_core::ui_actions::{TabRef, UiAction};
 use wasm_bindgen::JsCast;
 
+/// The tab digit keys switch to: 1 is the infrastructure, 2-9 and 0 the
+/// views in project order.
+fn digit_tab(code: &str, views: &[GraphView]) -> Option<TabRef> {
+    let index = match code {
+        "Digit1" => 0, // Infrastructure tab
+        "Digit2" => 1, // First view
+        "Digit3" => 2,
+        "Digit4" => 3,
+        "Digit5" => 4,
+        "Digit6" => 5,
+        "Digit7" => 6,
+        "Digit8" => 7,
+        "Digit9" => 8,
+        "Digit0" => 9, // 10th tab (9th view)
+        _ => return None,
+    };
+    if index == 0 {
+        return Some(TabRef::Infrastructure);
+    }
+    views.get(index - 1).map(|view| TabRef::View {
+        view: ObjectId::View(view.id),
+    })
+}
+
 /// Setup keyboard shortcuts for tab switching (1-0 keys)
-pub fn setup_tab_switching(
-    is_capturing_shortcut: ReadSignal<bool>,
-    views: ReadSignal<Vec<GraphView>>,
-    set_active_tab: WriteSignal<AppTab>,
-) {
+pub fn setup_tab_switching(is_capturing_shortcut: ReadSignal<bool>, views: ReadSignal<Vec<GraphView>>) {
     leptos::leptos_dom::helpers::window_event_listener(leptos::ev::keydown, move |ev| {
         // Don't handle shortcuts when capturing in the shortcuts editor
         if is_capturing_shortcut.get() {
@@ -33,34 +54,9 @@ pub fn setup_tab_switching(
             return;
         }
 
-        // Parse digit keys (1-9, 0)
-        let tab_index = match ev.code().as_str() {
-            "Digit1" => Some(0), // Infrastructure tab
-            "Digit2" => Some(1), // First view
-            "Digit3" => Some(2),
-            "Digit4" => Some(3),
-            "Digit5" => Some(4),
-            "Digit6" => Some(5),
-            "Digit7" => Some(6),
-            "Digit8" => Some(7),
-            "Digit9" => Some(8),
-            "Digit0" => Some(9), // 10th tab (9th view)
-            _ => None,
-        };
-
-        if let Some(index) = tab_index {
-            if index == 0 {
-                // Switch to Infrastructure tab
-                ev.prevent_default();
-                set_active_tab.set(AppTab::Infrastructure);
-            } else {
-                // Switch to view tab (index - 1 in the views array)
-                let current_views = views.get();
-                if let Some(view) = current_views.get(index - 1) {
-                    ev.prevent_default();
-                    set_active_tab.set(AppTab::GraphView(view.id));
-                }
-            }
+        if let Some(tab) = views.with_untracked(|views| digit_tab(&ev.code(), views)) {
+            ev.prevent_default();
+            crate::ui_dispatch::run(UiAction::SwitchTab { tab });
         }
     });
 }

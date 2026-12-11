@@ -1,4 +1,4 @@
-use crate::models::{Line, RailwayGraph, Junctions};
+use crate::models::{Line, RailwayGraph, Junctions, Stations};
 use crate::theme::Theme;
 use super::{track_renderer, station_renderer, line_renderer, line_station_renderer, junction_renderer};
 use web_sys::CanvasRenderingContext2d;
@@ -34,6 +34,12 @@ const EMPTY_MESSAGE_OFFSET_X: f64 = 80.0;
 
 const GRID_SIZE: f64 = 30.0;
 const GRID_LINE_WIDTH: f64 = 0.5;
+
+/// Agent highlights: a ring around touched nodes and a stroke along touched
+/// sections and the routes of touched lines, in screen pixels.
+const AGENT_HIGHLIGHT_COLOR: &str = "rgba(255, 193, 7, 0.75)";
+const AGENT_HIGHLIGHT_STROKE_PX: f64 = 6.0;
+const AGENT_HIGHLIGHT_RING_PX: f64 = 14.0;
 
 const SELECTION_BOX_LINE_WIDTH: f64 = 1.5;
 const SELECTION_BOX_DASH_LENGTH: f64 = 5.0;
@@ -335,5 +341,47 @@ pub fn draw_infrastructure(
     }
 
     // Restore context
+    ctx.restore();
+}
+
+/// Mark what the agent just touched. Runs only while something is
+/// highlighted; the work grows with the highlighted objects.
+pub fn draw_agent_highlights(
+    ctx: &CanvasRenderingContext2d,
+    graph: &RailwayGraph,
+    lines: &[Line],
+    highlights: &crate::presence::Highlights,
+    zoom: f64,
+    (pan_x, pan_y): (f64, f64),
+) {
+    if highlights.is_empty() {
+        return;
+    }
+    let to_screen = |(x, y): (f64, f64)| (x * zoom + pan_x, y * zoom + pan_y);
+    let route_edges = lines
+        .iter()
+        .filter(|line| highlights.lines.contains(&line.id))
+        .flat_map(|line| line.forward_route.iter().chain(&line.return_route))
+        .map(|segment| EdgeIndex::new(segment.edge_index));
+    ctx.save();
+    ctx.set_stroke_style_str(AGENT_HIGHLIGHT_COLOR);
+    ctx.set_line_width(AGENT_HIGHLIGHT_STROKE_PX);
+    ctx.set_line_cap("round");
+    for edge in highlights.edges.iter().copied().chain(route_edges) {
+        let Some((from, to)) = graph.graph.edge_endpoints(edge) else { continue };
+        let (Some(from), Some(to)) = (graph.get_station_position(from), graph.get_station_position(to)) else { continue };
+        let ((x1, y1), (x2, y2)) = (to_screen(from), to_screen(to));
+        ctx.begin_path();
+        ctx.move_to(x1, y1);
+        ctx.line_to(x2, y2);
+        ctx.stroke();
+    }
+    for node in &highlights.nodes {
+        let Some(position) = graph.get_station_position(*node) else { continue };
+        let (x, y) = to_screen(position);
+        ctx.begin_path();
+        let _ = ctx.arc(x, y, AGENT_HIGHLIGHT_RING_PX, 0.0, std::f64::consts::TAU);
+        ctx.stroke();
+    }
     ctx.restore();
 }

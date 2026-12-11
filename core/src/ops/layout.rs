@@ -72,6 +72,35 @@ pub enum LayoutOp {
     SetAutoLayoutEnabled { enabled: bool },
 }
 
+impl LayoutOp {
+    /// Every variant name, in declaration order. [`Self::name`] matches
+    /// exhaustively, and the agent API's parity test checks this list
+    /// against the schema.
+    pub const VARIANTS: &'static [&'static str] = &[
+        "SetPositions",
+        "RotateNodes",
+        "AlignNodes",
+        "AdjustSpacing",
+        "SetLabelPosition",
+        "AutoLayout",
+        "SetAutoLayoutEnabled",
+    ];
+
+    /// The variant name, as in the `op` tag.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::SetPositions { .. } => "SetPositions",
+            Self::RotateNodes { .. } => "RotateNodes",
+            Self::AlignNodes { .. } => "AlignNodes",
+            Self::AdjustSpacing { .. } => "AdjustSpacing",
+            Self::SetLabelPosition { .. } => "SetLabelPosition",
+            Self::AutoLayout { .. } => "AutoLayout",
+            Self::SetAutoLayoutEnabled { .. } => "SetAutoLayoutEnabled",
+        }
+    }
+}
+
 /// Apply one layout op.
 ///
 /// # Errors

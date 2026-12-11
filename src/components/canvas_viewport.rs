@@ -2,10 +2,14 @@ use leptos::{batch, create_signal, ReadSignal, WriteSignal, SignalGet, SignalSet
 use std::time::Duration;
 use wasm_bindgen::JsCast;
 use web_sys::WheelEvent;
-use crate::models::UserSettings;
+use crate::models::{ShortcutScope, UserSettings};
+use railgraph_core::ui_actions::{UiAction, ViewportReport};
 
 // WASD panning speed (pixels per frame at 60fps)
 const WASD_PAN_SPEED: f64 = 10.0;
+/// Zoom and time-scale factors of one key press.
+const ZOOM_IN_FACTOR: f64 = 1.1;
+const ZOOM_OUT_FACTOR: f64 = 0.9;
 
 #[derive(Clone, Copy)]
 pub struct ViewportSignals {
@@ -283,6 +287,79 @@ pub fn setup_wasd_panning(
     });
 }
 
+/// The action a discrete view shortcut runs, if `action_id` is one.
+fn view_shortcut_action(action_id: &str) -> Option<UiAction> {
+    match action_id {
+        "zoom_in" => Some(UiAction::Zoom { factor: ZOOM_IN_FACTOR }),
+        "zoom_out" => Some(UiAction::Zoom { factor: ZOOM_OUT_FACTOR }),
+        "horizontal_scale_increase" => Some(UiAction::SetTimeScale { factor: ZOOM_IN_FACTOR }),
+        "horizontal_scale_decrease" => Some(UiAction::SetTimeScale { factor: ZOOM_OUT_FACTOR }),
+        "reset_view" => Some(UiAction::ResetView),
+        _ => None,
+    }
+}
+
+/// Apply a viewport action to this canvas. Zooms keep the canvas centre in
+/// place.
+fn apply_view_action(
+    action: &UiAction,
+    viewport: &ViewportSignals,
+    canvas_dimensions: leptos::Signal<Option<(f64, f64)>>,
+    min_zoom: Option<f64>,
+) {
+    let center = canvas_dimensions.get_untracked().map(|(width, height)| (width / 2.0, height / 2.0, width, height));
+    match action {
+        UiAction::Pan { dx, dy } => batch(|| {
+            viewport.set_pan_offset_x.set(viewport.pan_offset_x.get_untracked() + dx);
+            viewport.set_pan_offset_y.set(viewport.pan_offset_y.get_untracked() + dy);
+        }),
+        UiAction::Zoom { factor } => {
+            if let Some((x, y, width, height)) = center {
+                apply_normal_zoom(*factor, x, y, viewport, min_zoom, Some((width, height)));
+            }
+        }
+        UiAction::SetTimeScale { factor } => {
+            if let Some((x, ..)) = center {
+                apply_horizontal_zoom(*factor, x, viewport);
+            }
+        }
+        UiAction::ResetView => batch(|| {
+            viewport.set_zoom_level.set(1.0);
+            viewport.set_pan_offset_x.set(0.0);
+            viewport.set_pan_offset_y.set(0.0);
+            if let Some((_, set_zoom_level_x)) = viewport.zoom_level_x {
+                set_zoom_level_x.set(1.0);
+            }
+        }),
+        _ => {}
+    }
+}
+
+/// Run pan, zoom, time-scale and reset actions on this canvas, and report
+/// its viewport in the window's UI state.
+pub fn setup_view_actions(
+    viewport: &ViewportSignals,
+    canvas_dimensions: leptos::Signal<Option<(f64, f64)>>,
+    min_zoom: Option<f64>,
+) {
+    let actions_viewport = *viewport;
+    crate::ui_dispatch::subscribe(move |action| {
+        apply_view_action(action, &actions_viewport, canvas_dimensions, min_zoom);
+    });
+    let report_viewport = *viewport;
+    create_effect(move |_| {
+        let report = ViewportReport {
+            zoom: report_viewport.zoom_level.get(),
+            time_scale: report_viewport.zoom_level_x.map(|(zoom_x, _)| zoom_x.get()),
+            pan_x: report_viewport.pan_offset_x.get(),
+            pan_y: report_viewport.pan_offset_y.get(),
+        };
+        crate::ui_dispatch::update_state(|state| state.viewport = Some(report));
+    });
+}
+
+/// Keyboard shortcuts of a canvas in a view of `scope`: held keys pan, the
+/// other view shortcuts run their [`UiAction`].
 #[allow(clippy::too_many_arguments)]
 pub fn setup_keyboard_listeners(
     set_space_pressed: WriteSignal<bool>,
@@ -291,13 +368,11 @@ pub fn setup_keyboard_listeners(
     set_s_pressed: WriteSignal<bool>,
     set_d_pressed: WriteSignal<bool>,
     viewport: &ViewportSignals,
-    canvas_dimensions: leptos::Signal<Option<(f64, f64)>>,
-    min_zoom: Option<f64>,
+    scope: ShortcutScope,
     user_settings: ReadSignal<UserSettings>,
     is_capturing_shortcut: ReadSignal<bool>,
 ) {
     let viewport_for_keyup = *viewport;
-    let viewport_for_zoom = *viewport;
 
     leptos::leptos_dom::helpers::window_event_listener(leptos::ev::keydown, move |ev| {
         // Don't handle shortcuts when capturing in the shortcuts editor
@@ -319,68 +394,32 @@ pub fn setup_keyboard_listeners(
 
         // Look up what action this key combination maps to
         let shortcuts = user_settings.get().keyboard_shortcuts;
-        let action = shortcuts.find_action(
+        let Some(action) = shortcuts.find_action(
             &ev.code(),
             ev.ctrl_key(),
             ev.shift_key(),
             ev.alt_key(),
-            ev.meta_key()
-        );
+            ev.meta_key(),
+            scope,
+        ) else {
+            return;
+        };
 
         match action {
-            Some("pan_toggle") => {
+            "pan_toggle" => {
                 ev.prevent_default();
                 set_space_pressed.set(true);
             }
-            Some("pan_up") => set_w_pressed.set(true),
-            Some("pan_left") => set_a_pressed.set(true),
-            Some("pan_down") => set_s_pressed.set(true),
-            Some("pan_right") => set_d_pressed.set(true),
-            Some("zoom_in") => {
-                ev.prevent_default();
-                // Zoom in at center of canvas
-                if let Some((width, height)) = canvas_dimensions.get_untracked() {
-                    let center_x = width / 2.0;
-                    let center_y = height / 2.0;
-                    apply_normal_zoom(1.1, center_x, center_y, &viewport_for_zoom, min_zoom, Some((width, height)));
+            "pan_up" => set_w_pressed.set(true),
+            "pan_left" => set_a_pressed.set(true),
+            "pan_down" => set_s_pressed.set(true),
+            "pan_right" => set_d_pressed.set(true),
+            other => {
+                if let Some(view_action) = view_shortcut_action(other) {
+                    ev.prevent_default();
+                    crate::ui_dispatch::run(view_action);
                 }
             }
-            Some("zoom_out") => {
-                ev.prevent_default();
-                // Zoom out at center of canvas
-                if let Some((width, height)) = canvas_dimensions.get_untracked() {
-                    let center_x = width / 2.0;
-                    let center_y = height / 2.0;
-                    apply_normal_zoom(0.9, center_x, center_y, &viewport_for_zoom, min_zoom, Some((width, height)));
-                }
-            }
-            Some("horizontal_scale_increase") => {
-                ev.prevent_default();
-                // Increase horizontal scale at center of canvas
-                if let Some((width, _)) = canvas_dimensions.get_untracked() {
-                    let center_x = width / 2.0;
-                    apply_horizontal_zoom(1.1, center_x, &viewport_for_zoom);
-                }
-            }
-            Some("horizontal_scale_decrease") => {
-                ev.prevent_default();
-                // Decrease horizontal scale at center of canvas
-                if let Some((width, _)) = canvas_dimensions.get_untracked() {
-                    let center_x = width / 2.0;
-                    apply_horizontal_zoom(0.9, center_x, &viewport_for_zoom);
-                }
-            }
-            Some("reset_view") => {
-                ev.prevent_default();
-                // Reset viewport to default zoom and pan
-                viewport_for_zoom.set_zoom_level.set(1.0);
-                viewport_for_zoom.set_pan_offset_x.set(0.0);
-                viewport_for_zoom.set_pan_offset_y.set(0.0);
-                if let Some((_, set_zoom_level_x)) = viewport_for_zoom.zoom_level_x {
-                    set_zoom_level_x.set(1.0);
-                }
-            }
-            _ => {}
         }
     });
 
@@ -400,7 +439,8 @@ pub fn setup_keyboard_listeners(
             ev.ctrl_key(),
             ev.shift_key(),
             ev.alt_key(),
-            ev.meta_key()
+            ev.meta_key(),
+            scope,
         );
 
         match action {

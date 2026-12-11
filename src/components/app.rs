@@ -16,6 +16,13 @@ use crate::sync::{self, SyncEnvelope, SyncKind};
 use crate::train_journey::TrainJourney;
 use crate::tauri_bridge::ConflictDetector;
 use railgraph_core::ops::{ObjectId, Op, ViewOp};
+use railgraph_core::models::ShortcutScope;
+use railgraph_core::ui_actions::{
+    day_filter_name, parse_day, push_activity, ActionScope, ActivityEntry, TabRef, UiAction,
+    UiState, AGENT_HIGHLIGHT_MS, INFRASTRUCTURE_TAB_ID, UI_STATE_DEBOUNCE_MS,
+};
+use crate::presence::{parse_ids, Highlights, PresenceSignals};
+use crate::ui_dispatch;
 use leptos::{
     component, create_effect, create_signal, event_target_value, provide_context, spawn_local,
     store_value, view, Callback, IntoView, Show, Signal, SignalGet, SignalGetUntracked, SignalSet,
@@ -173,6 +180,313 @@ fn handle_sync_event(
     }
 }
 
+/// The window's tab strip and active tab.
+#[derive(Clone, Copy)]
+struct TabControl {
+    window_tabs: leptos::ReadSignal<Vec<String>>,
+    set_window_tabs: WriteSignal<Vec<String>>,
+    active_tab: leptos::ReadSignal<AppTab>,
+    set_active_tab: WriteSignal<AppTab>,
+    views: leptos::ReadSignal<Vec<GraphView>>,
+}
+
+impl TabControl {
+    fn is_active(self, tab_id: &str) -> bool {
+        match self.active_tab.get_untracked() {
+            AppTab::Infrastructure => tab_id == INFRASTRUCTURE_TAB_ID,
+            AppTab::GraphView(id) => tab_id == id.to_string(),
+        }
+    }
+
+    /// Show a tab, adding it to the strip when missing. Views that no
+    /// longer exist are skipped.
+    fn switch(self, tab_id: &str) {
+        let exists = tab_id == INFRASTRUCTURE_TAB_ID
+            || Uuid::parse_str(tab_id).is_ok_and(|id| self.views.with_untracked(|views| views.iter().any(|v| v.id == id)));
+        if !exists {
+            leptos::logging::warn!("No view {tab_id}");
+            return;
+        }
+        self.set_window_tabs.update(|tabs| {
+            if !tabs.iter().any(|t| t == tab_id) {
+                tabs.push(tab_id.to_string());
+            }
+        });
+        restore_active_tab(tab_id, &self.views.get_untracked(), self.set_active_tab);
+    }
+
+    /// Close a tab; when it was active, the first remaining tab shows.
+    fn close(self, tab_id: &str) {
+        let was_active = self.is_active(tab_id);
+        self.set_window_tabs.update(|tabs| tabs.retain(|t| t != tab_id));
+        if !was_active {
+            return;
+        }
+        match self.window_tabs.get_untracked().first() {
+            Some(first_tab) => restore_active_tab(first_tab, &self.views.get_untracked(), self.set_active_tab),
+            None => self.set_active_tab.set(AppTab::Infrastructure),
+        }
+    }
+
+    /// Put the listed tabs first, in their order; the others follow.
+    fn reorder(self, order: &[String]) {
+        self.set_window_tabs.update(|tabs| {
+            let mut reordered: Vec<String> = order.iter().filter(|t| tabs.contains(t)).cloned().collect();
+            reordered.extend(tabs.iter().filter(|t| !order.contains(t)).cloned());
+            *tabs = reordered;
+        });
+    }
+
+    /// Move a tab to another main window, or into a new one.
+    fn move_to_window(self, tab_id: &str, target: Option<&str>) {
+        let my_label = crate::tauri_bridge::get_current_window_label().unwrap_or_default();
+        match target {
+            Some(target) if target == my_label => {}
+            Some(target) => {
+                sync::broadcast_tab_drop(&my_label, tab_id, target, usize::MAX);
+                self.close(tab_id);
+            }
+            None => {
+                if self.window_tabs.get_untracked().len() < 2 {
+                    leptos::logging::warn!("A window keeps its last tab");
+                    return;
+                }
+                self.close(tab_id);
+                let tab_id = tab_id.to_string();
+                spawn_local(async move {
+                    if let Err(e) = crate::tauri_bridge::create_main_window(Some(&tab_id), None, None).await {
+                        leptos::logging::error!("Failed to open the tab in a new window: {e}");
+                    }
+                });
+            }
+        }
+    }
+
+    /// The first graph view to show: one of this window's tabs, else the
+    /// project's first view.
+    fn first_view_tab(self) -> Option<String> {
+        let views = self.views.get_untracked();
+        let in_window = self
+            .window_tabs
+            .get_untracked()
+            .into_iter()
+            .find(|tab| Uuid::parse_str(tab).is_ok_and(|id| views.iter().any(|v| v.id == id)));
+        in_window.or_else(|| views.first().map(|view| view.id.to_string()))
+    }
+}
+
+/// The tab order after dropping the dragged view's tab on another view's
+/// tab, as tab refs. `None` when nothing moves.
+fn dragged_tab_order(tabs: &[String], dragged: Uuid, target: Uuid) -> Option<Vec<TabRef>> {
+    if dragged == target {
+        return None;
+    }
+    let from = tabs.iter().position(|t| *t == dragged.to_string())?;
+    let to = tabs.iter().position(|t| *t == target.to_string())?;
+    let mut order = tabs.to_vec();
+    let item = order.remove(from);
+    order.insert(to, item);
+    Some(order.iter().filter_map(|tab| TabRef::from_tab_id(tab)).collect())
+}
+
+/// What the window-level action handler changes.
+#[derive(Clone, Copy)]
+struct WindowUi {
+    tabs: TabControl,
+    sidebar_visible: leptos::ReadSignal<bool>,
+    set_sidebar_visible: WriteSignal<bool>,
+    set_selected_day: WriteSignal<Option<chrono::Weekday>>,
+    set_show_project_manager: WriteSignal<bool>,
+}
+
+fn tab_ref(tab: &AppTab) -> TabRef {
+    match tab {
+        AppTab::Infrastructure => TabRef::Infrastructure,
+        AppTab::GraphView(id) => TabRef::View { view: ObjectId::View(*id) },
+    }
+}
+
+/// The shortcut scope of the active tab.
+fn shortcut_scope(tab: &AppTab) -> ShortcutScope {
+    match tab {
+        AppTab::Infrastructure => ShortcutScope::Infrastructure,
+        AppTab::GraphView(_) => ShortcutScope::GraphView,
+    }
+}
+
+/// Show the tab and sidebar `action` needs. Returns whether anything changed,
+/// in which case the action runs again once they have mounted.
+fn prepare_for(action: &UiAction, ui: WindowUi) -> bool {
+    let mut changed = false;
+    if action.needs_sidebar() && !ui.sidebar_visible.get_untracked() {
+        ui.set_sidebar_visible.set(true);
+        changed = true;
+    }
+    let on_infrastructure = ui.tabs.active_tab.get_untracked() == AppTab::Infrastructure;
+    match action.scope() {
+        ActionScope::Infrastructure if !on_infrastructure => {
+            ui.tabs.switch(INFRASTRUCTURE_TAB_ID);
+            changed = true;
+        }
+        ActionScope::Graph if on_infrastructure => match ui.tabs.first_view_tab() {
+            Some(view_tab) => {
+                ui.tabs.switch(&view_tab);
+                changed = true;
+            }
+            None => leptos::logging::warn!("{} needs a graph view", action.name()),
+        },
+        _ => {}
+    }
+    changed
+}
+
+/// Run the actions the window itself owns: tabs, day filter, sidebar and
+/// the Project Manager. Actions for a tab or panel that isn't showing run
+/// again once it shows.
+fn handle_window_action(action: &UiAction, ui: WindowUi) {
+    if prepare_for(action, ui) {
+        ui_dispatch::run_later(action.clone());
+        return;
+    }
+    match action {
+        UiAction::SwitchTab { tab } | UiAction::AddTab { tab } => {
+            if let Some(tab_id) = tab.tab_id() {
+                ui.tabs.switch(&tab_id);
+            }
+        }
+        UiAction::CloseTab { tab } => {
+            if let Some(tab_id) = tab.tab_id() {
+                ui.tabs.close(&tab_id);
+            }
+        }
+        UiAction::ReorderTabs { tabs } => {
+            let order: Vec<String> = tabs.iter().filter_map(TabRef::tab_id).collect();
+            ui.tabs.reorder(&order);
+        }
+        UiAction::MoveTabToWindow { tab, window } => {
+            if let Some(tab_id) = tab.tab_id() {
+                ui.tabs.move_to_window(&tab_id, window.as_deref());
+            }
+        }
+        UiAction::SetDayFilter { day } => {
+            ui.set_selected_day.set(day.as_deref().and_then(|day| parse_day(day).ok()));
+        }
+        UiAction::ToggleSidebar => ui.set_sidebar_visible.update(|visible| *visible = !*visible),
+        UiAction::OpenProjectManager => ui.set_show_project_manager.set(true),
+        _ => {}
+    }
+}
+
+/// The agent's activity as this window shows it.
+#[derive(Clone, Copy)]
+struct AgentActivity {
+    activity: WriteSignal<Vec<ActivityEntry>>,
+    highlight_ids: leptos::RwSignal<Vec<ObjectId>>,
+    /// Counts highlight changes, so an old timer leaves a newer highlight.
+    highlight_serial: leptos::StoredValue<u64>,
+    follow_agent: leptos::RwSignal<bool>,
+}
+
+impl AgentActivity {
+    /// Show a new entry: log it, highlight what it touched for
+    /// `AGENT_HIGHLIGHT_MS`, and pan to it when following the agent.
+    fn show(self, entry: ActivityEntry) {
+        let ids = parse_ids(&entry.touched);
+        if !ids.is_empty() {
+            self.highlight(ids);
+        }
+        if self.follow_agent.get_untracked() {
+            if let Some(object) = entry.follow_target() {
+                ui_dispatch::run_later(UiAction::CenterOn { object });
+            }
+        }
+        self.activity.update(|log| push_activity(log, entry));
+    }
+
+    fn highlight(self, ids: Vec<ObjectId>) {
+        self.highlight_serial.update_value(|serial| *serial += 1);
+        let serial = self.highlight_serial.get_value();
+        self.highlight_ids.set(ids);
+        let clear = move || {
+            if self.highlight_serial.try_get_value() == Some(serial) {
+                self.highlight_ids.set(Vec::new());
+            }
+        };
+        leptos::set_timeout(clear, std::time::Duration::from_millis(AGENT_HIGHLIGHT_MS));
+    }
+
+    /// Put the backend's log before entries that arrived while it loaded.
+    fn load(self, loaded: Vec<ActivityEntry>) {
+        self.activity.update(|log| {
+            let last_loaded = loaded.last().map_or(0, |entry| entry.seq);
+            let arrived: Vec<ActivityEntry> = log.drain(..).filter(|entry| entry.seq > last_loaded).collect();
+            *log = loaded;
+            for entry in arrived {
+                push_activity(log, entry);
+            }
+        });
+    }
+}
+
+/// Load the agent's activity log and follow new entries.
+fn listen_for_agent_activity(agent: AgentActivity) {
+    spawn_local(async move {
+        if let Err(e) = crate::tauri_bridge::listen_agent_activity(move |entry| agent.show(entry)).await {
+            leptos::logging::error!("Failed to listen for agent activity: {e}");
+        }
+        match crate::tauri_bridge::agent_activity().await {
+            Ok(loaded) => agent.load(loaded),
+            Err(e) => leptos::logging::error!("Failed to load agent activity: {e}"),
+        }
+    });
+}
+
+/// Run the view actions the agent sends to this window.
+fn listen_for_agent_actions(window_label: String) {
+    spawn_local(async move {
+        let listening = crate::tauri_bridge::listen_agent_ui_actions(move |envelope| {
+            if envelope.window == window_label {
+                ui_dispatch::run(envelope.action);
+            }
+        })
+        .await;
+        if let Err(e) = listening {
+            leptos::logging::error!("Failed to listen for agent actions: {e}");
+        }
+    });
+}
+
+/// Report the window's UI state to the backend at most every
+/// `UI_STATE_DEBOUNCE_MS`, and track focus.
+fn report_ui_state(ui_state: leptos::RwSignal<UiState>) {
+    let report = store_value(leptos::leptos_dom::helpers::debounce(
+        std::time::Duration::from_millis(UI_STATE_DEBOUNCE_MS),
+        move |()| {
+            let Some(state) = ui_state.try_get_untracked() else { return };
+            spawn_local(async move {
+                if let Err(e) = crate::tauri_bridge::report_ui_state(&state).await {
+                    leptos::logging::warn!("Failed to report UI state: {e}");
+                }
+            });
+        },
+    ));
+    create_effect(move |_| {
+        ui_state.track();
+        report.update_value(|report| report(()));
+    });
+    let focused = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.has_focus().ok())
+        .unwrap_or(false);
+    ui_dispatch::update_state(|state| state.focused = focused);
+    leptos::leptos_dom::helpers::window_event_listener(leptos::ev::focus, |_| {
+        ui_dispatch::update_state(|state| state.focused = true);
+    });
+    leptos::leptos_dom::helpers::window_event_listener(leptos::ev::blur, |_| {
+        ui_dispatch::update_state(|state| state.focused = false);
+    });
+}
+
 async fn save_metadata_snapshot(
     window_id: String,
     tabs: Vec<String>,
@@ -234,6 +548,8 @@ pub fn App(
     let (user_settings, set_user_settings) = create_signal(crate::models::UserSettings::default());
 
     let (is_capturing_shortcut, set_is_capturing_shortcut) = create_signal(false);
+
+    let ui_state = ui_dispatch::install(set_user_settings);
 
     let (manual_open_changelog, set_manual_open_changelog) = create_signal(false);
 
@@ -334,6 +650,29 @@ pub fn App(
     } = project_signals;
 
     let remote_layouts = store_value(HashMap::<String, crate::models::WindowLayout>::new());
+
+    // The agent's activity, highlights of what it touched, Follow agent
+    let (activity, set_activity) = create_signal(Vec::<ActivityEntry>::new());
+    let follow_agent = leptos::create_rw_signal(false);
+    let highlight_ids = leptos::create_rw_signal(Vec::<ObjectId>::new());
+    let highlights: Signal<Highlights> = leptos::create_memo(move |_| {
+        highlight_ids.with(|ids| {
+            if ids.is_empty() {
+                return Highlights::default();
+            }
+            generations.with(|generations| graph.with(|graph| Highlights::resolve(ids, generations, graph)))
+        })
+    })
+    .into();
+    provide_context(PresenceSignals { activity, follow_agent });
+    listen_for_agent_activity(AgentActivity {
+        activity: set_activity,
+        highlight_ids,
+        highlight_serial: store_value(0),
+        follow_agent,
+    });
+    listen_for_agent_actions(window_label.clone());
+    report_ui_state(ui_state);
 
     // Broadcast window-closing when this window is about to close
     let close_label = window_label.clone();
@@ -487,25 +826,37 @@ pub fn App(
         });
     });
 
-    let on_close_tab = move |tab_id: String| {
-        let is_active = match active_tab.get() {
-            AppTab::Infrastructure => tab_id == "infrastructure",
-            AppTab::GraphView(id) => tab_id == id.to_string(),
-        };
-
-        set_window_tabs.update(|tabs| {
-            tabs.retain(|t| *t != tab_id);
-        });
-
-        if is_active {
-            let remaining_tabs = window_tabs.get();
-            if let Some(first_tab) = remaining_tabs.first() {
-                restore_active_tab(first_tab, &views.get(), set_active_tab);
-            } else {
-                set_active_tab.set(AppTab::Infrastructure);
-            }
-        }
+    let tab_control = TabControl {
+        window_tabs,
+        set_window_tabs,
+        active_tab,
+        set_active_tab,
+        views,
     };
+    let window_ui = WindowUi {
+        tabs: tab_control,
+        sidebar_visible,
+        set_sidebar_visible,
+        set_selected_day,
+        set_show_project_manager,
+    };
+    ui_dispatch::subscribe(move |action| handle_window_action(action, window_ui));
+
+    // What this window shows, for the agent
+    create_effect(move |_| {
+        let active = tab_ref(&active_tab.get());
+        let tab_refs: Vec<TabRef> = window_tabs.with(|tabs| tabs.iter().filter_map(|tab| TabRef::from_tab_id(tab)).collect());
+        let sidebar = sidebar_visible.get();
+        let day_filter = selected_day.get().map(day_filter_name);
+        let follow = follow_agent.get();
+        ui_dispatch::update_state(|state| {
+            state.active_tab = Some(active);
+            state.tabs = tab_refs;
+            state.sidebar_visible = sidebar;
+            state.day_filter = day_filter;
+            state.follow_agent = follow;
+        });
+    });
 
     let (editing_view_id, set_editing_view_id) = create_signal(None::<Uuid>);
     let (edit_name_value, set_edit_name_value) = create_signal(String::new());
@@ -532,11 +883,7 @@ pub fn App(
     provide_context((user_settings, set_user_settings));
     provide_context((is_capturing_shortcut, set_is_capturing_shortcut));
 
-    crate::components::tab_shortcuts::setup_tab_switching(
-        is_capturing_shortcut,
-        views,
-        set_active_tab,
-    );
+    crate::components::tab_shortcuts::setup_tab_switching(is_capturing_shortcut, views);
 
     // Listen for sync events from other windows
     let sync_my_label = window_label.clone();
@@ -572,14 +919,9 @@ pub fn App(
             return;
         }
 
-        // New window: Cmd+Shift+N (Mac) or Ctrl+Shift+N
-        if ev.shift_key() && (ev.meta_key() || ev.ctrl_key()) && ev.code() == "KeyN" {
+        if crate::models::is_new_window_shortcut(&crate::models::keyboard_shortcut_from_event(&ev)) {
             ev.prevent_default();
-            spawn_local(async {
-                if let Err(e) = crate::tauri_bridge::create_main_window(None, None, None).await {
-                    leptos::logging::error!("Failed to create new window: {e}");
-                }
-            });
+            ui_dispatch::run(UiAction::NewWindow);
             return;
         }
 
@@ -590,6 +932,7 @@ pub fn App(
             ev.shift_key(),
             ev.alt_key(),
             ev.meta_key(),
+            shortcut_scope(&active_tab.get_untracked()),
         );
 
         match action {
@@ -658,7 +1001,7 @@ pub fn App(
                                     <div class="tab-button-container tab-pinned">
                                         <button
                                             class=move || if active_tab.get() == AppTab::Infrastructure { "tab-button tab-button-pinned active" } else { "tab-button tab-button-pinned" }
-                                            on:click=move |_| set_active_tab.set(AppTab::Infrastructure)
+                                            on:click=move |_| ui_dispatch::run(UiAction::SwitchTab { tab: TabRef::Infrastructure })
                                             title="Infrastructure"
                                         >
                                             <i class="fa-solid fa-diagram-project"></i>
@@ -667,7 +1010,7 @@ pub fn App(
                                             class="tab-close-button"
                                             on:click=move |e| {
                                                 e.stop_propagation();
-                                                on_close_tab("infrastructure".to_string());
+                                                ui_dispatch::run(UiAction::CloseTab { tab: TabRef::Infrastructure });
                                             }
                                             title="Close tab"
                                         >
@@ -735,7 +1078,7 @@ pub fn App(
                                                         }
                                                         draggable="true"
                                                         on:click=move |_| {
-                                                            set_active_tab.set(AppTab::GraphView(view_id));
+                                                            ui_dispatch::run(UiAction::SwitchTab { tab: TabRef::View { view: ObjectId::View(view_id) } });
                                                         }
                                                         on:dragstart=move |ev| {
                                                             set_dragged_view_id.set(Some(view_id));
@@ -766,17 +1109,8 @@ pub fn App(
                                                             set_drag_was_dropped.set(true);
 
                                                             if let Some(dragged_id) = dragged_view_id.get() {
-                                                                if dragged_id != view_id {
-                                                                    set_window_tabs.update(|tabs| {
-                                                                        let dragged_str = dragged_id.to_string();
-                                                                        let target_str = view_id.to_string();
-                                                                        let dragged_idx = tabs.iter().position(|t| *t == dragged_str);
-                                                                        let target_idx = tabs.iter().position(|t| *t == target_str);
-                                                                        if let (Some(from), Some(to)) = (dragged_idx, target_idx) {
-                                                                            let item = tabs.remove(from);
-                                                                            tabs.insert(to, item);
-                                                                        }
-                                                                    });
+                                                                if let Some(order) = dragged_tab_order(&window_tabs.get_untracked(), dragged_id, view_id) {
+                                                                    ui_dispatch::run(UiAction::ReorderTabs { tabs: order });
                                                                 }
                                                             }
 
@@ -805,7 +1139,7 @@ pub fn App(
                                                                 spawn_local(async move {
                                                                     gloo_timers::future::TimeoutFuture::new(300).await;
                                                                     if !drag_was_dropped.get_untracked() && window_tabs.get_untracked().len() > 1 {
-                                                                        on_close_tab(tid.clone());
+                                                                        tab_control.close(&tid);
                                                                         if let Err(e) = crate::tauri_bridge::create_main_window(Some(&tid), None, Some(&drop_bounds)).await {
                                                                             leptos::logging::error!("Failed to create tear-off window: {e}");
                                                                         }
@@ -832,7 +1166,9 @@ pub fn App(
                                             class="tab-close-button"
                                             on:click=move |e| {
                                                 e.stop_propagation();
-                                                on_close_tab(tab_id_for_close.clone());
+                                                if let Some(tab) = TabRef::from_tab_id(&tab_id_for_close) {
+                                                    ui_dispatch::run(UiAction::CloseTab { tab });
+                                                }
                                             }
                                             title="Close tab"
                                         >
@@ -859,13 +1195,8 @@ pub fn App(
                                 class="tab-add-select"
                                 on:change=move |ev| {
                                     let val = event_target_value(&ev);
-                                    if !val.is_empty() {
-                                        set_window_tabs.update(|tabs| {
-                                            if !tabs.contains(&val) {
-                                                tabs.push(val.clone());
-                                            }
-                                        });
-                                        restore_active_tab(&val, &views.get_untracked(), set_active_tab);
+                                    if let Some(tab) = TabRef::from_tab_id(&val) {
+                                        ui_dispatch::run(UiAction::AddTab { tab });
                                         if let Some(target) = ev.target() {
                                             use wasm_bindgen::JsCast;
                                             if let Ok(sel) = target.dyn_into::<web_sys::HtmlSelectElement>() {
@@ -892,7 +1223,7 @@ pub fn App(
                     <div class="app-header-actions">
                         <Button
                             class="button-icon-only"
-                            on_click=leptos::Callback::new(move |_| set_sidebar_visible.update(|v| *v = !*v))
+                            on_click=leptos::Callback::new(move |_| ui_dispatch::run(UiAction::ToggleSidebar))
                             active=Signal::derive(move || sidebar_visible.get())
                             title="Toggle sidebar"
                         >
@@ -925,10 +1256,8 @@ pub fn App(
                             on_viewport_change=Callback::new(move |viewport_state: ViewportState| {
                                 set_infrastructure_viewport.set(viewport_state);
                             })
-                            on_open_project_manager=Callback::new(move |()| {
-                                set_show_project_manager.set(true);
-                            })
                             sidebar_visible=sidebar_visible
+                            highlights=highlights
                         />
                     }.into_view(),
                     AppTab::GraphView(view_id) => {
@@ -953,10 +1282,9 @@ pub fn App(
                                     on_open_changelog=Callback::new(move |()| {
                                         set_manual_open_changelog.set(true);
                                     })
-                                    on_open_project_manager=Callback::new(move |()| {
-                                        set_show_project_manager.set(true);
-                                    })
                                     sidebar_visible=sidebar_visible
+                                    generations=generations
+                                    highlights=highlights
                                 />
                             }.into_view()
                         } else {

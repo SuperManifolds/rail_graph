@@ -18,9 +18,22 @@ use crate::time::time_to_fraction;
 use super::{station_labels, time_labels, conflict_indicators, train_positions, train_journeys, time_scrubber, graph_content};
 use super::types::{GraphDimensions, ViewportState, ConflictDisplayState, HoverState};
 use crate::theme::{Theme, use_theme};
+use crate::presence::Highlights;
+use crate::models::ShortcutScope;
+use railgraph_core::ops::{IdGenerations, ObjectId};
+use railgraph_core::ui_actions::UiAction;
 
 // Layout constants for the graph canvas
 pub const LEFT_MARGIN: f64 = 120.0;
+/// Bounds of the station label column when resized.
+const MIN_STATION_LABEL_WIDTH: f64 = 60.0;
+const MAX_STATION_LABEL_WIDTH: f64 = 500.0;
+/// Agent highlights: station rows and sections as bands of this height in
+/// screen pixels, journeys of touched lines with a glow.
+const AGENT_HIGHLIGHT_BAND_PX: f64 = 8.0;
+const AGENT_HIGHLIGHT_FILL: &str = "rgba(255, 193, 7, 0.3)";
+const AGENT_HIGHLIGHT_GLOW: &str = "rgba(255, 193, 7, 0.9)";
+const AGENT_HIGHLIGHT_GLOW_BLUR: f64 = 12.0;
 pub const TOP_MARGIN: f64 = 60.0;
 pub const RIGHT_PADDING: f64 = 20.0;
 pub const BOTTOM_PADDING: f64 = 20.0;
@@ -65,6 +78,7 @@ fn setup_render_effect(
     station_label_width: ReadSignal<f64>,
     edited_line_ids: ReadSignal<std::collections::HashSet<uuid::Uuid>>,
     theme: ReadSignal<Theme>,
+    highlights: Signal<Highlights>,
 ) {
     let (render_requested, set_render_requested) = create_signal(false);
     let is_disposed = Rc::new(Cell::new(false));
@@ -101,6 +115,7 @@ fn setup_render_effect(
         let _ = station_label_width.get();
         let _ = edited_line_ids.get();
         let _ = theme.get();
+        highlights.track();
 
         if !render_requested.get_untracked() {
             set_render_requested.set(true);
@@ -164,7 +179,9 @@ fn setup_render_effect(
                 let label_width = station_label_width.get_untracked();
                 let current_edited_line_ids = edited_line_ids.get_untracked();
                 let current_theme = theme.get_untracked();
-                render_graph(&canvas, &stations_for_render, &journeys, current, &viewport, &conflict_display, &hover_state, &current_graph, &idx_map, current_spacing_mode, &current_edge_path, label_width, &current_edited_line_ids, current_theme);
+                highlights.with_untracked(|current_highlights| {
+                    render_graph(&canvas, &stations_for_render, &journeys, current, &viewport, &conflict_display, &hover_state, &current_graph, &idx_map, current_spacing_mode, &current_edge_path, label_width, &current_edited_line_ids, current_theme, current_highlights);
+                });
             });
 
             let _ = window.request_animation_frame(callback.as_ref().unchecked_ref());
@@ -267,6 +284,8 @@ pub fn GraphCanvas(
     edited_line_ids: ReadSignal<std::collections::HashSet<uuid::Uuid>>,
     #[prop(optional, into)] sidebar_width: MaybeSignal<f64>,
     #[prop(optional)] on_journey_double_click: Option<leptos::Callback<uuid::Uuid>>,
+    generations: ReadSignal<IdGenerations>,
+    highlights: Signal<Highlights>,
 ) -> impl IntoView {
     // Get user settings from context
     let (user_settings, _) = use_context::<(ReadSignal<UserSettings>, WriteSignal<UserSettings>)>()
@@ -316,11 +335,12 @@ pub fn GraphCanvas(
         set_s_pressed,
         set_d_pressed,
         &viewport,
-        canvas_dimensions,
-        Some(1.0), // Min zoom of 1.0 for time graph
+        ShortcutScope::GraphView,
         user_settings,
         is_capturing_shortcut,
     );
+    // Min zoom of 1.0 for time graph
+    canvas_viewport::setup_view_actions(&viewport, canvas_dimensions, Some(1.0));
 
     // Initialize viewport from saved state - only once on first mount
     let initialized = leptos::store_value(false);
@@ -344,6 +364,20 @@ pub fn GraphCanvas(
 
     // Station label width (for resizable station labels)
     let (station_label_width, set_station_label_width) = create_signal(initial_viewport.station_label_width);
+
+    let rows = StationRows { canvas_ref, graph, display_stations, spacing_mode, station_label_width };
+    crate::ui_dispatch::subscribe(move |action| match action {
+        UiAction::SetStationLabelWidth { width } => {
+            set_station_label_width.set(width.clamp(MIN_STATION_LABEL_WIDTH, MAX_STATION_LABEL_WIDTH));
+        }
+        UiAction::CenterOn { object } => {
+            let target = generations.with_untracked(|generations| rows.row_of(generations, object));
+            if let Some((row_y, canvas_height)) = target {
+                set_pan_offset_y.set(canvas_height / 2.0 - (row_y - TOP_MARGIN) * zoom_level.get_untracked());
+            }
+        }
+        _ => {}
+    });
 
     // WASD continuous panning
     canvas_viewport::setup_wasd_panning(
@@ -463,7 +497,7 @@ pub fn GraphCanvas(
         canvas_ref, train_journeys, visualization_time, graph, &viewport,
         conflicts_memo, show_conflicts, show_line_blocks, spacing_mode,
         hovered_conflict, hovered_journey_id, display_stations, station_idx_map,
-        view_edge_path, station_label_width, edited_line_ids, theme
+        view_edge_path, station_label_width, edited_line_ids, theme, highlights
     );
 
     let handle_mouse_down = move |ev: MouseEvent| {
@@ -510,7 +544,7 @@ pub fn GraphCanvas(
             if is_resizing_station_labels.get() {
                 // Handle resizing station labels
                 let delta_x = x - resize_start_x.get();
-                let new_width = (resize_start_width.get() + delta_x).clamp(60.0, 500.0);
+                let new_width = (resize_start_width.get() + delta_x).clamp(MIN_STATION_LABEL_WIDTH, MAX_STATION_LABEL_WIDTH);
                 set_station_label_width.set(new_width);
             } else if is_panning.get() {
                 canvas_viewport::handle_pan_move(x, y, &viewport);
@@ -723,6 +757,7 @@ fn render_graph(
     station_label_width: f64,
     edited_line_ids: &std::collections::HashSet<uuid::Uuid>,
     theme: Theme,
+    highlights: &Highlights,
 ) {
     let canvas_element: &web_sys::HtmlCanvasElement = canvas;
     let canvas_width = f64::from(canvas_element.width());
@@ -818,6 +853,11 @@ fn render_graph(
         time_to_fraction,
         edited_line_ids,
     );
+
+    if !highlights.is_empty() {
+        let rows = HighlightRows { stations, station_y_positions: &station_y_positions, graph };
+        draw_agent_highlights(&ctx, &zoomed_dimensions, &rows, &journeys_vec, view_edge_path, viewport.zoom_level, highlights);
+    }
 
     // Draw conflicts if enabled
     if conflict_display.show_conflicts {
@@ -956,6 +996,110 @@ fn render_graph(
     );
 
     ctx.restore();
+}
+
+/// Station rows of the graph and the graph they come from.
+struct HighlightRows<'a> {
+    stations: &'a [(petgraph::stable_graph::NodeIndex, crate::models::Node)],
+    station_y_positions: &'a [f64],
+    graph: &'a RailwayGraph,
+}
+
+impl HighlightRows<'_> {
+    /// The y of each row showing `node`.
+    fn rows_of(&self, node: petgraph::stable_graph::NodeIndex) -> impl Iterator<Item = f64> + '_ {
+        self.stations
+            .iter()
+            .zip(self.station_y_positions)
+            .filter(move |((index, _), _)| *index == node)
+            .map(|(_, y)| *y - TOP_MARGIN)
+    }
+}
+
+/// Mark what the agent just touched: bands over touched station rows and
+/// sections, and a glow on the journeys of touched lines. Runs only while
+/// something is highlighted.
+fn draw_agent_highlights(
+    ctx: &CanvasRenderingContext2d,
+    dims: &GraphDimensions,
+    rows: &HighlightRows,
+    journeys: &[&TrainJourney],
+    view_edge_path: &[usize],
+    zoom_level: f64,
+    highlights: &Highlights,
+) {
+    let width = dims.hour_width * 48.0;
+    let band = AGENT_HIGHLIGHT_BAND_PX / zoom_level;
+    ctx.set_fill_style_str(AGENT_HIGHLIGHT_FILL);
+    for node in &highlights.nodes {
+        for y in rows.rows_of(*node) {
+            ctx.fill_rect(0.0, y - band / 2.0, width, band);
+        }
+    }
+    for edge in &highlights.edges {
+        let Some((from, to)) = rows.graph.graph.edge_endpoints(*edge) else { continue };
+        let (Some(from_y), Some(to_y)) = (rows.rows_of(from).next(), rows.rows_of(to).next()) else { continue };
+        ctx.fill_rect(0.0, from_y.min(to_y), width, (from_y - to_y).abs().max(band));
+    }
+    if highlights.lines.is_empty() {
+        return;
+    }
+    let touched: Vec<&TrainJourney> = journeys
+        .iter()
+        .filter(|journey| highlights.lines.contains(&journey.line_id))
+        .copied()
+        .collect();
+    ctx.save();
+    ctx.set_shadow_color(AGENT_HIGHLIGHT_GLOW);
+    ctx.set_shadow_blur(AGENT_HIGHLIGHT_GLOW_BLUR);
+    train_journeys::draw_train_journeys(
+        ctx,
+        dims,
+        rows.stations,
+        rows.station_y_positions,
+        &touched,
+        view_edge_path,
+        zoom_level,
+        time_to_fraction,
+        &std::collections::HashSet::new(),
+    );
+    ctx.restore();
+}
+
+/// Where a node or section sits in this graph view, for centring on it.
+#[derive(Clone, Copy)]
+struct StationRows {
+    canvas_ref: leptos::NodeRef<leptos::html::Canvas>,
+    graph: ReadSignal<RailwayGraph>,
+    display_stations: Signal<Vec<(petgraph::stable_graph::NodeIndex, crate::models::Node)>>,
+    spacing_mode: Signal<crate::models::SpacingMode>,
+    station_label_width: ReadSignal<f64>,
+}
+
+impl StationRows {
+    /// The y (with the top margin) of the row of a node, or the middle of a
+    /// section's rows, and the canvas height. `None` when the view does not
+    /// show it.
+    fn row_of(self, generations: &IdGenerations, object: &ObjectId) -> Option<(f64, f64)> {
+        let canvas = self.canvas_ref.get_untracked()?;
+        let canvas: &web_sys::HtmlCanvasElement = &canvas;
+        let canvas_height = f64::from(canvas.height());
+        let dims = GraphDimensions::new(f64::from(canvas.width()), canvas_height, self.station_label_width.get_untracked());
+        let graph = self.graph.get_untracked();
+        let stations = self.display_stations.get_untracked();
+        let positions = graph.calculate_station_positions(&stations, self.spacing_mode.get_untracked(), dims.graph_height, dims.top_margin);
+        let row = |node| stations.iter().position(|(index, _)| *index == node).and_then(|i| positions.get(i).copied());
+        let y = match object {
+            ObjectId::Node(..) => row(generations.resolve_node(&graph, object).ok()?)?,
+            ObjectId::Edge(..) => {
+                let edge = generations.resolve_edge(&graph, object).ok()?;
+                let (from, to) = graph.graph.edge_endpoints(edge)?;
+                (row(from)? + row(to)?) / 2.0
+            }
+            _ => return None,
+        };
+        Some((y, canvas_height))
+    }
 }
 
 fn clear_canvas(ctx: &CanvasRenderingContext2d, width: f64, height: f64) {

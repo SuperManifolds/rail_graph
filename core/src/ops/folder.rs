@@ -57,6 +57,33 @@ pub enum FolderOp {
     },
 }
 
+impl FolderOp {
+    /// Every variant name, in declaration order. [`Self::name`] matches
+    /// exhaustively, and the agent API's parity test checks this list
+    /// against the schema.
+    pub const VARIANTS: &'static [&'static str] = &[
+        "CreateFolder",
+        "EditFolder",
+        "DeleteFolder",
+        "SetFolderCollapsed",
+        "MoveItem",
+        "ReorderItem",
+    ];
+
+    /// The variant name, as in the `op` tag.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::CreateFolder { .. } => "CreateFolder",
+            Self::EditFolder { .. } => "EditFolder",
+            Self::DeleteFolder { .. } => "DeleteFolder",
+            Self::SetFolderCollapsed { .. } => "SetFolderCollapsed",
+            Self::MoveItem { .. } => "MoveItem",
+            Self::ReorderItem { .. } => "ReorderItem",
+        }
+    }
+}
+
 fn folder_id(project: &Project, id: &ObjectId) -> Result<Uuid, OpError> {
     let ObjectId::Folder(uuid) = id else {
         return Err(OpError::InvalidArgument(format!("{id} is not a folder id")));

@@ -34,6 +34,44 @@ pub enum ProjectOp {
     RestoreFromTrash { entry: String },
 }
 
+impl ProjectOp {
+    /// Every variant name, in declaration order. [`Self::name`] matches
+    /// exhaustively, and the agent API's parity test checks this list
+    /// against the schema.
+    pub const VARIANTS: &'static [&'static str] = &[
+        "New",
+        "Load",
+        "SaveAs",
+        "Duplicate",
+        "ImportProjectFile",
+        "ExportProjectFile",
+        "DeleteProject",
+        "RestoreFromTrash",
+    ];
+
+    /// Whether the op opens another project in place of the open one;
+    /// the others work on saved files only.
+    #[must_use]
+    pub fn replaces_open_project(&self) -> bool {
+        matches!(self, Self::New { .. } | Self::Load { .. } | Self::SaveAs { .. })
+    }
+
+    /// The variant name, as in the `op` tag.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::New { .. } => "New",
+            Self::Load { .. } => "Load",
+            Self::SaveAs { .. } => "SaveAs",
+            Self::Duplicate { .. } => "Duplicate",
+            Self::ImportProjectFile { .. } => "ImportProjectFile",
+            Self::ExportProjectFile { .. } => "ExportProjectFile",
+            Self::DeleteProject { .. } => "DeleteProject",
+            Self::RestoreFromTrash { .. } => "RestoreFromTrash",
+        }
+    }
+}
+
 fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }

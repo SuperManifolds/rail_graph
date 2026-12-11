@@ -1,6 +1,7 @@
 use crate::components::button::Button;
 use crate::components::native_window::NativeWindow;
 use leptos::{component, create_signal, view, IntoView, Signal, SignalGet, SignalSet};
+use railgraph_core::ui_actions::UiAction;
 
 #[component]
 pub fn Settings(
@@ -8,11 +9,16 @@ pub fn Settings(
 ) -> impl IntoView {
     let (is_open, set_is_open) = create_signal(false);
     let _ = on_open_changelog;
+    crate::ui_dispatch::subscribe(move |action| {
+        if matches!(action, UiAction::OpenSettings) {
+            set_is_open.set(true);
+        }
+    });
 
     view! {
         <Button
             class="import-button"
-            on_click=leptos::Callback::new(move |_| set_is_open.set(true))
+            on_click=leptos::Callback::new(move |_| crate::ui_dispatch::run(UiAction::OpenSettings))
             shortcut_id="open_settings"
             title="Project Settings"
         >

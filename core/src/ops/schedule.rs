@@ -124,6 +124,31 @@ pub enum ScheduleOp {
     },
 }
 
+impl ScheduleOp {
+    /// Every variant name, in declaration order. [`Self::name`] matches
+    /// exhaustively, and the agent API's parity test checks this list
+    /// against the schema.
+    pub const VARIANTS: &'static [&'static str] = &[
+        "SetScheduleMode",
+        "SetAutoSchedule",
+        "AddManualDeparture",
+        "UpdateManualDeparture",
+        "RemoveManualDeparture",
+    ];
+
+    /// The variant name, as in the `op` tag.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::SetScheduleMode { .. } => "SetScheduleMode",
+            Self::SetAutoSchedule { .. } => "SetAutoSchedule",
+            Self::AddManualDeparture { .. } => "AddManualDeparture",
+            Self::UpdateManualDeparture { .. } => "UpdateManualDeparture",
+            Self::RemoveManualDeparture { .. } => "RemoveManualDeparture",
+        }
+    }
+}
+
 /// Parse English day names (`monday`, `Mon`, ...) into a day set.
 ///
 /// # Errors

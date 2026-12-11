@@ -42,6 +42,35 @@ pub enum SettingsOp {
     StartManualSort,
 }
 
+impl SettingsOp {
+    /// Every variant name, in declaration order. [`Self::name`] matches
+    /// exhaustively, and the agent API's parity test checks this list
+    /// against the schema.
+    pub const VARIANTS: &'static [&'static str] = &[
+        "SetTrackHandedness",
+        "SetLineSortMode",
+        "SetDefaultNodeDistance",
+        "SetMinimumSeparation",
+        "SetStationMargin",
+        "SetIgnoreSameDirectionPlatformConflicts",
+        "StartManualSort",
+    ];
+
+    /// The variant name, as in the `op` tag.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::SetTrackHandedness { .. } => "SetTrackHandedness",
+            Self::SetLineSortMode { .. } => "SetLineSortMode",
+            Self::SetDefaultNodeDistance { .. } => "SetDefaultNodeDistance",
+            Self::SetMinimumSeparation { .. } => "SetMinimumSeparation",
+            Self::SetStationMargin { .. } => "SetStationMargin",
+            Self::SetIgnoreSameDirectionPlatformConflicts { .. } => "SetIgnoreSameDirectionPlatformConflicts",
+            Self::StartManualSort => "StartManualSort",
+        }
+    }
+}
+
 fn non_negative_duration(seconds: i64, name: &str) -> Result<Duration, OpError> {
     if seconds < 0 {
         return Err(OpError::InvalidArgument(format!(

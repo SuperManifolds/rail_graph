@@ -8,8 +8,14 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use web_sys::MouseEvent;
 use railgraph_core::ops::{LineOp, ObjectId, Op};
+use railgraph_core::ui_actions::UiAction;
+use crate::components::agent_presence::AgentPresence;
 
 type ViewFn = Box<dyn Fn() -> Fragment>;
+
+/// Bounds of the sidebar width when resized, in pixels.
+pub const MIN_SIDEBAR_WIDTH: f64 = 200.0;
+pub const MAX_SIDEBAR_WIDTH: f64 = 600.0;
 
 /// Tab a new line's editor opens on.
 const NEW_LINE_EDITOR_TAB: &str = "general";
@@ -46,27 +52,21 @@ pub fn Sidebar(
     #[prop(default = None)]
     on_open_changelog: Option<leptos::Callback<()>>,
     #[prop(default = None)]
-    on_open_project_manager: Option<leptos::Callback<()>>,
-    #[prop(default = None)]
     header_children: Option<ViewFn>,
     #[prop(default = None)]
     footer_children: Option<ViewFn>,
-    #[prop(default = None)]
-    open_editor_request: Option<ReadSignal<Option<(uuid::Uuid, String)>>>,
 ) -> impl IntoView {
     // Resize state
     let (is_resizing_sidebar, set_is_resizing_sidebar) = create_signal(false);
     let (resize_start_x, set_resize_start_x) = create_signal(0.0);
 
-    // Requests to open a line editor: from the caller, or for a line just created here
+    // Requests to open a line editor: from view actions, or for a line just created here
     let (editor_request, set_editor_request) = create_signal(None::<(uuid::Uuid, String)>);
-    if let Some(external_request) = open_editor_request {
-        create_effect(move |_| {
-            if let Some(request) = external_request.get() {
-                set_editor_request.set(Some(request));
-            }
-        });
-    }
+    crate::ui_dispatch::subscribe(move |action| {
+        if let UiAction::OpenLineEditor { line: ObjectId::Line(line), tab } = action {
+            set_editor_request.set(Some((*line, tab.id().to_string())));
+        }
+    });
     let (resize_start_width, set_resize_start_width) = create_signal(0.0);
     let (is_hovering_resize_edge, set_is_hovering_resize_edge) = create_signal(false);
 
@@ -106,7 +106,7 @@ pub fn Sidebar(
             let mousemove_closure = Closure::wrap(Box::new(move |ev: MouseEvent| {
                 let client_x = f64::from(ev.client_x());
                 let delta_x = resize_start_x.get_untracked() - client_x;
-                let new_width = (resize_start_width.get_untracked() + delta_x).clamp(200.0, 600.0);
+                let new_width = (resize_start_width.get_untracked() + delta_x).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
                 set_sidebar_width.set(new_width);
             }) as Box<dyn FnMut(_)>);
 
@@ -176,11 +176,7 @@ pub fn Sidebar(
             <div class="sidebar-footer">
                 <Button
                     class="import-button"
-                    on_click=leptos::Callback::new(move |_| {
-                        if let Some(callback) = on_open_project_manager {
-                            callback.call(());
-                        }
-                    })
+                    on_click=leptos::Callback::new(move |_| crate::ui_dispatch::run(UiAction::OpenProjectManager))
                     shortcut_id="manage_projects"
                     title="Manage Projects"
                 >
@@ -204,6 +200,7 @@ pub fn Sidebar(
                     }
                 />
             </div>
+            <AgentPresence />
         </div>
     }
 }

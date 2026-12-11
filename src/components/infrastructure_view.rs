@@ -28,6 +28,9 @@ use std::rc::Rc;
 use std::cell::RefCell;
 use wasm_bindgen::JsCast;
 use web_sys::{CanvasRenderingContext2d, MouseEvent, WheelEvent};
+use crate::models::ShortcutScope;
+use crate::presence::Highlights;
+use railgraph_core::ui_actions::{StationPlacement as PlacementTarget, UiAction};
 
 // Use the TopologyCache from renderer module
 type TopologyCache = renderer::TopologyCache;
@@ -599,9 +602,11 @@ fn setup_render_effect(
     selection_box_start: ReadSignal<Option<(f64, f64)>>,
     selection_box_end: ReadSignal<Option<(f64, f64)>>,
     theme: ReadSignal<Theme>,
+    highlights: Signal<Highlights>,
 ) {
     create_effect(move |_| {
         // Track all dependencies
+        highlights.track();
         let _ = graph.get();
         let _ = lines.get();
         let _ = show_lines.get();
@@ -698,6 +703,9 @@ fn setup_render_effect(
                 topology_cache.with_value(|cache| {
                     let mut cache_mut = cache.borrow_mut();
                     renderer::draw_infrastructure(&ctx, &current_graph, &current_lines, current_show_lines, current_hide_unscheduled, (f64::from(container_width), f64::from(container_height)), zoom, pan_x, pan_y, &selected_stations, current_anchor_station, &highlighted_edges, &mut cache_mut, zooming, preview_station_pos, current_selection_box, current_theme, current_line_gap_width);
+                });
+                highlights.with_untracked(|current_highlights| {
+                    renderer::draw_agent_highlights(&ctx, &current_graph, &current_lines, current_highlights, zoom, (pan_x, pan_y));
                 });
             });
 
@@ -1230,6 +1238,190 @@ fn create_event_handlers(
     (handle_mouse_down, handle_mouse_move, handle_mouse_up, handle_double_click, handle_context_menu, handle_wheel)
 }
 
+/// The infrastructure view's state that view actions change.
+#[derive(Clone)]
+struct InfrastructureUi {
+    graph: ReadSignal<RailwayGraph>,
+    generations: ReadSignal<IdGenerations>,
+    canvas_ref: leptos::NodeRef<leptos::html::Canvas>,
+    viewport: canvas_viewport::ViewportSignals,
+    set_edit_mode: WriteSignal<EditMode>,
+    set_selected_station: WriteSignal<Option<NodeIndex>>,
+    on_add_waypoint: Rc<dyn Fn(NodeIndex)>,
+    on_remove_waypoint: Rc<dyn Fn(usize)>,
+    set_show_lines: WriteSignal<bool>,
+    set_hide_unscheduled: WriteSignal<bool>,
+    set_line_gap_width: WriteSignal<f64>,
+    show_add_station: ReadSignal<bool>,
+    set_show_add_station: WriteSignal<bool>,
+    set_clicked_position: WriteSignal<Option<(f64, f64)>>,
+    set_clicked_segment: WriteSignal<Option<EdgeIndex>>,
+    set_editing_station: WriteSignal<Option<NodeIndex>>,
+    set_editing_junction: WriteSignal<Option<NodeIndex>>,
+    set_editing_track: WriteSignal<Option<EdgeIndex>>,
+    set_selected_stations: WriteSignal<Vec<NodeIndex>>,
+    set_anchor_station: WriteSignal<Option<NodeIndex>>,
+    set_bounds_pending: WriteSignal<bool>,
+    set_sidebar_width: WriteSignal<f64>,
+    on_sidebar_width_change: Option<leptos::Callback<f64>>,
+}
+
+impl InfrastructureUi {
+    fn node(&self, id: &ObjectId) -> Option<NodeIndex> {
+        self.generations
+            .with_untracked(|generations| self.graph.with_untracked(|graph| generations.resolve_node(graph, id).ok()))
+    }
+
+    fn edge(&self, id: &ObjectId) -> Option<EdgeIndex> {
+        self.generations
+            .with_untracked(|generations| self.graph.with_untracked(|graph| generations.resolve_edge(graph, id).ok()))
+    }
+
+    /// Canvas position of a node, or the middle of a section.
+    fn position_of(&self, id: &ObjectId) -> Option<(f64, f64)> {
+        let graph = self.graph.get_untracked();
+        match id {
+            ObjectId::Node(..) => graph.get_station_position(self.node(id)?),
+            ObjectId::Edge(..) => {
+                let (from, to) = graph.graph.edge_endpoints(self.edge(id)?)?;
+                let (from, to) = (graph.get_station_position(from)?, graph.get_station_position(to)?);
+                Some(((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0))
+            }
+            _ => None,
+        }
+    }
+
+    fn center_on(&self, id: &ObjectId) {
+        let Some((x, y)) = self.position_of(id) else { return };
+        let Some(canvas) = self.canvas_ref.get_untracked() else { return };
+        let canvas: &web_sys::HtmlCanvasElement = &canvas;
+        let zoom = self.viewport.zoom_level.get_untracked();
+        leptos::batch(|| {
+            self.viewport.set_pan_offset_x.set(f64::from(canvas.width()) / 2.0 - x * zoom);
+            self.viewport.set_pan_offset_y.set(f64::from(canvas.height()) / 2.0 - y * zoom);
+        });
+    }
+
+    /// Place the next station where `at` says, while Add Station is open.
+    fn place_station(&self, at: &PlacementTarget) {
+        if !self.show_add_station.get_untracked() {
+            leptos::logging::warn!("SetStationPlacement needs the Add Station window open");
+            return;
+        }
+        let (position, segment) = match at {
+            PlacementTarget::Position { x, y } => {
+                let segment = self.graph.with_untracked(|graph| hit_detection::find_track_at_position(graph, *x, *y));
+                (Some(snap_to_grid(*x, *y)), segment)
+            }
+            PlacementTarget::Section { edge } => {
+                let position = self.position_of(edge).map(|(x, y)| snap_to_grid(x, y));
+                (position, self.edge(edge))
+            }
+        };
+        self.set_clicked_position.set(position);
+        self.set_clicked_segment.set(segment);
+    }
+
+    fn open_node_editor(&self, id: &ObjectId) {
+        let Some(node) = self.node(id) else { return };
+        if self.graph.with_untracked(|graph| graph.is_junction(node)) {
+            self.set_editing_junction.set(Some(node));
+        } else {
+            self.set_editing_station.set(Some(node));
+        }
+    }
+
+    fn select(&self, ids: &[ObjectId]) {
+        let nodes: Vec<NodeIndex> = ids.iter().filter_map(|id| self.node(id)).collect();
+        self.set_anchor_station.set(None);
+        self.set_selected_stations.set(nodes);
+        self.set_bounds_pending.set(true);
+    }
+
+    fn handle(&self, action: &UiAction) {
+        match action {
+            UiAction::SetEditMode { mode } => {
+                self.set_selected_station.set(None);
+                self.set_edit_mode.set(*mode);
+            }
+            UiAction::AddViewWaypoint { node } => {
+                if let Some(node) = self.node(node) {
+                    (self.on_add_waypoint)(node);
+                }
+            }
+            UiAction::RemoveViewWaypoint { index } => (self.on_remove_waypoint)(*index),
+            UiAction::SetShowLines { show } => self.set_show_lines.set(*show),
+            UiAction::SetHideUnscheduled { hide } => self.set_hide_unscheduled.set(*hide),
+            UiAction::SetLineGapWidth { width } => self.set_line_gap_width.set(*width),
+            UiAction::OpenAddStation => self.set_show_add_station.set(true),
+            UiAction::SetStationPlacement { at } => self.place_station(at),
+            UiAction::ClearStationPlacement => {
+                self.set_clicked_position.set(None);
+                self.set_clicked_segment.set(None);
+            }
+            UiAction::OpenNodeEditor { node } => self.open_node_editor(node),
+            UiAction::OpenTrackEditor { edge } => {
+                if let Some(edge) = self.edge(edge) {
+                    self.set_editing_track.set(Some(edge));
+                }
+            }
+            UiAction::SelectNodes { nodes } => self.select(nodes),
+            UiAction::SetSidebarWidth { width } => {
+                let width = width.clamp(crate::components::sidebar::MIN_SIDEBAR_WIDTH, crate::components::sidebar::MAX_SIDEBAR_WIDTH);
+                self.set_sidebar_width.set(width);
+                if let Some(on_change) = self.on_sidebar_width_change {
+                    on_change.call(width);
+                }
+            }
+            UiAction::CenterOn { object } => self.center_on(object),
+            _ => {}
+        }
+    }
+}
+
+/// What the infrastructure view reports in the window's UI state.
+#[derive(Clone, Copy)]
+struct InfrastructureReport {
+    generations: ReadSignal<IdGenerations>,
+    edit_mode: ReadSignal<EditMode>,
+    selected_stations: ReadSignal<Vec<NodeIndex>>,
+    editing_station: ReadSignal<Option<NodeIndex>>,
+    editing_junction: ReadSignal<Option<NodeIndex>>,
+    editing_track: ReadSignal<Option<EdgeIndex>>,
+    edited_line_ids: ReadSignal<HashSet<uuid::Uuid>>,
+}
+
+/// Keep the window's UI state on this view's edit mode, selection and open
+/// editors while it shows.
+fn report_infrastructure_state(report: InfrastructureReport) {
+    create_effect(move |_| {
+        let mode = report.edit_mode.get();
+        let nodes = report.selected_stations.get();
+        let station = report.editing_station.get().or(report.editing_junction.get());
+        let track = report.editing_track.get();
+        let lines = report.edited_line_ids.get();
+        let (selection, editors) = report.generations.with(|generations| {
+            let selection: Vec<ObjectId> = nodes.iter().map(|node| generations.node_id(*node)).collect();
+            let mut editors: Vec<ObjectId> = lines.into_iter().map(ObjectId::Line).collect();
+            editors.extend(station.map(|node| generations.node_id(node)));
+            editors.extend(track.map(|edge| generations.edge_id(edge)));
+            (selection, editors)
+        });
+        crate::ui_dispatch::update_state(|state| {
+            state.edit_mode = mode;
+            state.selection = selection;
+            state.open_editors = editors;
+        });
+    });
+    leptos::on_cleanup(|| {
+        crate::ui_dispatch::update_state(|state| {
+            state.edit_mode = EditMode::None;
+            state.selection.clear();
+            state.open_editors.clear();
+        });
+    });
+}
+
 #[component]
 #[must_use]
 #[allow(clippy::too_many_lines)]
@@ -1243,10 +1435,9 @@ pub fn InfrastructureView(
     initial_viewport: Option<crate::models::ViewportState>,
     #[prop(optional)]
     on_viewport_change: Option<leptos::Callback<crate::models::ViewportState>>,
-    #[prop(optional)]
-    on_open_project_manager: Option<leptos::Callback<()>>,
     sidebar_visible: ReadSignal<bool>,
     generations: ReadSignal<IdGenerations>,
+    highlights: Signal<Highlights>,
 ) -> impl IntoView {
     // Get user settings from context
     let (user_settings, _) = use_context::<(ReadSignal<UserSettings>, WriteSignal<UserSettings>)>()
@@ -1433,11 +1624,12 @@ pub fn InfrastructureView(
         set_s_pressed,
         set_d_pressed,
         &viewport,
-        canvas_dimensions,
-        None, // No min_zoom for infrastructure view
+        ShortcutScope::Infrastructure,
         user_settings,
         is_capturing_shortcut,
     );
+    // No min_zoom for infrastructure view
+    canvas_viewport::setup_view_actions(&viewport, canvas_dimensions, None);
 
     // WASD continuous panning
     canvas_viewport::setup_wasd_panning(
@@ -1511,7 +1703,43 @@ pub fn InfrastructureView(
     let (handle_add_station, handle_add_stations_batch, handle_delete_station, confirm_delete_station) =
         create_handler_callbacks(graph, lines, generations, placement, selection, set_last_added_station, set_editing_station, confirmation);
 
-    setup_render_effect(shown_graph, lines, show_lines, hide_unscheduled_in_line_mode, line_gap_width, zoom_level, pan_offset_x, pan_offset_y, canvas_ref, edit_mode, selected_station, view_creation.waypoints, view_creation.preview_path, topology_cache, is_zooming, render_requested, set_render_requested, station_dialog_clicked_position, selected_stations, anchor_station, selection_box_start, selection_box_end, theme);
+    setup_render_effect(shown_graph, lines, show_lines, hide_unscheduled_in_line_mode, line_gap_width, zoom_level, pan_offset_x, pan_offset_y, canvas_ref, edit_mode, selected_station, view_creation.waypoints, view_creation.preview_path, topology_cache, is_zooming, render_requested, set_render_requested, station_dialog_clicked_position, selected_stations, anchor_station, selection_box_start, selection_box_end, theme, highlights);
+
+    let infrastructure_ui = InfrastructureUi {
+        graph,
+        generations,
+        canvas_ref,
+        viewport,
+        set_edit_mode,
+        set_selected_station,
+        on_add_waypoint: view_creation_callbacks.on_add_waypoint.clone(),
+        on_remove_waypoint: view_creation_callbacks.on_remove_waypoint.clone(),
+        set_show_lines,
+        set_hide_unscheduled: set_hide_unscheduled_in_line_mode,
+        set_line_gap_width,
+        show_add_station,
+        set_show_add_station,
+        set_clicked_position: set_station_dialog_clicked_position,
+        set_clicked_segment: set_station_dialog_clicked_segment,
+        set_editing_station,
+        set_editing_junction,
+        set_editing_track,
+        set_selected_stations,
+        set_anchor_station,
+        set_bounds_pending,
+        set_sidebar_width,
+        on_sidebar_width_change,
+    };
+    crate::ui_dispatch::subscribe(move |action| infrastructure_ui.handle(action));
+    report_infrastructure_state(InfrastructureReport {
+        generations,
+        edit_mode,
+        selected_stations,
+        editing_station,
+        editing_junction,
+        editing_track,
+        edited_line_ids,
+    });
 
     let (handle_mouse_down, handle_mouse_move, handle_mouse_up, handle_double_click, handle_context_menu, handle_wheel) = create_event_handlers(
         canvas_ref, edit_mode, set_edit_mode, selected_station, set_selected_station, view_creation_callbacks.on_add_waypoint.clone(), graph,
@@ -1532,7 +1760,7 @@ pub fn InfrastructureView(
 
     // Setup keyboard shortcuts for multi-select operations
     let shortcuts = leptos::create_memo(move |_| user_settings.get().keyboard_shortcuts);
-    crate::models::setup_shortcut_handler(is_capturing_shortcut, shortcuts, move |action_id, _ev| {
+    crate::models::setup_shortcut_handler(is_capturing_shortcut, shortcuts, ShortcutScope::Infrastructure, move |action_id, _ev| {
         // Only handle multi-select shortcuts when stations are selected
         if selected_stations.get().is_empty() {
             return;
@@ -1582,11 +1810,7 @@ pub fn InfrastructureView(
                     auto_layout_enabled=auto_layout_enabled
                     toggle_auto_layout=toggle_auto_layout
                     show_lines=show_lines
-                    set_show_lines=set_show_lines
-                    set_show_add_station=set_show_add_station
                     edit_mode=edit_mode
-                    set_edit_mode=set_edit_mode
-                    set_selected_station=set_selected_station
                 />
                 <LineSettingsPanel
                     show_lines=show_lines
@@ -1712,7 +1936,6 @@ pub fn InfrastructureView(
                     sidebar_width=sidebar_width
                     set_sidebar_width=set_sidebar_width
                     on_width_change=on_sidebar_width_change
-                    on_open_project_manager=on_open_project_manager
                 />
             })}
         </div>

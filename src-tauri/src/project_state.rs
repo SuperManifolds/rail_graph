@@ -1397,7 +1397,7 @@ pub(crate) mod tests {
     }
 
     /// A state over a library in a temporary folder.
-    fn state_with_library(project: Project) -> (Arc<ProjectState>, mpsc::Receiver<ProjectChanged>, TempLibrary) {
+    pub(crate) fn state_with_library(project: Project) -> (Arc<ProjectState>, mpsc::Receiver<ProjectChanged>, TempLibrary) {
         let temp = TempLibrary::new();
         let library = ProjectLibrary::open(&temp.dir).expect("library");
         temp.library.write(&project).expect("save");

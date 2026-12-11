@@ -8,6 +8,7 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use tokio_util::sync::CancellationToken;
 
 use super::auth;
+use super::presence::Presence;
 use super::read_tools::AgentServer;
 use crate::file_access::SharedRoots;
 use crate::project_state::ProjectState;
@@ -33,6 +34,7 @@ impl ServerHandle {
 fn router(
     state: Arc<ProjectState>,
     roots: SharedRoots,
+    presence: Arc<Presence>,
     token: &str,
     cancel: &CancellationToken,
 ) -> axum::Router {
@@ -43,7 +45,13 @@ fn router(
         .with_cancellation_token(cancel.child_token())
         .enforce_origin_validation();
     let service: StreamableHttpService<AgentServer, LocalSessionManager> = StreamableHttpService::new(
-        move || Ok(AgentServer::new(Arc::clone(&state), roots.clone())),
+        move || {
+            Ok(AgentServer::new(
+                Arc::clone(&state),
+                roots.clone(),
+                Arc::clone(&presence),
+            ))
+        },
         Arc::new(LocalSessionManager::default()),
         config,
     );
@@ -54,13 +62,15 @@ fn router(
 }
 
 /// Bind `127.0.0.1:port` (0 picks a free port) and serve until stopped.
-/// File tools may use only the folders in `roots`.
+/// File tools may use only the folders in `roots`; UI tools reach the
+/// windows through `presence`.
 ///
 /// # Errors
 /// When the port cannot be bound.
 pub async fn start(
     state: Arc<ProjectState>,
     roots: SharedRoots,
+    presence: Arc<Presence>,
     port: u16,
     token: &str,
 ) -> Result<ServerHandle, String> {
@@ -71,7 +81,7 @@ pub async fn start(
         .local_addr()
         .map_err(|e| format!("Could not read the bound address: {e}"))?;
     let cancel = CancellationToken::new();
-    let app = router(state, roots, token, &cancel);
+    let app = router(state, roots, presence, token, &cancel);
     let shutdown = cancel.clone();
     tauri::async_runtime::spawn(async move {
         let result = axum::serve(listener, app)

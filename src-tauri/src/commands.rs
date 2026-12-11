@@ -4,8 +4,10 @@ use railgraph_core::import::csv::{analyze_csv, CsvImportConfig};
 use railgraph_core::import::nimby::{parse_nimby_json, NimbyImportData};
 use railgraph_core::models::ProjectMetadata;
 use railgraph_core::ops::{FileSource, Op, Source};
+use railgraph_core::ui_actions::{ActivityEntry, UiState, ISSUE_TRACKER_URL};
 use tauri::ipc::Response;
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
 
 use crate::conflicts::{self, ConflictInput};
 use crate::file_access::FileAccess;
@@ -243,4 +245,41 @@ pub fn save_window_metadata(
             .map_err(|e| format!("Deserialize viewports: {e}"))?;
     state.project.update_window_metadata(layouts, &viewports);
     Ok(())
+}
+
+// --- Presence and app actions ---
+
+/// Store what the calling main window shows, for the agent's `get_ui_state`.
+#[allow(clippy::needless_pass_by_value)]
+#[tauri::command]
+pub fn report_ui_state(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, crate::AppState>,
+    ui_state: UiState,
+) {
+    state.presence.report(window.label(), ui_state);
+}
+
+/// The agent activity log, oldest first.
+#[allow(clippy::needless_pass_by_value)]
+#[tauri::command]
+pub fn agent_activity(state: tauri::State<'_, crate::AppState>) -> Vec<ActivityEntry> {
+    state.presence.activity()
+}
+
+/// Check for updates and offer to install one, as the menu item does.
+#[tauri::command]
+pub fn check_for_updates(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        crate::updates::check_interactive(&app).await;
+    });
+}
+
+/// Open the issue tracker in the browser.
+#[allow(clippy::needless_pass_by_value)]
+#[tauri::command]
+pub fn open_issue_tracker(app: tauri::AppHandle) -> Result<(), String> {
+    app.opener()
+        .open_url(ISSUE_TRACKER_URL, None::<&str>)
+        .map_err(|e| format!("Could not open the issue tracker: {e}"))
 }

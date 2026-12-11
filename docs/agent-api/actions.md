@@ -11,8 +11,19 @@ Target forms:
 
 Every op variant is implemented. A `ProjectOp` runs on its own, never in a batch with other ops.
 
-Ops with no UI action of their own (agent-only):
+The parity tests in `src-tauri/src/agent_api/parity.rs` read this table: every row must name an existing op, `UiAction` variant, commit hook or registered tool, or give a limit with a reason. They also check that every op group and `UiAction` variant can be sent through a registered tool, and that every default keyboard shortcut maps to a `UiAction`, an op or a tool.
+
+Ops and view actions with no UI action of their own (agent-only):
 - `LineOp::ShiftLine`: moves a line's auto-schedule departures by a number of seconds, one direction or both; both directions also move its manual departures.
+- `UiAction::CenterOn`: centres the active view on a node or section, as Follow agent does.
+
+View and app action notes:
+- `ui_action {window?, action}` sends a `UiAction` to a main window (default: the focused one, else the one focused last); a window that is not open is an error. The window runs it as the owner's own shortcut or click would, switching to the tab or showing the sidebar the action needs first. UI actions never change project data.
+- `get_ui_state {window?}` returns what a main window shows: active tab and tabs, viewport, infrastructure edit mode, selection, open editors, day filter, time marker, sidebar and Follow agent. Windows report it at most every 100 ms.
+- `agent_status {message, focus?}` shows a status message in the sidebar footer and the activity log. Agent commits, file-level project changes (duplicate, import, export, delete, restore), undo and redo, and UI actions also go to the log (last 200 entries). Objects a commit touched stay highlighted for 3 s in both canvases; with Follow agent on, the active view pans to the focus or the first touched node or section.
+- Keyboard shortcuts work per view: `]` and `[` change the time scale in graph views (V14) and the selection spacing in the infrastructure view (L7, L8). Create view (V7) is Cmd/Ctrl+Shift+V by default; Cmd/Ctrl+Shift+N opens a new window (A1). Saved shortcut settings keep their own bindings.
+- C2 takes the `time`, `node1`, `node2` and `position` of a conflict from `get_conflicts`; the graph view zooms to the matching conflict in its list.
+- `list_nodes` and `list_sections` page with `limit` and `cursor` like the other list tools.
 
 Infrastructure and layout notes:
 - I8 is one op: `InsertJunctionOnEdge` with `connect_to` set to the selected node.
@@ -83,11 +94,11 @@ Project, trash and import notes:
 | L4 | Rotate selection clockwise (`multi_select_rotate_cw` `.`) | data-changing (graph) | LayoutOp::RotateNodes |
 | L5 | Rotate selection counter-clockwise (`,`) | data-changing (graph) | LayoutOp::RotateNodes |
 | L6 | Align selected stations (`/`) | data-changing (graph) | LayoutOp::AlignNodes |
-| L7 | Increase spacing (`]`) | data-changing (graph) | LayoutOp::AdjustSpacing |
-| L8 | Decrease spacing (`[`) | data-changing (graph) | LayoutOp::AdjustSpacing |
+| L7 | Increase spacing (`]` in the infrastructure view) | data-changing (graph) | LayoutOp::AdjustSpacing |
+| L8 | Decrease spacing (`[` in the infrastructure view) | data-changing (graph) | LayoutOp::AdjustSpacing |
 | L9 | Set label position for selected nodes (8 directions or Auto) | data-changing (graph) | LayoutOp::SetLabelPosition |
 | L10 | (automatic) Relayout when topology changes and Auto Layout is on | data-changing (graph) | hook:topology_relayout |
-| L11 | (automatic) MIP layout after a NIMBY import with infrastructure creation | data-changing (graph) | hook:post_import_layout |
+| L11 | (automatic) Coordinate layout after a NIMBY import with infrastructure creation (part of the import op) | data-changing (graph) | ImportOp::ImportNimby |
 | S1 | Create line (button / `create_line` Cmd/Ctrl+Shift+L). Adds a "Line N" line and opens its editor | data-changing (lines) | LineOp::CreateLine |
 | S2 | Open line editor (double-click line header or menu "Edit") | view-only | UiAction::OpenLineEditor |
 | S3 | Open line editor on the Schedule tab by double-clicking a train path in a graph view | view-only | UiAction::OpenLineEditor |
@@ -183,14 +194,14 @@ Project, trash and import notes:
 | V4 | Close tab (the view itself is kept) | view-only (window layout) | UiAction::CloseTab |
 | V5 | Reorder tabs by drag within a window | view-only (window layout) | UiAction::ReorderTabs |
 | V6 | Rename view (double-click tab, Enter/blur commits, Esc cancels) | data-changing (views) | ViewOp::RenameView |
-| V7 | Toggle Create View mode (`create_view` Cmd/Ctrl+Shift+N) | view-only | UiAction::SetEditMode |
+| V7 | Toggle Create View mode (`create_view` Cmd/Ctrl+Shift+V) | view-only | UiAction::SetEditMode |
 | V8 | Add view waypoint (click node on canvas, or dropdown) | view-only (form) | UiAction::AddViewWaypoint |
 | V9 | Remove view waypoint | view-only (form) | UiAction::RemoveViewWaypoint |
 | V10 | Create view from waypoints (name + Create) | data-changing (views) | ViewOp::CreateViewFromWaypoints |
 | V11 | Open line in a new view ("Open in View") | data-changing (views) | ViewOp::OpenLineInView |
 | V12 | Pan: hold Space and drag, or WASD | view-only | UiAction::Pan |
 | V13 | Zoom: mouse wheel or `=`/`-` | view-only | UiAction::Zoom |
-| V14 | Horizontal time scale `]`/`[` (graph); wheel over time header | view-only | UiAction::SetTimeScale |
+| V14 | Horizontal time scale `]`/`[` (graph views); wheel over time header | view-only | UiAction::SetTimeScale |
 | V15 | Reset view `R` | view-only | UiAction::ResetView |
 | V16 | Filter by day (All / Mon…Sun). Also filters journeys and conflicts | view-only | UiAction::SetDayFilter |
 | V17 | Scrub visualisation time (click/drag on graph) | view-only | UiAction::SetVisualizationTime |

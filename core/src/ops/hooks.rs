@@ -6,6 +6,9 @@ use super::layout::{auto_layout, LayoutScope};
 use super::FieldSet;
 use crate::models::{GraphView, Line, LineSortMode, Project, RailwayGraph, Routes, Stations};
 
+/// The hooks by the names `docs/agent-api/actions.md` uses (`hook:<name>`).
+pub const HOOKS: &[&str] = &["topology_relayout", "view_regeneration", "sort_index_init"];
+
 /// Name of the generated view that follows the longest path in the graph.
 const MAIN_LINE_VIEW_NAME: &str = "Main Line";
 

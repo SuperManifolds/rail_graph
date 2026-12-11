@@ -1,7 +1,7 @@
-use leptos::{component, view, IntoView, create_signal, SignalGet, SignalSet, use_context, SignalUpdate, ReadSignal, WriteSignal};
+use leptos::{component, view, IntoView, create_signal, SignalGet, SignalSet, use_context, ReadSignal, WriteSignal};
 use crate::models::{UserSettings, KeyboardShortcut, ShortcutCategory};
 use crate::keyboard_shortcuts_ext;
-use crate::user_settings_ext::UserSettingsStorage;
+use railgraph_core::ui_actions::UiAction;
 use std::collections::HashMap;
 
 #[component]
@@ -79,18 +79,10 @@ pub fn KeyboardShortcutsEditor() -> impl IntoView {
             set_browser_warning.set(new_shortcut.is_likely_browser_conflict());
             set_conflict_warning.set(None);
 
-            // Update shortcut and get updated settings
-            let settings_to_save = set_user_settings.try_update(|settings| {
-                settings.keyboard_shortcuts.set(&shortcut_id, Some(new_shortcut));
-                settings.clone()
-            }).expect("Failed to update settings");
-
-            // Save to localStorage
-            if let Err(e) = settings_to_save.save() {
-                leptos::logging::error!("Failed to save shortcuts: {}", e);
-            } else {
-                leptos::logging::log!("Successfully saved shortcut");
-            }
+            crate::ui_dispatch::apply_shortcut_action(
+                set_user_settings,
+                &UiAction::SetShortcut { id: shortcut_id, shortcut: new_shortcut },
+            );
 
             set_capturing_for.set(None);
             set_browser_warning.set(false);
@@ -105,50 +97,17 @@ pub fn KeyboardShortcutsEditor() -> impl IntoView {
 
     // Clear single shortcut (set to None)
     let clear_shortcut = move |shortcut_id: String| {
-        let settings_to_save = set_user_settings.try_update(|settings| {
-            settings.keyboard_shortcuts.set(&shortcut_id, None);
-            settings.clone()
-        }).expect("Failed to update settings");
-
-        // Save to localStorage
-        if let Err(e) = settings_to_save.save() {
-            leptos::logging::error!("Failed to save shortcuts: {}", e);
-        } else {
-            leptos::logging::log!("Successfully cleared shortcut");
-        }
+        crate::ui_dispatch::apply_shortcut_action(set_user_settings, &UiAction::ClearShortcut { id: shortcut_id });
     };
 
     // Reset single shortcut to default
     let reset_shortcut = move |shortcut_id: String| {
-        let defaults = keyboard_shortcuts_ext::default_shortcuts();
-        if let Some(default_shortcut) = defaults.get(&shortcut_id) {
-            let settings_to_save = set_user_settings.try_update(|settings| {
-                settings.keyboard_shortcuts.set(&shortcut_id, Some(default_shortcut.clone()));
-                settings.clone()
-            }).expect("Failed to update settings");
-
-            // Save to localStorage
-            if let Err(e) = settings_to_save.save() {
-                leptos::logging::error!("Failed to save shortcuts: {}", e);
-            } else {
-                leptos::logging::log!("Successfully saved shortcut reset");
-            }
-        }
+        crate::ui_dispatch::apply_shortcut_action(set_user_settings, &UiAction::ResetShortcut { id: shortcut_id });
     };
 
     // Reset all shortcuts to defaults
     let reset_all_shortcuts = move |_| {
-        let settings_to_save = set_user_settings.try_update(|settings| {
-            settings.keyboard_shortcuts = keyboard_shortcuts_ext::default_shortcuts();
-            settings.clone()
-        }).expect("Failed to update settings");
-
-        // Save to localStorage
-        if let Err(e) = settings_to_save.save() {
-            leptos::logging::error!("Failed to save shortcuts: {}", e);
-        } else {
-            leptos::logging::log!("Successfully reset all shortcuts");
-        }
+        crate::ui_dispatch::apply_shortcut_action(set_user_settings, &UiAction::ResetAllShortcuts);
     };
 
     // Group shortcuts by category in the order they were defined

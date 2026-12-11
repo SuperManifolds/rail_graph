@@ -17,7 +17,8 @@ pub use days_of_week::DaysOfWeek;
 pub use folder::LineFolder;
 pub use junction::{Junction, RoutingRule};
 pub use keyboard_shortcuts::{
-    KeyboardShortcut, KeyboardShortcuts, ShortcutCategory, ShortcutMetadata,
+    get_all_shortcut_definitions, is_new_window_shortcut, KeyboardShortcut, KeyboardShortcuts,
+    ShortcutCategory, ShortcutEntry, ShortcutMetadata, ShortcutScope,
 };
 pub use line::{Line, LineStyle, ScheduleMode, ManualDeparture, RouteSegment, generate_random_color};
 pub use line_tree::{build_tree, find_folder_children, find_item_context, is_folder_ancestor, TreeItem};

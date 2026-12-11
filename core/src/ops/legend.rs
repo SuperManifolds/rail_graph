@@ -14,6 +14,27 @@ pub enum LegendOp {
     SetSpacingMode { mode: SpacingMode },
 }
 
+impl LegendOp {
+    /// Every variant name, in declaration order. [`Self::name`] matches
+    /// exhaustively, and the agent API's parity test checks this list
+    /// against the schema.
+    pub const VARIANTS: &'static [&'static str] = &[
+        "SetShowConflicts",
+        "SetShowLineBlocks",
+        "SetSpacingMode",
+    ];
+
+    /// The variant name, as in the `op` tag.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::SetShowConflicts { .. } => "SetShowConflicts",
+            Self::SetShowLineBlocks { .. } => "SetShowLineBlocks",
+            Self::SetSpacingMode { .. } => "SetSpacingMode",
+        }
+    }
+}
+
 pub(super) fn apply(project: &mut Project, op: &LegendOp) -> OpOutcome {
     let legend = &mut project.legend;
     match op {

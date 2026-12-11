@@ -183,6 +183,53 @@ pub enum InfraOp {
     },
 }
 
+impl InfraOp {
+    /// Every variant name, in declaration order. [`Self::name`] matches
+    /// exhaustively, and the agent API's parity test checks this list
+    /// against the schema.
+    pub const VARIANTS: &'static [&'static str] = &[
+        "AddStation",
+        "AddStationsBatch",
+        "AddTrack",
+        "InsertJunctionOnEdge",
+        "EditStation",
+        "SetTrackDefaultPlatform",
+        "DeleteStation",
+        "EditTrack",
+        "DeleteTrack",
+        "EditJunction",
+        "DeleteJunction",
+        "AddPlatformToNodes",
+        "RemovePlatformFromNodes",
+        "AddTrackBetween",
+        "RemoveTrackBetween",
+        "DeleteNodes",
+    ];
+
+    /// The variant name, as in the `op` tag.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::AddStation { .. } => "AddStation",
+            Self::AddStationsBatch { .. } => "AddStationsBatch",
+            Self::AddTrack { .. } => "AddTrack",
+            Self::InsertJunctionOnEdge { .. } => "InsertJunctionOnEdge",
+            Self::EditStation { .. } => "EditStation",
+            Self::SetTrackDefaultPlatform { .. } => "SetTrackDefaultPlatform",
+            Self::DeleteStation { .. } => "DeleteStation",
+            Self::EditTrack { .. } => "EditTrack",
+            Self::DeleteTrack { .. } => "DeleteTrack",
+            Self::EditJunction { .. } => "EditJunction",
+            Self::DeleteJunction { .. } => "DeleteJunction",
+            Self::AddPlatformToNodes { .. } => "AddPlatformToNodes",
+            Self::RemovePlatformFromNodes { .. } => "RemovePlatformFromNodes",
+            Self::AddTrackBetween { .. } => "AddTrackBetween",
+            Self::RemoveTrackBetween { .. } => "RemoveTrackBetween",
+            Self::DeleteNodes { .. } => "DeleteNodes",
+        }
+    }
+}
+
 /// Apply one infrastructure op.
 ///
 /// # Errors

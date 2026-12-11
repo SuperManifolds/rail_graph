@@ -26,7 +26,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub use data::{FieldSet, ProjectData, ProjectField};
 pub use folder::{FolderOp, Placement};
 pub use generations::{GenerationsDelta, IdGenerations};
-pub use hooks::{run_commit_hooks, HookBaseline};
+pub use hooks::{run_commit_hooks, HookBaseline, HOOKS};
 pub use id::{ObjectId, ObjectIdParseError};
 pub use import::{ImportOp, NimbyImportOptions};
 pub use infra::{BatchStation, DistanceChange, EdgeEnd, InfraOp, RoutingRuleSpec, StationField};
@@ -79,16 +79,55 @@ impl Op {
         }
     }
 
+    /// The variant name within the group, as in the `op` tag.
+    #[must_use]
+    pub fn variant_name(&self) -> &'static str {
+        match self {
+            Self::Infra(op) => op.name(),
+            Self::Layout(op) => op.name(),
+            Self::Line(op) => op.name(),
+            Self::Schedule(op) => op.name(),
+            Self::Folder(op) => op.name(),
+            Self::View(op) => op.name(),
+            Self::Settings(op) => op.name(),
+            Self::Legend(op) => op.name(),
+            Self::Project(op) => op.name(),
+            Self::Import(op) => op.name(),
+        }
+    }
+
     /// The op path as written in `docs/agent-api/actions.md`, for example
     /// `SettingsOp::SetStationMargin`.
     #[must_use]
     pub fn path(&self) -> String {
-        let variant = serde_json::to_value(self)
-            .ok()
-            .and_then(|value| value.get("op")?.as_str().map(str::to_string))
-            .unwrap_or_default();
-        format!("{}::{variant}", self.group_name())
+        format!("{}::{}", self.group_name(), self.variant_name())
     }
+}
+
+/// Every op group by enum name, with its variant names, in the order of
+/// [`Op`]'s variants.
+pub const GROUPS: &[(&str, &[&str])] = &[
+    ("InfraOp", InfraOp::VARIANTS),
+    ("LayoutOp", LayoutOp::VARIANTS),
+    ("LineOp", LineOp::VARIANTS),
+    ("ScheduleOp", ScheduleOp::VARIANTS),
+    ("FolderOp", FolderOp::VARIANTS),
+    ("ViewOp", ViewOp::VARIANTS),
+    ("SettingsOp", SettingsOp::VARIANTS),
+    ("LegendOp", LegendOp::VARIANTS),
+    ("ProjectOp", ProjectOp::VARIANTS),
+    ("ImportOp", ImportOp::VARIANTS),
+];
+
+/// Whether `path` (`<Group>Op::<Variant>`) names an op.
+#[must_use]
+pub fn is_op_path(path: &str) -> bool {
+    let Some((group, variant)) = path.split_once("::") else {
+        return false;
+    };
+    GROUPS
+        .iter()
+        .any(|(name, variants)| *name == group && variants.contains(&variant))
 }
 
 /// Who asked for a change.
@@ -293,6 +332,19 @@ mod tests {
         let back: Op = serde_json::from_value(json).expect("deserialize");
         assert_eq!(back, op);
         assert_eq!(op.path(), "SettingsOp::SetStationMargin");
+    }
+
+    #[test]
+    fn op_paths_are_checked_against_the_groups() {
+        assert!(is_op_path("LineOp::ShiftLine"));
+        assert!(is_op_path("SettingsOp::StartManualSort"));
+        assert!(!is_op_path("LineOp::Teleport"));
+        assert!(!is_op_path("TrainOp::ShiftLine"));
+        assert!(!is_op_path("ShiftLine"));
+        let groups: Vec<&str> = GROUPS.iter().map(|(name, _)| *name).collect();
+        let op = Op::Legend(LegendOp::SetShowConflicts { show: true });
+        assert!(groups.contains(&op.group_name()));
+        assert_eq!(GROUPS.len(), 10);
     }
 
     #[test]
