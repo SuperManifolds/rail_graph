@@ -14,6 +14,10 @@ pub struct Junction {
     /// External ID for imported junctions (e.g., NIMBY Rails hex ID)
     #[serde(default)]
     pub external_id: Option<String>,
+    /// The diverging route crosses no opposing track at grade (a flying or
+    /// burrowing junction).
+    #[serde(default)]
+    pub grade_separated: bool,
 }
 
 impl Junction {
@@ -117,6 +121,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
 
         assert_eq!(junction.name, Some("Test Junction".to_string()));
@@ -145,6 +150,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
 
         // By default, all routings are allowed (except same edge)
@@ -163,6 +169,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
 
         // Add a rule forbidding 0->1
@@ -181,6 +188,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
 
         junction.set_routing_rule(EdgeIndex::new(0), EdgeIndex::new(1), false);
@@ -211,6 +219,7 @@ mod tests {
             ],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
 
         assert_eq!(junction.routing_rules.len(), 1);
@@ -229,6 +238,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
 
         // Forbid 0->1 and 0->2
@@ -257,6 +267,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
 
         // Allow 0->1 but forbid 1->0

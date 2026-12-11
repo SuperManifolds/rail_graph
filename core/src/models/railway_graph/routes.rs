@@ -463,6 +463,7 @@ mod tests {
             destination_platform: 0,
             duration: Some(Duration::minutes(5)),
             wait_time: Duration::seconds(30),
+            external_stop_idx: None,
         }
     }
 
@@ -681,6 +682,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         });
 
         // Create A -> J -> B
@@ -710,6 +712,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         });
 
         // Create A -> J -> B
@@ -743,6 +746,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         });
 
         // Create A -> J -> B
@@ -764,6 +768,7 @@ mod tests {
                     destination_platform: 0,
                     duration: Some(Duration::minutes(5)),
                     wait_time: Duration::seconds(30),
+                    external_stop_idx: None,
                 });
             }
         }
@@ -794,6 +799,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         });
 
         // Create A -> J -> B and A -> J -> C
@@ -849,6 +855,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         });
 
         // Create network: A -> J -> B and also A -> C -> B (alternate route)
@@ -892,6 +899,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         });
 
         // Create network: A -> J -> B and J -> C

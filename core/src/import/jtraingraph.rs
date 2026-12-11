@@ -305,7 +305,7 @@ fn add_platforms_to_station(
 
     // Replace platforms with imported data
     station_node.platforms = platforms.iter()
-        .map(|p| crate::models::Platform { name: p.name.clone() })
+        .map(|p| crate::models::Platform { name: p.name.clone(), length_m: None, arrive_from: Vec::new() })
         .collect();
 }
 
@@ -467,6 +467,7 @@ fn create_route_segments(
             destination_platform,
             duration,
             wait_time,
+            external_stop_idx: None,
         });
     }
 
@@ -520,10 +521,10 @@ pub fn import_jtraingraph(
             // dTi (default platform in) = platform when arriving at destination station
             // These are platform names, we need to find their index
             let from_platforms: Vec<_> = from_station.platforms.iter()
-                .map(|p| crate::models::Platform { name: p.name.clone() })
+                .map(|p| crate::models::Platform { name: p.name.clone(), length_m: None, arrive_from: Vec::new() })
                 .collect();
             let to_platforms: Vec<_> = to_station.platforms.iter()
-                .map(|p| crate::models::Platform { name: p.name.clone() })
+                .map(|p| crate::models::Platform { name: p.name.clone(), length_m: None, arrive_from: Vec::new() })
                 .collect();
             let default_platform_source = super::shared::find_platform_by_name(&from_platforms, &from_station.default_platform_away);
             let default_platform_target = super::shared::find_platform_by_name(&to_platforms, &to_station.default_platform_in);
@@ -656,6 +657,7 @@ pub fn import_jtraingraph(
                     train_number: Some(train.name.clone()),
                     repeat_interval: None,
                     repeat_until: None,
+                    external_ref: None,
                 })
             })
             .collect();
@@ -699,6 +701,12 @@ pub fn import_jtraingraph(
             style: LineStyle::default(),
             forward_turnaround: false,
             return_turnaround: false,
+            external_id: None,
+            external_departures: Vec::new(),
+            train_length_m: None,
+            min_turnaround_s: None,
+            fleet_in_save: None,
+            external_template: Vec::new(),
         };
 
         new_lines.push(line);

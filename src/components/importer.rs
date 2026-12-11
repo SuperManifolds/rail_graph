@@ -129,7 +129,7 @@ pub fn Importer(settings: ReadSignal<crate::models::ProjectSettings>) -> impl In
             return;
         };
         let options = NimbyImportOptions::from_config(&config);
-        run_import(ImportOp::ImportNimby { path, options }, "Import NIMBY Rails timetable", state, move || {
+        run_import(ImportOp::ImportNimby { path, options, sidecar_path: None }, "Import NIMBY Rails timetable", state, move || {
             set_show_nimby_selector.set(false);
             set_nimby_data.set(None);
         });

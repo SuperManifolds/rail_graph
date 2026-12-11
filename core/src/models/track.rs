@@ -17,14 +17,39 @@ pub struct Track {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrackSegment {
     pub tracks: Vec<Track>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub distance: Option<f64>,
     /// Default platform index when arriving at the source station (traveling backward on edge)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub default_platform_source: Option<usize>,
     /// Default platform index when arriving at the target station (traveling forward on edge)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub default_platform_target: Option<usize>,
+    /// Block boundaries (path signals) inside the edge.
+    #[serde(default)]
+    pub blocks: Vec<BlockBoundary>,
+}
+
+/// Which travel direction a block signal governs, relative to the edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlockDirection {
+    /// From the edge's source to its target.
+    Forward,
+    /// From the edge's target to its source.
+    Backward,
+    Both,
+}
+
+/// A block boundary on one track of an edge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockBoundary {
+    /// Distance from the edge's source node, in km.
+    pub at_km: f64,
+    /// Index into the edge's tracks.
+    pub track: usize,
+    pub direction: BlockDirection,
+    #[serde(default)]
+    pub signal_id: Option<String>,
 }
 
 impl TrackSegment {
@@ -35,6 +60,7 @@ impl TrackSegment {
             distance: None,
             default_platform_source: None,
             default_platform_target: None,
+            blocks: Vec::new(),
         }
     }
 
@@ -48,6 +74,7 @@ impl TrackSegment {
             distance: None,
             default_platform_source: None,
             default_platform_target: None,
+            blocks: Vec::new(),
         }
     }
 
@@ -106,6 +133,7 @@ mod tests {
             distance: Some(100.5),
             default_platform_source: None,
             default_platform_target: None,
+            blocks: Vec::new(),
         };
         assert_eq!(segment.tracks.len(), 1);
         assert_eq!(segment.distance, Some(100.5));

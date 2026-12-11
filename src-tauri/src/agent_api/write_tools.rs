@@ -309,7 +309,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Import a timetable file into the open project as one undoable step: a NIMBY Rails export (.json; by default builds stations and tracks, lays them out from coordinates, then adds every line with its schedule; options pick lines and passes), a CSV timetable (pass the config analyze_csv returns, edited as needed), or a JTrainGraph file (.fpl). The path must be in a folder the owner listed in Settings; files over 256 MiB are refused. Returns the new rev and created line ids."
+        description = "Import a timetable file into the open project as one undoable step: a NIMBY Rails export (.json; by default builds stations and tracks, lays them out from coordinates, then adds every line with its schedule and NIMBY ids; options pick lines and passes; sidecar_path adds an infrastructure sidecar, schema v1), a CSV timetable (pass the config analyze_csv returns, edited as needed), or a JTrainGraph file (.fpl). ApplySidecar applies a sidecar to the open project: track counts, loops, junctions and block signals per section, platform lengths, and train length, turnaround and fleet per line; lines on split sections keep running over both halves. Paths must be in a folder the owner listed in Settings; files over 256 MiB are refused. Returns the new rev, created line ids, and warnings for sidecar entries that could not be applied."
     )]
     async fn import(
         &self,

@@ -1274,6 +1274,7 @@ pub(super) mod tests {
             train_number: None,
             repeat_interval: Some(Duration::hours(1)),
             repeat_until: Some(before.last_departure),
+            external_ref: None,
         });
         let four_minutes = Duration::seconds(240);
         run(

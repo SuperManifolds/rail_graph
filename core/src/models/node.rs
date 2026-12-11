@@ -105,6 +105,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
         let node = Node::Junction(junction);
 
@@ -122,6 +123,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
         let node = Node::Junction(junction);
 
@@ -168,6 +170,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
         let node = Node::Junction(junction);
 

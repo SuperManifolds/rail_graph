@@ -1040,6 +1040,7 @@ mod tests {
                     destination_platform: 0,
                     duration: Some(Duration::minutes(10)),
                     wait_time: Duration::seconds(30),
+                    external_stop_idx: None,
                 },
                 RouteSegment {
                     edge_index: edge2.index(),
@@ -1048,6 +1049,7 @@ mod tests {
                     destination_platform: 0,
                     duration: Some(Duration::minutes(15)),
                     wait_time: Duration::seconds(30),
+                    external_stop_idx: None,
                 },
             ],
             return_route: vec![],
@@ -1071,6 +1073,12 @@ mod tests {
             style: crate::models::LineStyle::default(),
             forward_turnaround: false,
             return_turnaround: false,
+            external_id: None,
+            external_departures: Vec::new(),
+            train_length_m: None,
+            min_turnaround_s: None,
+            fleet_in_save: None,
+            external_template: Vec::new(),
         }
     }
 
@@ -1220,6 +1228,7 @@ mod tests {
                     destination_platform: 1,
                     duration: Some(Duration::minutes(15)),
                     wait_time: Duration::seconds(30),
+                    external_stop_idx: None,
                 },
                 RouteSegment {
                     edge_index: e2.index(),
@@ -1228,6 +1237,7 @@ mod tests {
                     destination_platform: 1,
                     duration: Some(Duration::minutes(10)),
                     wait_time: Duration::seconds(30),
+                    external_stop_idx: None,
                 },
             ];
 
@@ -1341,6 +1351,7 @@ mod tests {
                 train_number: None,
                 repeat_interval: None,
                 repeat_until: None,
+                external_ref: None,
             },
         ];
 
@@ -1370,6 +1381,7 @@ mod tests {
             train_number: None,
             repeat_interval: Some(Duration::zero()),
             repeat_until: None,
+            external_ref: None,
         }];
 
         let journeys = TrainJourney::generate_journeys(std::slice::from_ref(&line), &graph, Some(Weekday::Mon));
@@ -1445,6 +1457,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
         let idx_junction = graph.add_junction(junction);
         let idx_b = graph.add_or_get_station("Station B".to_string());
@@ -1465,7 +1478,8 @@ mod tests {
                     origin_platform: 0,
                     destination_platform: 0,
                     duration: Some(Duration::minutes(5)),
-                    wait_time: Duration::seconds(0), // No wait at junction
+                    wait_time: Duration::seconds(0), // No wait at junction,
+                    external_stop_idx: None,
                 },
                 RouteSegment {
                     edge_index: edge2.index(),
@@ -1474,6 +1488,7 @@ mod tests {
                     destination_platform: 0,
                     duration: Some(Duration::minutes(5)),
                     wait_time: Duration::seconds(30),
+                    external_stop_idx: None,
                 },
             ],
             return_route: vec![],
@@ -1497,6 +1512,12 @@ mod tests {
             style: crate::models::LineStyle::default(),
             forward_turnaround: false,
             return_turnaround: false,
+            external_id: None,
+            external_departures: Vec::new(),
+            train_length_m: None,
+            min_turnaround_s: None,
+            fleet_in_save: None,
+            external_template: Vec::new(),
         };
 
         let journeys = TrainJourney::generate_journeys(&[line], &graph, None);
@@ -1573,6 +1594,7 @@ mod tests {
                     destination_platform: 0,
                     duration: Some(Duration::minutes(12)), // Covers segments 0, 1, 2
                     wait_time: Duration::seconds(30),
+                    external_stop_idx: None,
                 },
                 RouteSegment {
                     edge_index: edge_bc.index(),
@@ -1581,6 +1603,7 @@ mod tests {
                     destination_platform: 0,
                     duration: None, // Gap
                     wait_time: Duration::seconds(30),
+                    external_stop_idx: None,
                 },
                 RouteSegment {
                     edge_index: edge_cd.index(),
@@ -1589,6 +1612,7 @@ mod tests {
                     destination_platform: 0,
                     duration: None, // Gap
                     wait_time: Duration::seconds(30),
+                    external_stop_idx: None,
                 },
                 RouteSegment {
                     edge_index: edge_de.index(),
@@ -1597,6 +1621,7 @@ mod tests {
                     destination_platform: 0,
                     duration: Some(Duration::minutes(6)), // Covers segments 3, 4
                     wait_time: Duration::seconds(30),
+                    external_stop_idx: None,
                 },
                 RouteSegment {
                     edge_index: edge_ef.index(),
@@ -1605,6 +1630,7 @@ mod tests {
                     destination_platform: 0,
                     duration: None, // Gap
                     wait_time: Duration::seconds(30),
+                    external_stop_idx: None,
                 },
             ],
             return_route: vec![],
@@ -1628,6 +1654,12 @@ mod tests {
             style: crate::models::LineStyle::default(),
             forward_turnaround: false,
             return_turnaround: false,
+            external_id: None,
+            external_departures: Vec::new(),
+            train_length_m: None,
+            min_turnaround_s: None,
+            fleet_in_save: None,
+            external_template: Vec::new(),
         };
 
         // Apply sync to create return route
@@ -1748,6 +1780,7 @@ mod tests {
                 destination_platform: 0,
                 duration: Some(Duration::minutes(10)), // Only covers segment 0
                 wait_time: Duration::seconds(30),
+                external_stop_idx: None,
             },
             RouteSegment {
                 edge_index: edge_bc.index(),
@@ -1756,6 +1789,7 @@ mod tests {
                 destination_platform: 0,
                 duration: None, // Standalone gap - not covered by anything
                 wait_time: Duration::seconds(30),
+                external_stop_idx: None,
             },
             RouteSegment {
                 edge_index: edge_cd.index(),
@@ -1764,6 +1798,7 @@ mod tests {
                 destination_platform: 0,
                 duration: Some(Duration::minutes(6)), // Covers segments 2-3 (but there's only seg 2, so just itself)
                 wait_time: Duration::seconds(30),
+                external_stop_idx: None,
             },
         ];
 
@@ -1820,6 +1855,12 @@ mod tests {
             style: crate::models::LineStyle::default(),
             forward_turnaround: false,
             return_turnaround: false,
+            external_id: None,
+            external_departures: Vec::new(),
+            train_length_m: None,
+            min_turnaround_s: None,
+            fleet_in_save: None,
+            external_template: Vec::new(),
         };
 
         line.apply_route_sync_if_enabled();

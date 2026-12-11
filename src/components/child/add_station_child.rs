@@ -21,9 +21,13 @@ pub fn AddStationChild(init: AddStationInit, session: String) -> impl IntoView {
     let (platforms, set_platforms) = create_signal(vec![
         Platform {
             name: "1".to_string(),
+            length_m: None,
+            arrive_from: Vec::new(),
         },
         Platform {
             name: "2".to_string(),
+            length_m: None,
+            arrive_from: Vec::new(),
         },
     ]);
 

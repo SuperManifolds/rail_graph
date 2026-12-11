@@ -7,8 +7,8 @@ use super::line::resolve_station;
 use super::{ApplyCtx, FieldSet, ObjectId, OpError, OpOutcome};
 use crate::import::create_tracks_with_count;
 use crate::models::{
-    Junction, Junctions, Platform, Project, RailwayGraph, Stations, Track, TrackDirection,
-    TrackHandedness, Tracks,
+    BlockBoundary, Junction, Junctions, Platform, Project, RailwayGraph, Stations, Track,
+    TrackDirection, TrackHandedness, Tracks,
 };
 
 /// Where a station added next to its `connect_to` station goes, relative to it.
@@ -352,7 +352,11 @@ fn single_track() -> Vec<Track> {
 fn platforms_from_names(names: &[String]) -> Vec<Platform> {
     names
         .iter()
-        .map(|name| Platform { name: name.clone() })
+        .map(|name| Platform {
+            name: name.clone(),
+            length_m: None,
+            arrive_from: Vec::new(),
+        })
         .collect()
 }
 
@@ -613,6 +617,15 @@ pub(crate) fn split_edge_with_node(
     };
     let tracks = segment.tracks.clone();
     let distance = segment.distance;
+    let split_km = distance.map(|km| km * at);
+    let (blocks_before, mut blocks_after): (Vec<BlockBoundary>, Vec<BlockBoundary>) = segment
+        .blocks
+        .iter()
+        .cloned()
+        .partition(|block| split_km.is_none_or(|km| block.at_km < km));
+    for block in &mut blocks_after {
+        block.at_km -= split_km.unwrap_or(0.0);
+    }
     let track_count = tracks.len();
     let platform_count = graph
         .graph
@@ -621,8 +634,13 @@ pub(crate) fn split_edge_with_node(
         .map_or(1, |station| station.platforms.len());
 
     graph.graph.remove_edge(edge);
-    let first = graph.add_track(from, node, tracks.clone(), distance.map(|km| km * at));
+    let first = graph.add_track(from, node, tracks.clone(), split_km);
     let second = graph.add_track(node, to, tracks, distance.map(|km| km * (1.0 - at)));
+    for (half, blocks) in [(first, blocks_before), (second, blocks_after)] {
+        if let Some(segment) = graph.graph.edge_weight_mut(half) {
+            segment.blocks = blocks;
+        }
+    }
 
     if allow_through_traffic {
         if let Some(junction) = graph.get_junction_mut(node) {
@@ -672,6 +690,7 @@ fn insert_junction(
         routing_rules: vec![],
         label_position: None,
         external_id: None,
+        grade_separated: false,
     });
     let (first, second) = split_edge_with_node(project, edge, junction, at, true);
     let junction_id = ctx.generations.node_id(junction);
@@ -908,7 +927,11 @@ fn edit_junction(
 
 fn add_numbered_platform(platforms: &mut Vec<Platform>) {
     let name = (platforms.len() + 1).to_string();
-    platforms.push(Platform { name });
+    platforms.push(Platform {
+        name,
+        length_m: None,
+        arrive_from: Vec::new(),
+    });
 }
 
 fn remove_last_platform(platforms: &mut Vec<Platform>) {
@@ -1383,6 +1406,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         });
         let junction_id = IdGenerations::default().node_id(junction);
         assert!(matches!(

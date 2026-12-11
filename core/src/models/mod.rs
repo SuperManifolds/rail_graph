@@ -20,13 +20,13 @@ pub use keyboard_shortcuts::{
     get_all_shortcut_definitions, is_new_window_shortcut, KeyboardShortcut, KeyboardShortcuts,
     ShortcutCategory, ShortcutEntry, ShortcutMetadata, ShortcutScope,
 };
-pub use line::{Line, LineStyle, ScheduleMode, ManualDeparture, RouteSegment, generate_random_color};
+pub use line::{ExternalRunRef, Line, LineStyle, ScheduleMode, ManualDeparture, RouteSegment, generate_random_color};
 pub use line_tree::{build_tree, find_folder_children, find_item_context, is_folder_ancestor, TreeItem};
 pub use node::Node;
 pub use project::{Project, ProjectMetadata, Legend, SpacingMode, ProjectSettings, TrackHandedness, LineSortMode, WindowLayout, WindowBounds, CURRENT_PROJECT_VERSION};
 pub use railway_graph::{RailwayGraph, Stations, Tracks, Routes, Junctions};
 pub use station::{StationNode, Platform, LabelPosition};
-pub use track::{TrackSegment, Track, TrackDirection};
+pub use track::{BlockBoundary, BlockDirection, TrackSegment, Track, TrackDirection};
 pub use undo::{Capture, UndoEntry, UndoManager, UNDO_COALESCE_MS, UNDO_DEPTH};
 pub use user_settings::UserSettings;
 pub use view::{GraphView, ViewportState};

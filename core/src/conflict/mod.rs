@@ -418,8 +418,8 @@ mod tests {
         if let Some(station_node) = graph.graph.node_weight_mut(station_idx) {
             if let Some(station) = station_node.as_station_mut() {
                 station.platforms = vec![
-                    crate::models::Platform { name: "1".to_string() },
-                    crate::models::Platform { name: "2".to_string() },
+                    crate::models::Platform { name: "1".to_string(), length_m: None, arrive_from: Vec::new() },
+                    crate::models::Platform { name: "2".to_string(), length_m: None, arrive_from: Vec::new() },
                 ];
             }
         }

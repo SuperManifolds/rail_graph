@@ -749,6 +749,7 @@ mod tests {
             destination_platform: 0,
             duration: Some(chrono::Duration::minutes(RUN_MINUTES)),
             wait_time: chrono::Duration::seconds(30),
+            external_stop_idx: None,
         };
         line.forward_route = vec![segment(ab), segment(bc)];
         line.frequency = chrono::Duration::minutes(HEADWAY_MINUTES);

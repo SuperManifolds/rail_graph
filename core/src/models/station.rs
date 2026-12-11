@@ -16,12 +16,19 @@ pub enum LabelPosition {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Platform {
     pub name: String,
+    /// Usable stopping length in metres.
+    #[serde(default)]
+    pub length_m: Option<f64>,
+    /// NIMBY ids of the neighbouring stations a train may arrive from;
+    /// empty means any. Stored, not enforced.
+    #[serde(default)]
+    pub arrive_from: Vec<String>,
 }
 
 pub fn default_platforms() -> Vec<Platform> {
     vec![
-        Platform { name: "1".to_string() },
-        Platform { name: "2".to_string() },
+        Platform { name: "1".to_string(), length_m: None, arrive_from: Vec::new() },
+        Platform { name: "2".to_string(), length_m: None, arrive_from: Vec::new() },
     ]
 }
 
@@ -59,7 +66,7 @@ mod tests {
             name: "Test Station".to_string(),
             position: Some((10.0, 20.0)),
             passing_loop: true,
-            platforms: vec![Platform { name: "A".to_string() }],
+            platforms: vec![Platform { name: "A".to_string(), length_m: None, arrive_from: Vec::new() }],
             label_position: None,
             external_id: None,
         };
@@ -73,7 +80,7 @@ mod tests {
 
     #[test]
     fn test_platform_creation() {
-        let platform = Platform { name: "Platform 1".to_string() };
+        let platform = Platform { name: "Platform 1".to_string(), length_m: None, arrive_from: Vec::new() };
         assert_eq!(platform.name, "Platform 1");
     }
 }

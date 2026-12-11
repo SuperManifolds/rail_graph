@@ -1,0 +1,1238 @@
+//! NIMBY Rails infrastructure sidecar, schema v1
+//! (`docs/agent-api/sidecar-schema-v1.md`): real track counts, loops,
+//! platform lengths and block signals read from the game, applied to the
+//! graph the NIMBY importer built from the timetable export.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use petgraph::stable_graph::{EdgeIndex, NodeIndex};
+use petgraph::visit::EdgeRef;
+use petgraph::Direction;
+use serde::Deserialize;
+
+use super::nimby::{
+    normalize_platform_name, DISTANCE_TOLERANCE_PERCENT, METERS_PER_KM,
+    PASSING_LOOP_WAYPOINT_TOLERANCE,
+};
+use crate::models::{
+    BlockBoundary, BlockDirection, Junction, Junctions, Line, Node, Platform, Project,
+    RailwayGraph, StationNode, Track, TrackDirection, Tracks,
+};
+use crate::ops::split_edge_with_node;
+
+/// The only `schema` value this reader accepts.
+pub const SIDECAR_SCHEMA: &str = "nimby-railgraph-sidecar";
+/// The only `version` this reader accepts.
+pub const SIDECAR_VERSION: u32 = 1;
+/// A split point this close to an existing chain node (in sidecar km) uses
+/// the node instead of splitting next to it.
+const NODE_SNAP_KM: f64 = 0.05;
+/// Tracks of a crossing loop when the sidecar leaves `tracks` out.
+const DEFAULT_LOOP_TRACKS: usize = 2;
+/// Name of a crossing loop when the sidecar leaves `name` out.
+const DEFAULT_LOOP_NAME: &str = "Passing Loop";
+/// How many ids a summary warning lists before it only counts.
+const MAX_LISTED_IDS: usize = 5;
+
+#[derive(Debug, Deserialize)]
+struct Header {
+    schema: String,
+    version: u32,
+}
+
+/// A parsed sidecar. Unknown fields are ignored.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Sidecar {
+    #[serde(default)]
+    pub source: SidecarSource,
+    #[serde(default)]
+    pub stations: Vec<SidecarStation>,
+    #[serde(default)]
+    pub sections: Vec<SidecarSection>,
+    #[serde(default)]
+    pub lines: Vec<SidecarLine>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SidecarSource {
+    /// `clock_epoch_s` of the export the sidecar was read alongside.
+    #[serde(default)]
+    pub export_clock_epoch_s: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SidecarStation {
+    pub id: String,
+    #[serde(default)]
+    pub platforms: Vec<SidecarPlatform>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SidecarPlatform {
+    pub name: String,
+    #[serde(default)]
+    pub length_m: Option<f64>,
+    #[serde(default)]
+    pub arrive_from: Option<Vec<String>>,
+}
+
+/// Direction of a track, relative to the section's `from` -> `to`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SidecarTrackDirection {
+    Bidirectional,
+    Forward,
+    Backward,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SidecarTrack {
+    pub direction: SidecarTrackDirection,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SidecarTrackChange {
+    pub km: f64,
+    pub tracks: Vec<SidecarTrack>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SidecarLoop {
+    pub km: f64,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub usable_length_m: Option<f64>,
+    #[serde(default)]
+    pub tracks: Option<usize>,
+    #[serde(default)]
+    pub stops: bool,
+}
+
+/// Direction a block signal governs, relative to the section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SidecarBlockDirection {
+    Forward,
+    Backward,
+    Both,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SidecarBlock {
+    pub km: f64,
+    pub track: usize,
+    pub direction: SidecarBlockDirection,
+    #[serde(default)]
+    pub signal_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SidecarJunction {
+    pub km: f64,
+    #[serde(default)]
+    pub to_station: Option<String>,
+    /// The diverging route crosses an opposing track at grade. Default true.
+    #[serde(default)]
+    pub flat: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SidecarSection {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub length_km: Option<f64>,
+    #[serde(default)]
+    pub tracks: Option<Vec<SidecarTrack>>,
+    #[serde(default)]
+    pub track_changes: Vec<SidecarTrackChange>,
+    #[serde(default)]
+    pub loops: Vec<SidecarLoop>,
+    #[serde(default)]
+    pub blocks: Vec<SidecarBlock>,
+    #[serde(default)]
+    pub junctions: Vec<SidecarJunction>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SidecarLine {
+    pub id: String,
+    #[serde(default)]
+    pub train_length_m: Option<f64>,
+    #[serde(default)]
+    pub min_turnaround_s: Option<i64>,
+    #[serde(default)]
+    pub trains: Option<u32>,
+}
+
+/// What applying a sidecar did, and what it could not use.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SidecarReport {
+    pub warnings: Vec<String>,
+    pub sections_applied: usize,
+    pub loops_replaced: usize,
+    pub loops_inserted: usize,
+    /// Junction nodes inserted for track changes and junctions.
+    pub junctions_inserted: usize,
+    pub branches_connected: usize,
+    pub blocks: usize,
+    pub edges_retracked: usize,
+    pub platforms_matched: usize,
+    pub lines_matched: usize,
+}
+
+impl SidecarReport {
+    /// One line with the counts, for logs.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        format!(
+            "sections={} loops_replaced={} loops_inserted={} junctions_inserted={} branches={} blocks={} edges_retracked={} platforms={} lines={} warnings={}",
+            self.sections_applied,
+            self.loops_replaced,
+            self.loops_inserted,
+            self.junctions_inserted,
+            self.branches_connected,
+            self.blocks,
+            self.edges_retracked,
+            self.platforms_matched,
+            self.lines_matched,
+            self.warnings.len()
+        )
+    }
+
+    fn warn(&mut self, message: String) {
+        log::warn!("NIMBY sidecar: {message}");
+        self.warnings.push(message);
+    }
+
+    /// One warning for every id in `ids`, listing the first few.
+    fn warn_ids(&mut self, what: &str, ids: &[&str]) {
+        if ids.is_empty() {
+            return;
+        }
+        let listed = ids
+            .iter()
+            .take(MAX_LISTED_IDS)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = ids.len().saturating_sub(MAX_LISTED_IDS);
+        let tail = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        self.warn(format!("{} {what}: {listed}{tail}", ids.len()));
+    }
+}
+
+/// Parse a sidecar, refusing any schema or version but v1.
+///
+/// # Errors
+/// When the text is not JSON, names another schema or version, or does not
+/// match schema v1.
+pub fn parse_sidecar(text: &str) -> Result<Sidecar, String> {
+    let header: Header =
+        serde_json::from_str(text).map_err(|e| format!("not a sidecar file: {e}"))?;
+    if header.schema != SIDECAR_SCHEMA {
+        return Err(format!(
+            "sidecar schema is '{}', expected '{SIDECAR_SCHEMA}'",
+            header.schema
+        ));
+    }
+    if header.version != SIDECAR_VERSION {
+        return Err(format!(
+            "sidecar version {} is not supported, only version {SIDECAR_VERSION}",
+            header.version
+        ));
+    }
+    serde_json::from_str(text).map_err(|e| format!("sidecar does not match schema v1: {e}"))
+}
+
+/// Warn when the sidecar was read alongside another export than this one.
+pub fn check_clock(
+    sidecar: &Sidecar,
+    export_clock_epoch_s: Option<i64>,
+    report: &mut SidecarReport,
+) {
+    let (Some(sidecar_clock), Some(export_clock)) =
+        (sidecar.source.export_clock_epoch_s, export_clock_epoch_s)
+    else {
+        return;
+    };
+    if sidecar_clock != export_clock {
+        report.warn(format!(
+            "sidecar was read alongside the export at clock {sidecar_clock}, this export is at clock {export_clock}"
+        ));
+    }
+}
+
+/// Imported stations by NIMBY id.
+fn stations_by_id(graph: &RailwayGraph) -> HashMap<String, NodeIndex> {
+    graph
+        .graph
+        .node_indices()
+        .filter_map(|node| {
+            let id = graph.graph[node].as_station()?.external_id.clone()?;
+            Some((id, node))
+        })
+        .collect()
+}
+
+/// Apply every section to the graph: tracks, loops, junctions and blocks.
+/// Lines already in the project follow each split, and their track choices
+/// are corrected on every edge whose tracks changed.
+pub fn apply_sections(project: &mut Project, sidecar: &Sidecar, report: &mut SidecarReport) {
+    let stations = stations_by_id(&project.graph);
+    let mut retracked: HashSet<usize> = HashSet::new();
+    for section in &sidecar.sections {
+        let Some((from, to)) = section_ends(section, &stations, report) else {
+            continue;
+        };
+        let Some(chain) = find_chain(&project.graph, from, to) else {
+            report.warn(format!(
+                "section {} -> {} maps to no chain of edges through loops and junctions; skipped",
+                section.from, section.to
+            ));
+            continue;
+        };
+        let mut chain = SectionChain::new(&project.graph, chain);
+        let Some(scale) = chain.scale(section, report) else {
+            continue;
+        };
+        let context = SectionContext {
+            section,
+            scale,
+            ends: (from, to),
+            stations: &stations,
+        };
+        replace_and_insert_loops(project, &mut chain, &context, report);
+        insert_junctions(project, &mut chain, &context, report);
+        retracked.extend(apply_tracks(&mut project.graph, &chain, &context));
+        apply_blocks(&mut project.graph, &chain, &context, report);
+        report.sections_applied += 1;
+    }
+    report.edges_retracked = retracked.len();
+    let graph = &project.graph;
+    for line in &mut project.lines {
+        let uses_retracked = line
+            .forward_route
+            .iter()
+            .chain(&line.return_route)
+            .any(|segment| retracked.contains(&segment.edge_index));
+        if uses_retracked {
+            line.validate_and_fix_track_indices(graph);
+        }
+    }
+}
+
+fn section_ends(
+    section: &SidecarSection,
+    stations: &HashMap<String, NodeIndex>,
+    report: &mut SidecarReport,
+) -> Option<(NodeIndex, NodeIndex)> {
+    let from = stations.get(&section.from);
+    let to = stations.get(&section.to);
+    if let (Some(&from), Some(&to)) = (from, to) {
+        return Some((from, to));
+    }
+    report.warn(format!(
+        "section {} -> {} names a station the project does not have; skipped",
+        section.from, section.to
+    ));
+    None
+}
+
+/// Whether a chain may pass through `node`: a passing loop or a junction.
+fn is_chain_node(graph: &RailwayGraph, node: NodeIndex) -> bool {
+    match &graph.graph[node] {
+        Node::Station(station) => station.passing_loop,
+        Node::Junction(_) => true,
+    }
+}
+
+/// The fewest edges from `from` to `to` that pass only through passing
+/// loops and junctions, each with whether it runs source -> target in the
+/// `from` -> `to` direction.
+#[must_use]
+pub fn find_chain(
+    graph: &RailwayGraph,
+    from: NodeIndex,
+    to: NodeIndex,
+) -> Option<Vec<(EdgeIndex, bool)>> {
+    let mut came_from: HashMap<NodeIndex, (NodeIndex, EdgeIndex, bool)> = HashMap::new();
+    let mut queue = VecDeque::from([from]);
+    let mut seen = HashSet::from([from]);
+    while let Some(node) = queue.pop_front() {
+        let outgoing = graph
+            .graph
+            .edges_directed(node, Direction::Outgoing)
+            .map(|edge| (edge.id(), edge.target(), true));
+        let incoming = graph
+            .graph
+            .edges_directed(node, Direction::Incoming)
+            .map(|edge| (edge.id(), edge.source(), false));
+        for (edge, next, along) in outgoing.chain(incoming) {
+            if next != to && (!is_chain_node(graph, next) || seen.contains(&next)) {
+                continue;
+            }
+            came_from.insert(next, (node, edge, along));
+            if next == to {
+                return Some(walk_back(&came_from, from, to));
+            }
+            seen.insert(next);
+            queue.push_back(next);
+        }
+    }
+    None
+}
+
+fn walk_back(
+    came_from: &HashMap<NodeIndex, (NodeIndex, EdgeIndex, bool)>,
+    from: NodeIndex,
+    to: NodeIndex,
+) -> Vec<(EdgeIndex, bool)> {
+    let mut chain = Vec::new();
+    let mut node = to;
+    while node != from {
+        let Some(&(previous, edge, along)) = came_from.get(&node) else {
+            break;
+        };
+        chain.push((edge, along));
+        node = previous;
+    }
+    chain.reverse();
+    chain
+}
+
+/// One edge of a section's chain, with its span in graph km from `from`.
+#[derive(Debug, Clone, Copy)]
+struct ChainEdge {
+    edge: EdgeIndex,
+    /// The edge runs source -> target in the section's direction.
+    along: bool,
+    start: f64,
+    end: f64,
+}
+
+impl ChainEdge {
+    /// Distance from the edge's source to chain position `at`.
+    fn offset_from_source(&self, at: f64) -> f64 {
+        if self.along {
+            at - self.start
+        } else {
+            self.end - at
+        }
+    }
+}
+
+/// A section's edges in order from `from` to `to`.
+struct SectionChain {
+    edges: Vec<ChainEdge>,
+    total: f64,
+}
+
+impl SectionChain {
+    fn new(graph: &RailwayGraph, chain: Vec<(EdgeIndex, bool)>) -> Self {
+        let mut edges = Vec::with_capacity(chain.len());
+        let mut at = 0.0;
+        for (edge, along) in chain {
+            let length = graph
+                .graph
+                .edge_weight(edge)
+                .and_then(|segment| segment.distance)
+                .unwrap_or(0.0);
+            edges.push(ChainEdge {
+                edge,
+                along,
+                start: at,
+                end: at + length,
+            });
+            at += length;
+        }
+        Self { edges, total: at }
+    }
+
+    /// Sidecar km per graph km, with a warning when the two lengths differ
+    /// by more than the importer's distance tolerance. `None` when the chain
+    /// has no distances to place anything by.
+    fn scale(&self, section: &SidecarSection, report: &mut SidecarReport) -> Option<f64> {
+        if self.total <= 0.0 {
+            report.warn(format!(
+                "section {} -> {} has no track distances to place km values by; skipped",
+                section.from, section.to
+            ));
+            return None;
+        }
+        let Some(length_km) = section.length_km.filter(|km| *km > 0.0) else {
+            return Some(1.0);
+        };
+        if (length_km - self.total).abs() > self.total * DISTANCE_TOLERANCE_PERCENT {
+            report.warn(format!(
+                "section {} -> {} is {length_km} km in the sidecar but {:.3} km in the project",
+                section.from, section.to, self.total
+            ));
+        }
+        Some(length_km / self.total)
+    }
+
+    /// Nodes between the chain's edges, with their chain positions.
+    fn inner_nodes(&self, graph: &RailwayGraph) -> Vec<(NodeIndex, f64)> {
+        self.edges
+            .windows(2)
+            .filter_map(|pair| {
+                let node = shared_node(graph, pair[0].edge, pair[1].edge)?;
+                Some((node, pair[0].end))
+            })
+            .collect()
+    }
+
+    /// The chain node within `NODE_SNAP_KM` of chain position `at`, the
+    /// section's ends included.
+    fn node_near(
+        &self,
+        graph: &RailwayGraph,
+        at: f64,
+        snap: f64,
+        ends: (NodeIndex, NodeIndex),
+    ) -> Option<NodeIndex> {
+        if at <= snap {
+            return Some(ends.0);
+        }
+        if at >= self.total - snap {
+            return Some(ends.1);
+        }
+        self.inner_nodes(graph)
+            .into_iter()
+            .find(|(_, position)| (position - at).abs() <= snap)
+            .map(|(node, _)| node)
+    }
+
+    /// The chain edge that holds chain position `at`.
+    fn edge_at(&self, at: f64) -> Option<usize> {
+        self.edges
+            .iter()
+            .position(|edge| at < edge.end)
+            .or_else(|| self.edges.len().checked_sub(1))
+    }
+
+    /// Split the chain edge holding `at` through `node`; returns false when
+    /// `at` lies on no edge's interior.
+    fn split(&mut self, project: &mut Project, at: f64, node: NodeIndex) -> bool {
+        let Some(index) = self.edge_at(at) else {
+            return false;
+        };
+        let edge = self.edges[index];
+        let length = edge.end - edge.start;
+        if length <= 0.0 {
+            return false;
+        }
+        let fraction = edge.offset_from_source(at) / length;
+        place_between(&mut project.graph, edge.edge, node, fraction);
+        let is_junction = project.graph.graph[node].is_junction();
+        let (first, second) = split_edge_with_node(project, edge.edge, node, fraction, is_junction);
+        let (near, far) = if edge.along {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let halves = [
+            ChainEdge {
+                edge: near,
+                along: edge.along,
+                start: edge.start,
+                end: at,
+            },
+            ChainEdge {
+                edge: far,
+                along: edge.along,
+                start: at,
+                end: edge.end,
+            },
+        ];
+        self.edges.splice(index..=index, halves);
+        true
+    }
+}
+
+fn shared_node(graph: &RailwayGraph, a: EdgeIndex, b: EdgeIndex) -> Option<NodeIndex> {
+    let (a1, a2) = graph.graph.edge_endpoints(a)?;
+    let (b1, b2) = graph.graph.edge_endpoints(b)?;
+    [a1, a2].into_iter().find(|node| *node == b1 || *node == b2)
+}
+
+/// Put `node` at `fraction` of the way from `edge`'s source to its target,
+/// when both ends have a position.
+fn place_between(graph: &mut RailwayGraph, edge: EdgeIndex, node: NodeIndex, fraction: f64) {
+    let position = graph
+        .graph
+        .edge_endpoints(edge)
+        .and_then(|(source, target)| {
+            let (sx, sy) = graph.graph.node_weight(source)?.position()?;
+            let (tx, ty) = graph.graph.node_weight(target)?.position()?;
+            Some((sx + (tx - sx) * fraction, sy + (ty - sy) * fraction))
+        });
+    if let Some(weight) = graph.graph.node_weight_mut(node) {
+        weight.set_position(position);
+    }
+}
+
+/// What one section's application needs besides the chain.
+struct SectionContext<'a> {
+    section: &'a SidecarSection,
+    /// Sidecar km per graph km.
+    scale: f64,
+    ends: (NodeIndex, NodeIndex),
+    stations: &'a HashMap<String, NodeIndex>,
+}
+
+impl SectionContext<'_> {
+    /// Chain position (graph km) of a sidecar km value.
+    fn at(&self, km: f64) -> f64 {
+        km / self.scale
+    }
+
+    fn snap(&self) -> f64 {
+        NODE_SNAP_KM / self.scale
+    }
+
+    fn name(&self) -> String {
+        format!("{} -> {}", self.section.from, self.section.to)
+    }
+}
+
+/// Numbered loop platforms, each `length_m` long, keeping the names of
+/// platforms the loop already has.
+fn loop_platforms(existing: &[Platform], tracks: usize, length_m: Option<f64>) -> Vec<Platform> {
+    (0..tracks.max(1))
+        .map(|index| Platform {
+            name: existing
+                .get(index)
+                .map_or_else(|| (index + 1).to_string(), |platform| platform.name.clone()),
+            length_m,
+            arrive_from: Vec::new(),
+        })
+        .collect()
+}
+
+/// Rename and re-platform an existing loop node.
+fn update_loop(graph: &mut RailwayGraph, node: NodeIndex, sidecar_loop: &SidecarLoop) {
+    let Some(station) = graph
+        .graph
+        .node_weight_mut(node)
+        .and_then(Node::as_station_mut)
+    else {
+        return;
+    };
+    if let Some(name) = &sidecar_loop.name {
+        station.name.clone_from(name);
+    }
+    let tracks = sidecar_loop
+        .tracks
+        .unwrap_or(station.platforms.len().max(DEFAULT_LOOP_TRACKS));
+    station.platforms = loop_platforms(&station.platforms, tracks, sidecar_loop.usable_length_m);
+}
+
+fn new_loop(sidecar_loop: &SidecarLoop) -> StationNode {
+    StationNode {
+        name: sidecar_loop
+            .name
+            .clone()
+            .unwrap_or_else(|| DEFAULT_LOOP_NAME.to_string()),
+        position: None,
+        passing_loop: true,
+        platforms: loop_platforms(
+            &[],
+            sidecar_loop.tracks.unwrap_or(DEFAULT_LOOP_TRACKS),
+            sidecar_loop.usable_length_m,
+        ),
+        label_position: None,
+        external_id: None,
+    }
+}
+
+/// Loops that are not NIMBY stations replace the nearest synthesized loop
+/// node within the importer's waypoint tolerance, or split the chain.
+fn replace_and_insert_loops(
+    project: &mut Project,
+    chain: &mut SectionChain,
+    context: &SectionContext,
+    report: &mut SidecarReport,
+) {
+    let tolerance = PASSING_LOOP_WAYPOINT_TOLERANCE / METERS_PER_KM / context.scale;
+    let mut candidates: Vec<(NodeIndex, f64)> = chain
+        .inner_nodes(&project.graph)
+        .into_iter()
+        .filter(|(node, _)| {
+            project.graph.graph[*node]
+                .as_station()
+                .is_some_and(|station| station.passing_loop && station.external_id.is_none())
+        })
+        .collect();
+    let mut inserts = Vec::new();
+    for sidecar_loop in context.section.loops.iter().filter(|l| !l.stops) {
+        let at = context.at(sidecar_loop.km);
+        let nearest = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, position))| (position - at).abs() <= tolerance)
+            .min_by(|(_, (_, a)), (_, (_, b))| (a - at).abs().total_cmp(&(b - at).abs()))
+            .map(|(index, _)| index);
+        match nearest {
+            Some(index) => {
+                let (node, _) = candidates.swap_remove(index);
+                update_loop(&mut project.graph, node, sidecar_loop);
+                report.loops_replaced += 1;
+            }
+            None => inserts.push((at, sidecar_loop)),
+        }
+    }
+    for (at, sidecar_loop) in inserts {
+        if chain
+            .node_near(&project.graph, at, context.snap(), context.ends)
+            .is_some()
+        {
+            report.warn(format!(
+                "section {}: loop at km {} sits on an existing node; skipped",
+                context.name(),
+                sidecar_loop.km
+            ));
+            continue;
+        }
+        let node = project
+            .graph
+            .graph
+            .add_node(Node::Station(new_loop(sidecar_loop)));
+        if chain.split(project, at, node) {
+            report.loops_inserted += 1;
+        } else {
+            project.graph.graph.remove_node(node);
+        }
+    }
+}
+
+/// Track changes and junctions split the chain with a junction node, or use
+/// a chain node already at their km.
+fn insert_junctions(
+    project: &mut Project,
+    chain: &mut SectionChain,
+    context: &SectionContext,
+    report: &mut SidecarReport,
+) {
+    let changes = context
+        .section
+        .track_changes
+        .iter()
+        .map(|change| (change.km, None));
+    let junctions = context
+        .section
+        .junctions
+        .iter()
+        .map(|junction| (junction.km, Some(junction)));
+    for (km, junction) in changes.chain(junctions) {
+        let at = context.at(km);
+        let existing = chain.node_near(&project.graph, at, context.snap(), context.ends);
+        let Some(node) = existing.or_else(|| split_with_junction(project, chain, at, report))
+        else {
+            continue;
+        };
+        if let Some(junction) = junction {
+            connect_branch(project, node, at, chain.total, junction, context, report);
+        }
+    }
+}
+
+/// Split the chain at `at` with a new junction; `None` when `at` lies on no
+/// edge's interior.
+fn split_with_junction(
+    project: &mut Project,
+    chain: &mut SectionChain,
+    at: f64,
+    report: &mut SidecarReport,
+) -> Option<NodeIndex> {
+    let node = project.graph.add_junction(Junction {
+        name: None,
+        position: None,
+        routing_rules: Vec::new(),
+        label_position: None,
+        external_id: None,
+        grade_separated: false,
+    });
+    if !chain.split(project, at, node) {
+        project.graph.graph.remove_node(node);
+        return None;
+    }
+    report.junctions_inserted += 1;
+    Some(node)
+}
+
+/// Mark the junction's grade separation and join it to the branch station
+/// when the importer built that station.
+fn connect_branch(
+    project: &mut Project,
+    node: NodeIndex,
+    at: f64,
+    total: f64,
+    junction: &SidecarJunction,
+    context: &SectionContext,
+    report: &mut SidecarReport,
+) {
+    let graph = &mut project.graph;
+    let Some(existing) = graph.get_junction_mut(node) else {
+        report.warn(format!(
+            "section {}: junction at km {} falls on a station; skipped",
+            context.name(),
+            junction.km
+        ));
+        return;
+    };
+    existing.grade_separated = !junction.flat.unwrap_or(true);
+    let Some(branch) = junction
+        .to_station
+        .as_ref()
+        .and_then(|id| context.stations.get(id).copied())
+    else {
+        return;
+    };
+    let (from, to) = context.ends;
+    let joined = graph.graph.find_edge(node, branch).is_some()
+        || graph.graph.find_edge(branch, node).is_some();
+    if branch == from || branch == to || joined {
+        return;
+    }
+    let distance = branch_distance(graph, from, branch, at)
+        .or_else(|| branch_distance(graph, to, branch, total - at));
+    let tracks = super::shared::create_tracks_with_count(1, project.settings.track_handedness);
+    project.graph.add_track(node, branch, tracks, distance);
+    report.branches_connected += 1;
+}
+
+/// The branch length from a junction `along` km out of `end`, when the
+/// importer built a direct edge from `end` to the branch station.
+fn branch_distance(
+    graph: &RailwayGraph,
+    end: NodeIndex,
+    branch: NodeIndex,
+    along: f64,
+) -> Option<f64> {
+    let edge = graph
+        .graph
+        .find_edge(end, branch)
+        .or_else(|| graph.graph.find_edge(branch, end))?;
+    let direct = graph.graph.edge_weight(edge)?.distance?;
+    Some(direct - along).filter(|km| *km > 0.0)
+}
+
+fn track_direction(direction: SidecarTrackDirection, along: bool) -> TrackDirection {
+    match (direction, along) {
+        (SidecarTrackDirection::Bidirectional, _) => TrackDirection::Bidirectional,
+        (SidecarTrackDirection::Forward, true) | (SidecarTrackDirection::Backward, false) => {
+            TrackDirection::Forward
+        }
+        (SidecarTrackDirection::Backward, true) | (SidecarTrackDirection::Forward, false) => {
+            TrackDirection::Backward
+        }
+    }
+}
+
+fn block_direction(direction: SidecarBlockDirection, along: bool) -> BlockDirection {
+    match (direction, along) {
+        (SidecarBlockDirection::Both, _) => BlockDirection::Both,
+        (SidecarBlockDirection::Forward, true) | (SidecarBlockDirection::Backward, false) => {
+            BlockDirection::Forward
+        }
+        (SidecarBlockDirection::Backward, true) | (SidecarBlockDirection::Forward, false) => {
+            BlockDirection::Backward
+        }
+    }
+}
+
+/// The track layout in force at chain position `at`: the last change at or
+/// before it, else the section's own.
+fn tracks_at<'a>(context: &SectionContext<'a>, at: f64) -> Option<&'a [SidecarTrack]> {
+    context
+        .section
+        .track_changes
+        .iter()
+        .filter(|change| context.at(change.km) <= at)
+        .max_by(|a, b| a.km.total_cmp(&b.km))
+        .map(|change| change.tracks.as_slice())
+        .or(context.section.tracks.as_deref())
+}
+
+/// Set each chain edge's tracks, oriented to the edge. Returns the edges
+/// whose tracks changed.
+fn apply_tracks(
+    graph: &mut RailwayGraph,
+    chain: &SectionChain,
+    context: &SectionContext,
+) -> Vec<usize> {
+    let mut changed = Vec::new();
+    for edge in &chain.edges {
+        let Some(layout) = tracks_at(context, (edge.start + edge.end) / 2.0) else {
+            continue;
+        };
+        let tracks: Vec<Track> = layout
+            .iter()
+            .map(|track| Track {
+                direction: track_direction(track.direction, edge.along),
+            })
+            .collect();
+        let Some(segment) = graph.graph.edge_weight_mut(edge.edge) else {
+            continue;
+        };
+        if !tracks.is_empty() && segment.tracks != tracks {
+            segment.tracks = tracks;
+            changed.push(edge.edge.index());
+        }
+    }
+    changed
+}
+
+/// Replace the chain edges' blocks with the section's, measured from each
+/// edge's source.
+fn apply_blocks(
+    graph: &mut RailwayGraph,
+    chain: &SectionChain,
+    context: &SectionContext,
+    report: &mut SidecarReport,
+) {
+    for edge in &chain.edges {
+        if let Some(segment) = graph.graph.edge_weight_mut(edge.edge) {
+            segment.blocks.clear();
+        }
+    }
+    for block in &context.section.blocks {
+        let at = context.at(block.km);
+        let Some(edge) = chain.edge_at(at).map(|index| chain.edges[index]) else {
+            continue;
+        };
+        let Some(segment) = graph.graph.edge_weight_mut(edge.edge) else {
+            continue;
+        };
+        if block.track >= segment.tracks.len() {
+            report.warn(format!(
+                "section {}: block at km {} names track {} of {}; skipped",
+                context.name(),
+                block.km,
+                block.track,
+                segment.tracks.len()
+            ));
+            continue;
+        }
+        segment.blocks.push(BlockBoundary {
+            at_km: edge
+                .offset_from_source(at)
+                .clamp(0.0, edge.end - edge.start),
+            track: block.track,
+            direction: block_direction(block.direction, edge.along),
+            signal_id: block.signal_id.clone(),
+        });
+        segment.blocks.sort_by(|a, b| a.at_km.total_cmp(&b.at_km));
+        report.blocks += 1;
+    }
+}
+
+/// Set platform lengths and arrival sides on the stations' platforms,
+/// matched by normalized platform name.
+pub fn apply_stations(graph: &mut RailwayGraph, sidecar: &Sidecar, report: &mut SidecarReport) {
+    let stations = stations_by_id(graph);
+    let mut missing: Vec<&str> = Vec::new();
+    let mut unmatched: Vec<String> = Vec::new();
+    for sidecar_station in &sidecar.stations {
+        let Some(station) = stations
+            .get(&sidecar_station.id)
+            .and_then(|&node| graph.graph.node_weight_mut(node))
+            .and_then(Node::as_station_mut)
+        else {
+            missing.push(&sidecar_station.id);
+            continue;
+        };
+        for sidecar_platform in &sidecar_station.platforms {
+            let name = normalize_platform_name(&sidecar_platform.name);
+            let Some(platform) = station
+                .platforms
+                .iter_mut()
+                .find(|platform| normalize_platform_name(&platform.name) == name)
+            else {
+                unmatched.push(format!("{} {}", sidecar_station.id, sidecar_platform.name));
+                continue;
+            };
+            if sidecar_platform.length_m.is_some() {
+                platform.length_m = sidecar_platform.length_m;
+            }
+            if let Some(arrive_from) = &sidecar_platform.arrive_from {
+                platform.arrive_from.clone_from(arrive_from);
+            }
+            report.platforms_matched += 1;
+        }
+    }
+    report.warn_ids("sidecar stations are not in the project", &missing);
+    let unmatched: Vec<&str> = unmatched.iter().map(String::as_str).collect();
+    report.warn_ids(
+        "sidecar platforms match no platform a line uses",
+        &unmatched,
+    );
+}
+
+/// Set train length, turnaround and fleet on lines by NIMBY line id.
+pub fn apply_lines(lines: &mut [Line], sidecar: &Sidecar, report: &mut SidecarReport) {
+    let by_id: HashMap<&str, &SidecarLine> = sidecar
+        .lines
+        .iter()
+        .map(|line| (line.id.as_str(), line))
+        .collect();
+    let mut matched: HashSet<&str> = HashSet::new();
+    for line in lines.iter_mut() {
+        let Some(sidecar_line) = line.external_id.as_deref().and_then(|id| by_id.get(id)) else {
+            continue;
+        };
+        if sidecar_line.train_length_m.is_some() {
+            line.train_length_m = sidecar_line.train_length_m;
+        }
+        if sidecar_line.min_turnaround_s.is_some() {
+            line.min_turnaround_s = sidecar_line.min_turnaround_s;
+        }
+        if sidecar_line.trains.is_some() {
+            line.fleet_in_save = sidecar_line.trains;
+        }
+        matched.insert(sidecar_line.id.as_str());
+        report.lines_matched += 1;
+    }
+    let missing: Vec<&str> = sidecar
+        .lines
+        .iter()
+        .map(|line| line.id.as_str())
+        .filter(|id| !matched.contains(id))
+        .collect();
+    report.warn_ids("sidecar lines are not in the project", &missing);
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration;
+
+    use super::*;
+    use crate::import::create_tracks_with_count;
+    use crate::models::{RouteSegment, TrackHandedness};
+
+    /// Voss -> Dale is given against the stored Dale -> Voss edge.
+    const REVERSED_SIDECAR: &str = r#"{
+        "schema": "nimby-railgraph-sidecar",
+        "version": 1,
+        "source": {"company": "NSB", "export_clock_epoch_s": 1703297479},
+        "sections": [
+            {"from": "0x4", "to": "0x3", "length_km": 40.0,
+             "tracks": [{"direction": "forward"}, {"direction": "backward"}],
+             "loops": [{"km": 10.0, "name": "Evanger kryssingsspor", "usable_length_m": 560, "tracks": 2, "stops": false}],
+             "blocks": [
+                {"km": 5.0, "track": 0, "direction": "forward", "signal_id": "3101.2"},
+                {"km": 25.0, "track": 1, "direction": "both", "signal_id": "3102.1"}
+             ]},
+            {"from": "0x2", "to": "0x3", "length_km": 30.0,
+             "tracks": [{"direction": "bidirectional"}],
+             "track_changes": [{"km": 20.0, "tracks": [{"direction": "forward"}, {"direction": "backward"}]}]}
+        ],
+        "future_field": {"ignored": true}
+    }"#;
+
+    fn add_station(project: &mut Project, name: &str, id: &str, x: f64) -> NodeIndex {
+        project.graph.graph.add_node(Node::Station(StationNode {
+            name: name.to_string(),
+            position: Some((x, 0.0)),
+            passing_loop: false,
+            platforms: loop_platforms(&[], 2, None),
+            label_position: None,
+            external_id: Some(id.to_string()),
+        }))
+    }
+
+    fn segment(edge: EdgeIndex, wait_s: i64, stop: Option<usize>) -> RouteSegment {
+        RouteSegment {
+            edge_index: edge.index(),
+            track_index: 0,
+            origin_platform: 0,
+            destination_platform: 0,
+            duration: Some(Duration::minutes(20)),
+            wait_time: Duration::seconds(wait_s),
+            external_stop_idx: stop,
+        }
+    }
+
+    /// Arna -> Dale -> Voss, with a line running Voss -> Dale -> Arna and back.
+    fn vossebanen() -> (Project, [NodeIndex; 3]) {
+        let mut project = Project::empty();
+        let arna = add_station(&mut project, "Arna", "0x2", 0.0);
+        let dale = add_station(&mut project, "Dale", "0x3", 300.0);
+        let voss = add_station(&mut project, "Voss", "0x4", 700.0);
+        let single = || create_tracks_with_count(1, TrackHandedness::RightHand);
+        let arna_dale = project.graph.add_track(arna, dale, single(), Some(30.0));
+        let dale_voss = project.graph.add_track(dale, voss, single(), Some(40.0));
+        let mut line = Line::create_from_ids(&["R40".to_string()], 0).remove(0);
+        line.external_id = Some("0x10".to_string());
+        line.forward_route = vec![
+            segment(dale_voss, 60, Some(3)),
+            segment(arna_dale, 0, Some(5)),
+        ];
+        line.return_route = vec![
+            segment(arna_dale, 60, Some(7)),
+            segment(dale_voss, 0, Some(9)),
+        ];
+        project.lines.push(line);
+        (project, [arna, dale, voss])
+    }
+
+    fn edge(graph: &RailwayGraph, from: NodeIndex, to: NodeIndex) -> EdgeIndex {
+        graph.graph.find_edge(from, to).expect("edge")
+    }
+
+    fn walk(route: &[RouteSegment], graph: &RailwayGraph, start: NodeIndex) -> Vec<NodeIndex> {
+        let mut nodes = vec![start];
+        for segment in route {
+            let (source, target) = graph
+                .graph
+                .edge_endpoints(EdgeIndex::new(segment.edge_index))
+                .expect("edge");
+            let at = *nodes.last().expect("node");
+            assert!(at == source || at == target, "route breaks at {at:?}");
+            nodes.push(if at == source { target } else { source });
+        }
+        nodes
+    }
+
+    #[test]
+    fn reversed_sections_flip_directions_km_and_blocks() {
+        let (mut project, [arna, dale, voss]) = vossebanen();
+        let sidecar = parse_sidecar(REVERSED_SIDECAR).expect("parse");
+        let mut report = SidecarReport::default();
+        apply_sections(&mut project, &sidecar, &mut report);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(
+            (
+                report.sections_applied,
+                report.loops_inserted,
+                report.junctions_inserted
+            ),
+            (2, 1, 1)
+        );
+
+        let graph = &project.graph;
+        let evanger = graph
+            .graph
+            .node_indices()
+            .find(|&n| graph.graph[n].display_name() == "Evanger kryssingsspor")
+            .expect("loop");
+        // The loop sits 10 km from Voss, so 30 km along the Dale -> Voss edge.
+        let dale_evanger = edge(graph, dale, evanger);
+        let evanger_voss = edge(graph, evanger, voss);
+        assert_eq!(graph.graph[dale_evanger].distance, Some(30.0));
+        assert_eq!(graph.graph[evanger_voss].distance, Some(10.0));
+        assert_eq!(graph.graph[evanger].position(), Some((600.0, 0.0)));
+        for half in [dale_evanger, evanger_voss] {
+            let directions: Vec<TrackDirection> = graph.graph[half]
+                .tracks
+                .iter()
+                .map(|t| t.direction)
+                .collect();
+            assert_eq!(
+                directions,
+                vec![TrackDirection::Backward, TrackDirection::Forward]
+            );
+        }
+        let near_voss = &graph.graph[evanger_voss].blocks;
+        assert_eq!(near_voss.len(), 1);
+        assert_eq!(
+            (
+                near_voss[0].at_km,
+                near_voss[0].track,
+                near_voss[0].direction
+            ),
+            (5.0, 0, BlockDirection::Backward)
+        );
+        let near_dale = &graph.graph[dale_evanger].blocks;
+        assert_eq!(
+            (
+                near_dale[0].at_km,
+                near_dale[0].direction,
+                near_dale[0].signal_id.as_deref()
+            ),
+            (15.0, BlockDirection::Both, Some("3102.1"))
+        );
+
+        // The track change splits Arna -> Dale at km 20 with a junction.
+        let junction = graph
+            .graph
+            .node_indices()
+            .find(|&n| graph.graph[n].is_junction())
+            .expect("junction");
+        assert_eq!(
+            graph.graph[edge(graph, arna, junction)].distance,
+            Some(20.0)
+        );
+        let double: Vec<TrackDirection> = graph.graph[edge(graph, junction, dale)]
+            .tracks
+            .iter()
+            .map(|t| t.direction)
+            .collect();
+        assert_eq!(
+            double,
+            vec![TrackDirection::Forward, TrackDirection::Backward]
+        );
+        assert!(!graph.graph[junction]
+            .as_junction()
+            .is_some_and(|j| j.grade_separated));
+
+        // The line runs over every half in travel order, waits at Dale and
+        // nowhere else, and its track choices fit the new tracks.
+        let line = &mut project.lines[0];
+        assert_eq!(
+            walk(&line.forward_route, graph, voss),
+            vec![voss, evanger, dale, junction, arna]
+        );
+        assert_eq!(
+            walk(&line.return_route, graph, arna),
+            vec![arna, junction, dale, evanger, voss]
+        );
+        let waits: Vec<(i64, Option<usize>)> = line
+            .forward_route
+            .iter()
+            .map(|s| (s.wait_time.num_seconds(), s.external_stop_idx))
+            .collect();
+        assert_eq!(
+            waits,
+            vec![(0, None), (60, Some(3)), (0, None), (0, Some(5))]
+        );
+        assert_eq!(line.validate_and_fix_track_indices(graph), 0);
+    }
+
+    #[test]
+    fn applying_a_sidecar_twice_changes_nothing_more() {
+        let (mut project, _) = vossebanen();
+        let sidecar = parse_sidecar(REVERSED_SIDECAR).expect("parse");
+        apply_sections(&mut project, &sidecar, &mut SidecarReport::default());
+        let once = project.graph.clone();
+        let mut report = SidecarReport::default();
+        apply_sections(&mut project, &sidecar, &mut report);
+        assert_eq!(
+            (
+                report.loops_inserted,
+                report.loops_replaced,
+                report.junctions_inserted
+            ),
+            (0, 1, 0)
+        );
+        assert_eq!(project.graph.graph.node_count(), once.graph.node_count());
+        assert_eq!(project.graph.graph.edge_count(), once.graph.edge_count());
+    }
+
+    #[test]
+    fn only_version_one_of_the_schema_is_read() {
+        assert!(parse_sidecar(REVERSED_SIDECAR).is_ok());
+        let newer = REVERSED_SIDECAR.replace("\"version\": 1", "\"version\": 2");
+        assert!(parse_sidecar(&newer).is_err_and(|e| e.contains("version 2")));
+        let other = REVERSED_SIDECAR.replace("nimby-railgraph-sidecar", "railgraph-layout");
+        assert!(parse_sidecar(&other).is_err_and(|e| e.contains("railgraph-layout")));
+        assert!(parse_sidecar("[]").is_err());
+    }
+}

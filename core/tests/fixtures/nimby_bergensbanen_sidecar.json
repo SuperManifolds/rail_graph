@@ -1,0 +1,199 @@
+{
+ "schema": "nimby-railgraph-sidecar",
+ "version": 1,
+ "source": {
+  "company": "NSB",
+  "save": "Bergensbanen fixture",
+  "game_version": "1.20.4",
+  "export_clock_epoch_s": 1703297479,
+  "generated_at": "2026-12-11T14:00:00Z"
+ },
+ "stations": [
+  {
+   "id": "0x2",
+   "name": "Arna",
+   "lonlat": [
+    5.4655,
+    60.4199
+   ],
+   "platforms": [
+    {
+     "name": "1",
+     "length_m": 250
+    },
+    {
+     "name": "2",
+     "length_m": 240,
+     "arrive_from": [
+      "0x3"
+     ]
+    },
+    {
+     "name": "9",
+     "length_m": 120
+    }
+   ]
+  },
+  {
+   "id": "0x4",
+   "name": "Voss",
+   "lonlat": [
+    6.417,
+    60.6286
+   ],
+   "platforms": [
+    {
+     "name": "3S",
+     "length_m": 300
+    }
+   ]
+  },
+  {
+   "id": "0x77",
+   "name": "Bulken",
+   "lonlat": [
+    6.281,
+    60.631
+   ],
+   "platforms": [
+    {
+     "name": "1",
+     "length_m": 110
+    }
+   ]
+  }
+ ],
+ "sections": [
+  {
+   "from": "0x1",
+   "to": "0x2",
+   "length_km": 8.0,
+   "tracks": [
+    {
+     "direction": "forward"
+    },
+    {
+     "direction": "backward"
+    }
+   ],
+   "blocks": [
+    {
+     "km": 4.0,
+     "track": 0,
+     "direction": "forward",
+     "signal_id": "2994.3"
+    },
+    {
+     "km": 4.1,
+     "track": 1,
+     "direction": "backward",
+     "signal_id": "2995.1"
+    }
+   ]
+  },
+  {
+   "from": "0x2",
+   "to": "0x3",
+   "length_km": 30.0,
+   "tracks": [
+    {
+     "direction": "bidirectional"
+    }
+   ],
+   "loops": [
+    {
+     "km": 15.0,
+     "lonlat": [
+      5.6302,
+      60.5011
+     ],
+     "name": "Takvam kryssingsspor",
+     "usable_length_m": 610,
+     "tracks": 2,
+     "stops": false
+    },
+    {
+     "km": 24.0,
+     "lonlat": [
+      5.7311,
+      60.556
+     ],
+     "name": "Stanghelle kryssingsspor",
+     "usable_length_m": 480,
+     "tracks": 2,
+     "stops": false
+    },
+    {
+     "km": 5.0,
+     "lonlat": [
+      5.53,
+      60.44
+     ],
+     "name": "Haukeland",
+     "usable_length_m": 300,
+     "tracks": 2,
+     "stops": true
+    }
+   ]
+  },
+  {
+   "from": "0x4",
+   "to": "0x5",
+   "length_km": 30.0,
+   "tracks": [
+    {
+     "direction": "bidirectional"
+    }
+   ],
+   "track_changes": [
+    {
+     "km": 18.0,
+     "tracks": [
+      {
+       "direction": "forward"
+      },
+      {
+       "direction": "backward"
+      }
+     ]
+    }
+   ],
+   "junctions": [
+    {
+     "km": 27.0,
+     "lonlat": [
+      7.05,
+      60.72
+     ],
+     "to_station": "0x6",
+     "flat": false
+    }
+   ]
+  },
+  {
+   "from": "0x1",
+   "to": "0x3",
+   "length_km": 38.0
+  },
+  {
+   "from": "0x1",
+   "to": "0x88",
+   "length_km": 12.0
+  }
+ ],
+ "lines": [
+  {
+   "id": "0x10",
+   "code": "R40",
+   "train_length_m": 214.6,
+   "min_turnaround_s": 300,
+   "trains": 4
+  },
+  {
+   "id": "0x99",
+   "code": "R99",
+   "train_length_m": 100.0,
+   "trains": 1
+  }
+ ]
+}

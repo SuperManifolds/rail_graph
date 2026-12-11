@@ -46,6 +46,19 @@ pub struct RouteSegment {
     pub duration: Option<Duration>,
     #[serde(with = "duration_serde", default = "default_wait_time")]
     pub wait_time: Duration,
+    /// Index of the NIMBY Rails stop this segment arrives at, on the last
+    /// segment of each imported leg.
+    #[serde(default)]
+    pub external_stop_idx: Option<usize>,
+}
+
+/// One NIMBY Rails run: the schedule and shift it belongs to and its
+/// position in the shift.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalRunRef {
+    pub schedule_id: String,
+    pub shift_id: String,
+    pub run_index: usize,
 }
 
 fn default_wait_time() -> Duration {
@@ -93,6 +106,9 @@ pub struct ManualDeparture {
     pub repeat_interval: Option<Duration>,
     #[serde(with = "option_naive_datetime_serde", default)]
     pub repeat_until: Option<NaiveDateTime>,
+    /// The NIMBY Rails run this departure was imported from.
+    #[serde(default)]
+    pub external_ref: Option<ExternalRunRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -150,6 +166,26 @@ pub struct Line {
     pub forward_turnaround: bool,
     #[serde(default)]
     pub return_turnaround: bool,
+    /// NIMBY Rails line id of an imported line.
+    #[serde(default)]
+    pub external_id: Option<String>,
+    /// Every imported NIMBY run of the line: its departure in local
+    /// week-relative seconds, with the run it came from.
+    #[serde(default)]
+    pub external_departures: Vec<(i64, ExternalRunRef)>,
+    /// Length of the longest train the line runs, in metres.
+    #[serde(default)]
+    pub train_length_m: Option<f64>,
+    /// Shortest turnaround at a terminus, in seconds.
+    #[serde(default)]
+    pub min_turnaround_s: Option<i64>,
+    /// Number of trains the NIMBY save runs on the line.
+    #[serde(default)]
+    pub fleet_in_save: Option<u32>,
+    /// Imported (arrival, departure) seconds from the run start, one per
+    /// NIMBY stop index.
+    #[serde(default)]
+    pub external_template: Vec<(i64, i64)>,
 }
 
 fn default_visible() -> bool {
@@ -174,6 +210,108 @@ fn default_train_number_format() -> String {
 
 fn default_return_last_departure() -> NaiveDateTime {
     BASE_DATE.and_hms_opt(22, 0, 0).unwrap_or(BASE_MIDNIGHT)
+}
+
+/// An edge split in two through a middle node: `first` runs from the old
+/// source to the middle node, `second` from the middle node to the old target.
+struct EdgeSplit {
+    old_edge: usize,
+    first: usize,
+    second: usize,
+    track_count: usize,
+    platform_count: usize,
+    handedness: TrackHandedness,
+}
+
+impl EdgeSplit {
+    /// Replace each use of the old edge in `route` by the two halves in
+    /// travel order. The neighbouring segments tell the order; without them
+    /// a route runs the edge source to target, or the other way when
+    /// `against_by_default`. The wait at the old destination stays on the
+    /// half that arrives there.
+    fn apply(&self, route: &mut Vec<RouteSegment>, graph: &RailwayGraph, against_by_default: bool) {
+        use petgraph::stable_graph::EdgeIndex;
+
+        let ends = |segment: Option<&RouteSegment>| {
+            segment.and_then(|s| graph.graph.edge_endpoints(EdgeIndex::new(s.edge_index)))
+        };
+        let mut new_route = Vec::with_capacity(route.len() + 1);
+        for (i, segment) in route.iter().enumerate() {
+            if segment.edge_index != self.old_edge {
+                new_route.push(segment.clone());
+                continue;
+            }
+            let previous = ends(i.checked_sub(1).and_then(|p| route.get(p)));
+            let next = ends(route.get(i + 1));
+            let against = self.runs_against(graph, previous, next).unwrap_or(against_by_default);
+            let (arrive, depart) = if against {
+                (self.second, self.first)
+            } else {
+                (self.first, self.second)
+            };
+            let middle_platform = |edge: usize| {
+                let edge = EdgeIndex::new(edge);
+                let at_target = graph
+                    .graph
+                    .edge_endpoints(edge)
+                    .is_some_and(|(_, target)| Some(target) == self.middle(graph));
+                graph.get_default_platform_for_arrival(edge, at_target, self.platform_count, self.handedness)
+            };
+            let track_index = segment.track_index.min(self.track_count.saturating_sub(1));
+            new_route.push(RouteSegment {
+                edge_index: arrive,
+                track_index,
+                origin_platform: segment.origin_platform,
+                destination_platform: middle_platform(arrive),
+                duration: segment.duration.map(|d| d / 2),
+                wait_time: Duration::zero(),
+                external_stop_idx: None,
+            });
+            new_route.push(RouteSegment {
+                edge_index: depart,
+                track_index,
+                origin_platform: middle_platform(depart),
+                destination_platform: segment.destination_platform,
+                duration: segment.duration.map(|d| d / 2),
+                wait_time: segment.wait_time,
+                external_stop_idx: segment.external_stop_idx,
+            });
+        }
+        *route = new_route;
+    }
+
+    /// The node the two halves share.
+    fn middle(&self, graph: &RailwayGraph) -> Option<NodeIndex> {
+        use petgraph::stable_graph::EdgeIndex;
+
+        let (_, middle) = graph.graph.edge_endpoints(EdgeIndex::new(self.first))?;
+        Some(middle)
+    }
+
+    /// Whether a route runs the old edge target to source, judged by the
+    /// edges before and after it; `None` when they don't tell.
+    fn runs_against(
+        &self,
+        graph: &RailwayGraph,
+        previous: Option<(NodeIndex, NodeIndex)>,
+        next: Option<(NodeIndex, NodeIndex)>,
+    ) -> Option<bool> {
+        use petgraph::stable_graph::EdgeIndex;
+
+        let (source, _) = graph.graph.edge_endpoints(EdgeIndex::new(self.first))?;
+        let (_, target) = graph.graph.edge_endpoints(EdgeIndex::new(self.second))?;
+        let touches = |node: NodeIndex, (a, b): (NodeIndex, NodeIndex)| node == a || node == b;
+        if let Some(previous) = previous {
+            if touches(source, previous) != touches(target, previous) {
+                return Some(touches(target, previous));
+            }
+        }
+        let next = next?;
+        if touches(source, next) == touches(target, next) {
+            return None;
+        }
+        Some(touches(source, next))
+    }
 }
 
 impl RouteSegment {
@@ -223,6 +361,12 @@ impl Line {
                     style: LineStyle::default(),
                     forward_turnaround: false,
                     return_turnaround: false,
+                    external_id: None,
+                    external_departures: Vec::new(),
+                    train_length_m: None,
+                    min_turnaround_s: None,
+                    fleet_in_save: None,
+                    external_template: Vec::new(),
                 }
             })
             .collect()
@@ -281,6 +425,7 @@ impl Line {
                 destination_platform: next_segment.destination_platform,
                 duration: combined_duration,
                 wait_time: next_segment.wait_time,
+                external_stop_idx: next_segment.external_stop_idx,
             });
 
             i += 2; // Skip both segments
@@ -544,59 +689,16 @@ impl Line {
     /// Replace an edge that was split by a junction with two new edges
     /// This is used when inserting a junction in the middle of an existing edge
     pub fn replace_split_edge(&mut self, old_edge: usize, new_edge1: usize, new_edge2: usize, track_count: usize, graph: &RailwayGraph, middle_node_platform_count: usize, handedness: TrackHandedness) {
-        Self::replace_split_edge_in_route(&mut self.forward_route, old_edge, new_edge1, new_edge2, track_count, graph, middle_node_platform_count, handedness);
-        Self::replace_split_edge_in_route(&mut self.return_route, old_edge, new_edge2, new_edge1, track_count, graph, middle_node_platform_count, handedness);
-    }
-
-    fn replace_split_edge_in_route(route: &mut Vec<RouteSegment>, old_edge: usize, first_edge: usize, second_edge: usize, track_count: usize, graph: &RailwayGraph, middle_node_platform_count: usize, handedness: TrackHandedness) {
-        use petgraph::prelude::*;
-
-        let mut new_route = Vec::new();
-
-        for segment in route.iter() {
-            if segment.edge_index == old_edge {
-                // Calculate platform for middle station using direction-based logic
-                // The train arrives at middle station via first_edge and departs via second_edge
-                let first_edge_idx = EdgeIndex::new(first_edge);
-                let second_edge_idx = EdgeIndex::new(second_edge);
-
-                let middle_platform_arriving = graph.get_default_platform_for_arrival(
-                    first_edge_idx,
-                    true,  // arriving at target of first_edge (the middle station)
-                    middle_node_platform_count,
-                    handedness
-                );
-
-                let middle_platform_departing = graph.get_default_platform_for_arrival(
-                    second_edge_idx,
-                    false,  // departing from source of second_edge (the middle station)
-                    middle_node_platform_count,
-                    handedness
-                );
-
-                // Split this segment into two through the junction
-                new_route.push(RouteSegment {
-                    edge_index: first_edge,
-                    track_index: segment.track_index.min(track_count.saturating_sub(1)),
-                    origin_platform: segment.origin_platform,
-                    destination_platform: middle_platform_arriving,
-                    duration: segment.duration.map(|d| d / 2),
-                    wait_time: segment.wait_time,
-                });
-                new_route.push(RouteSegment {
-                    edge_index: second_edge,
-                    track_index: segment.track_index.min(track_count.saturating_sub(1)),
-                    origin_platform: middle_platform_departing,
-                    destination_platform: segment.destination_platform,
-                    duration: segment.duration.map(|d| d / 2),
-                    wait_time: Duration::zero(),
-                });
-            } else {
-                new_route.push(segment.clone());
-            }
-        }
-
-        *route = new_route;
+        let split = EdgeSplit {
+            old_edge,
+            first: new_edge1,
+            second: new_edge2,
+            track_count,
+            platform_count: middle_node_platform_count,
+            handedness,
+        };
+        split.apply(&mut self.forward_route, graph, false);
+        split.apply(&mut self.return_route, graph, true);
     }
 
     /// Attempt to reroute segments that use a deleted edge
@@ -690,6 +792,7 @@ impl Line {
                     destination_platform: *destination_platform,
                     duration: None,
                     wait_time: *wait_time,
+                    external_stop_idx: None,
                 });
             } else {
                 // This is a new edge not in the return route, use defaults from forward route
@@ -711,6 +814,7 @@ impl Line {
                     destination_platform: forward_seg.origin_platform,
                     duration: None,
                     wait_time,
+                    external_stop_idx: None,
                 });
             }
         }
@@ -762,6 +866,7 @@ impl Line {
                     destination_platform: if i == path.len() - 1 { segment.destination_platform } else { 0 },
                     duration: segment.duration.map(|d| d / path.len().max(1) as i32),
                     wait_time: if i == 0 { segment.wait_time } else { Duration::zero() },
+                    external_stop_idx: if i == path.len() - 1 { segment.external_stop_idx } else { None },
                 };
                 new_segments.push(new_segment);
             }
@@ -859,6 +964,7 @@ impl Line {
                 destination_platform,
                 duration: None,
                 wait_time: default_wait,
+                external_stop_idx: None,
             };
 
             match direction {
@@ -1028,6 +1134,7 @@ impl Line {
                 destination_platform,
                 duration: None,
                 wait_time: default_wait,
+                external_stop_idx: None,
             });
 
             current_node = next_node;
@@ -1186,6 +1293,7 @@ mod tests {
             destination_platform: 0,
             duration: Some(Duration::minutes(5)),
             wait_time: Duration::seconds(30),
+            external_stop_idx: None,
         }
     }
 
@@ -1243,6 +1351,12 @@ mod tests {
             style: LineStyle::default(),
             forward_turnaround: false,
             return_turnaround: false,
+            external_id: None,
+            external_departures: Vec::new(),
+            train_length_m: None,
+            min_turnaround_s: None,
+            fleet_in_save: None,
+            external_template: Vec::new(),
         };
 
         assert!(line.uses_edge(1));
@@ -1281,6 +1395,12 @@ mod tests {
             style: LineStyle::default(),
             forward_turnaround: false,
             return_turnaround: false,
+            external_id: None,
+            external_departures: Vec::new(),
+            train_length_m: None,
+            min_turnaround_s: None,
+            fleet_in_save: None,
+            external_template: Vec::new(),
         };
 
         assert!(line.uses_any_edge(&[1, 5, 6]));
@@ -1322,6 +1442,12 @@ mod tests {
             style: LineStyle::default(),
             forward_turnaround: false,
             return_turnaround: false,
+            external_id: None,
+            external_departures: Vec::new(),
+            train_length_m: None,
+            min_turnaround_s: None,
+            fleet_in_save: None,
+            external_template: Vec::new(),
         };
 
         // Simulate deleting a station that used edges 1 and 2, creating bypass edge 10
@@ -1374,6 +1500,12 @@ mod tests {
             style: LineStyle::default(),
             forward_turnaround: false,
             return_turnaround: false,
+            external_id: None,
+            external_departures: Vec::new(),
+            train_length_m: None,
+            min_turnaround_s: None,
+            fleet_in_save: None,
+            external_template: Vec::new(),
         };
 
         // Remove edge 1 but no bypass mapping
@@ -1418,6 +1550,7 @@ mod tests {
                 destination_platform: 0,
                 duration: Some(Duration::minutes(5)),
                 wait_time: Duration::seconds(30),
+                external_stop_idx: None,
             }],
             return_route: vec![],
             sync_routes: true,
@@ -1434,6 +1567,12 @@ mod tests {
             style: LineStyle::default(),
             forward_turnaround: false,
             return_turnaround: false,
+            external_id: None,
+            external_departures: Vec::new(),
+            train_length_m: None,
+            min_turnaround_s: None,
+            fleet_in_save: None,
+            external_template: Vec::new(),
         };
 
         line.fix_track_indices_after_change(edge.index(), 2, &graph);
@@ -1452,6 +1591,7 @@ mod tests {
             distance: None,
             default_platform_source: None,
             default_platform_target: None,
+            blocks: Vec::new(),
         };
 
         // Forward route should be compatible with Forward track (index 0)
@@ -1478,6 +1618,7 @@ mod tests {
             distance: None,
             default_platform_source: None,
             default_platform_target: None,
+            blocks: Vec::new(),
         };
 
         // For forward route, should find first compatible track (index 1 - Forward)
@@ -1535,6 +1676,12 @@ mod tests {
             style: LineStyle::default(),
             forward_turnaround: false,
             return_turnaround: false,
+            external_id: None,
+            external_departures: Vec::new(),
+            train_length_m: None,
+            min_turnaround_s: None,
+            fleet_in_save: None,
+            external_template: Vec::new(),
         };
 
         // Create a minimal test graph for platform assignment
@@ -1580,6 +1727,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         });
 
         // Direct path: A -> B -> C
@@ -1621,6 +1769,12 @@ mod tests {
             style: LineStyle::default(),
             forward_turnaround: false,
             return_turnaround: false,
+            external_id: None,
+            external_departures: Vec::new(),
+            train_length_m: None,
+            min_turnaround_s: None,
+            fleet_in_save: None,
+            external_template: Vec::new(),
         };
 
         // Delete the direct edge B -> C
@@ -1675,6 +1829,12 @@ mod tests {
             style: LineStyle::default(),
             forward_turnaround: false,
             return_turnaround: false,
+            external_id: None,
+            external_departures: Vec::new(),
+            train_length_m: None,
+            min_turnaround_s: None,
+            fleet_in_save: None,
+            external_template: Vec::new(),
         };
 
         // Delete the edge

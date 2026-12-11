@@ -22,6 +22,8 @@ pub fn PlatformEditor(
             let next_num = p.len() + 1;
             p.push(Platform {
                 name: next_num.to_string(),
+                length_m: None,
+                arrive_from: Vec::new(),
             });
         });
     };

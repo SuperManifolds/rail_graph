@@ -12,7 +12,7 @@ pub enum TreeItem {
         folder: LineFolder,
         children: Vec<TreeItem>,
     },
-    Line(Line),
+    Line(Box<Line>),
 }
 
 impl TreeItem {
@@ -73,7 +73,7 @@ pub fn build_tree(
         folder_children
             .entry(effective_folder_id)
             .or_default()
-            .push(TreeItem::Line(line));
+            .push(TreeItem::Line(Box::new(line)));
     }
 
     let mut folder_map: HashMap<Option<Uuid>, Vec<LineFolder>> = HashMap::new();

@@ -321,6 +321,7 @@ fn add_manual_departure(
         train_number: None,
         repeat_interval: None,
         repeat_until: None,
+        external_ref: None,
     });
     Ok(line_changed(id, None))
 }

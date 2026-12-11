@@ -68,6 +68,8 @@ pub fn ensure_platforms_up_to(graph: &mut RailwayGraph, station_idx: NodeIndex, 
         let next_number = station_node.platforms.len() + 1;
         station_node.platforms.push(Platform {
             name: next_number.to_string(),
+            length_m: None,
+            arrive_from: Vec::new(),
         });
     }
 
@@ -94,6 +96,8 @@ pub fn get_or_add_platform(graph: &mut RailwayGraph, station_idx: NodeIndex, pla
         // Add new platform
         station_node.platforms.push(Platform {
             name: platform_name.to_string(),
+            length_m: None,
+            arrive_from: Vec::new(),
         });
         station_node.platforms.len() - 1
     } else {

@@ -549,3 +549,57 @@ fn agent_commits_and_project_file_ops_show_in_the_activity_log() {
 
     handle.stop();
 }
+
+#[test]
+fn import_tool_reads_a_sidecar_only_inside_the_file_roots() {
+    let export = include_str!("../../../core/tests/fixtures/nimby_bergensbanen_export.json");
+    let sidecar = include_str!("../../../core/tests/fixtures/nimby_bergensbanen_sidecar.json");
+    let base = std::env::temp_dir().join(format!("railgraph-sidecar-{}", uuid::Uuid::new_v4()));
+    let (inside, outside) = (base.join("inside"), base.join("outside"));
+    for dir in [&inside, &outside] {
+        std::fs::create_dir_all(dir).expect("dir");
+    }
+    std::fs::write(inside.join("export.json"), export).expect("export");
+    std::fs::write(inside.join("sidecar.json"), sidecar).expect("sidecar");
+    std::fs::write(outside.join("sidecar.json"), sidecar).expect("sidecar");
+    let path = |dir: &std::path::Path, name: &str| dir.join(name).to_string_lossy().into_owned();
+
+    let (state, _events) = state_with_events(Project::empty());
+    let roots = SharedRoots::default();
+    roots.set(vec![inside.clone()]);
+    let handle = tauri::async_runtime::block_on(server::start(state, roots, presence().1, 0, TOKEN))
+        .expect("start");
+    let (auth_name, auth_value) = authorized();
+    let auth = [(auth_name, auth_value.as_str())];
+    let call = |id, arguments: serde_json::Value| {
+        json(&post(handle.addr, &tool_call(id, "import", &arguments), &auth))
+    };
+    let import = |sidecar_path: String| {
+        serde_json::json!({"op": {
+            "op": "ImportNimby",
+            "path": path(&inside, "export.json"),
+            "sidecar_path": sidecar_path
+        }})
+    };
+
+    let refused = call(60, import(path(&outside, "sidecar.json")));
+    assert_eq!(refused["result"]["isError"], true, "sidecar outside the roots: {refused}");
+
+    let imported = call(61, import(path(&inside, "sidecar.json")));
+    assert_eq!(imported["result"]["isError"], false, "import: {imported}");
+    let warnings = imported["result"]["structuredContent"]["warnings"]
+        .as_array()
+        .expect("warnings")
+        .len();
+    assert_eq!(warnings, 5, "import: {imported}");
+
+    let apply = serde_json::json!({"op": {"op": "ApplySidecar", "path": path(&inside, "sidecar.json")}});
+    let applied = call(62, apply);
+    assert_eq!(applied["result"]["isError"], false, "apply: {applied}");
+    let outside_apply = serde_json::json!({"op": {"op": "ApplySidecar", "path": path(&outside, "sidecar.json")}});
+    let refused = call(63, outside_apply);
+    assert_eq!(refused["result"]["isError"], true, "apply outside the roots: {refused}");
+
+    handle.stop();
+    std::fs::remove_dir_all(&base).ok();
+}

@@ -1,0 +1,435 @@
+[
+ {
+  "class": "ExportMeta",
+  "company_name": "NSB",
+  "clock_epoch_s": 1703297479,
+  "model_version": 222
+ },
+ {
+  "class": "Station",
+  "id": "0x1",
+  "name": "Bergen",
+  "lonlat": [
+   5.3326,
+   60.3907
+  ]
+ },
+ {
+  "class": "Station",
+  "id": "0x2",
+  "name": "Arna",
+  "lonlat": [
+   5.4655,
+   60.4199
+  ]
+ },
+ {
+  "class": "Station",
+  "id": "0x3",
+  "name": "Dale",
+  "lonlat": [
+   5.7958,
+   60.5872
+  ]
+ },
+ {
+  "class": "Station",
+  "id": "0x4",
+  "name": "Voss",
+  "lonlat": [
+   6.417,
+   60.6286
+  ]
+ },
+ {
+  "class": "Station",
+  "id": "0x5",
+  "name": "Myrdal",
+  "lonlat": [
+   7.1222,
+   60.7353
+  ]
+ },
+ {
+  "class": "Station",
+  "id": "0x6",
+  "name": "Flåm",
+  "lonlat": [
+   7.1216,
+   60.8631
+  ]
+ },
+ {
+  "class": "Line",
+  "id": "0x10",
+  "name": "R40 Bergen - Myrdal",
+  "code": "R40",
+  "color": "0xff3c2fe8",
+  "stops": [
+   {
+    "class": "Stop",
+    "idx": 0,
+    "leg_distance": 0,
+    "station_id": "0x1",
+    "arrival": 0,
+    "departure": 60,
+    "areas": [
+     [
+      {
+       "platform_name": "1"
+      }
+     ]
+    ]
+   },
+   {
+    "class": "Stop",
+    "idx": 1,
+    "leg_distance": 8000,
+    "station_id": "0x2",
+    "arrival": 600,
+    "departure": 660,
+    "areas": [
+     [
+      {
+       "platform_name": "1"
+      }
+     ],
+     [
+      {
+       "platform_name": "2"
+      }
+     ]
+    ]
+   },
+   {
+    "class": "Stop",
+    "idx": 2,
+    "leg_distance": 15200,
+    "station_id": "0x0",
+    "arrival": 1260,
+    "departure": 1260,
+    "areas": []
+   },
+   {
+    "class": "Stop",
+    "idx": 3,
+    "leg_distance": 14800,
+    "station_id": "0x3",
+    "arrival": 1860,
+    "departure": 1920,
+    "areas": [
+     [
+      {
+       "platform_name": "1"
+      }
+     ],
+     [
+      {
+       "platform_name": "2"
+      }
+     ]
+    ]
+   },
+   {
+    "class": "Stop",
+    "idx": 4,
+    "leg_distance": 40000,
+    "station_id": "0x4",
+    "arrival": 3600,
+    "departure": 3660,
+    "areas": [
+     [
+      {
+       "platform_name": "3S"
+      }
+     ],
+     [
+      {
+       "platform_name": "2"
+      }
+     ]
+    ]
+   },
+   {
+    "class": "Stop",
+    "idx": 5,
+    "leg_distance": 30000,
+    "station_id": "0x5",
+    "arrival": 5400,
+    "departure": 6000,
+    "areas": [
+     [
+      {
+       "platform_name": "1"
+      }
+     ]
+    ]
+   },
+   {
+    "class": "Stop",
+    "idx": 6,
+    "leg_distance": 30000,
+    "station_id": "0x4",
+    "arrival": 7740,
+    "departure": 7800,
+    "areas": [
+     [
+      {
+       "platform_name": "2"
+      }
+     ]
+    ]
+   },
+   {
+    "class": "Stop",
+    "idx": 7,
+    "leg_distance": 40000,
+    "station_id": "0x3",
+    "arrival": 9480,
+    "departure": 9540,
+    "areas": [
+     [
+      {
+       "platform_name": "2"
+      }
+     ]
+    ]
+   },
+   {
+    "class": "Stop",
+    "idx": 8,
+    "leg_distance": 14800,
+    "station_id": "0x0",
+    "arrival": 10140,
+    "departure": 10140,
+    "areas": []
+   },
+   {
+    "class": "Stop",
+    "idx": 9,
+    "leg_distance": 15200,
+    "station_id": "0x2",
+    "arrival": 10740,
+    "departure": 10800,
+    "areas": [
+     [
+      {
+       "platform_name": "2"
+      }
+     ]
+    ]
+   },
+   {
+    "class": "Stop",
+    "idx": 10,
+    "leg_distance": 8000,
+    "station_id": "0x1",
+    "arrival": 11340,
+    "departure": 11400,
+    "areas": [
+     [
+      {
+       "platform_name": "1"
+      }
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "class": "Line",
+  "id": "0x11",
+  "name": "FLM Myrdal - Flåm",
+  "code": "FLM",
+  "color": "0xff1f6e2a",
+  "stops": [
+   {
+    "class": "Stop",
+    "idx": 0,
+    "leg_distance": 0,
+    "station_id": "0x5",
+    "arrival": 0,
+    "departure": 120,
+    "areas": [
+     [
+      {
+       "platform_name": "4"
+      }
+     ]
+    ]
+   },
+   {
+    "class": "Stop",
+    "idx": 1,
+    "leg_distance": 20000,
+    "station_id": "0x6",
+    "arrival": 3000,
+    "departure": 3600,
+    "areas": [
+     [
+      {
+       "platform_name": "1"
+      }
+     ]
+    ]
+   },
+   {
+    "class": "Stop",
+    "idx": 2,
+    "leg_distance": 20000,
+    "station_id": "0x5",
+    "arrival": 6600,
+    "departure": 6720,
+    "areas": [
+     [
+      {
+       "platform_name": "4"
+      }
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "class": "Schedule",
+  "id": "0x6000000010001",
+  "name": "R40 Bergen - Myrdal",
+  "tz_delta_s": 0,
+  "shifts": [
+   {
+    "class": "Shift",
+    "id": "0x1dc1e0d",
+    "name": "R40 01",
+    "runs": [
+     {
+      "class": "Run",
+      "idx": 0,
+      "line_id": "0x10",
+      "enter_stop_idx": 0,
+      "exit_stop_idx": 10,
+      "arrival_departure": [
+       21600,
+       21660,
+       22200,
+       22260,
+       22860,
+       22860,
+       23460,
+       23520,
+       25200,
+       25260,
+       27000,
+       27600,
+       29340,
+       29400,
+       31080,
+       31140,
+       31740,
+       31740,
+       32340,
+       32400,
+       32940,
+       33000
+      ]
+     }
+    ]
+   },
+   {
+    "class": "Shift",
+    "id": "0x1dc1e0e",
+    "name": "R40 02",
+    "runs": [
+     {
+      "class": "Run",
+      "idx": 0,
+      "line_id": "0x10",
+      "enter_stop_idx": 0,
+      "exit_stop_idx": 10,
+      "arrival_departure": [
+       25200,
+       25260,
+       25800,
+       25860,
+       26460,
+       26460,
+       27060,
+       27120,
+       28800,
+       28860,
+       30600,
+       31200,
+       32940,
+       33000,
+       34680,
+       34740,
+       35340,
+       35340,
+       35940,
+       36000,
+       36540,
+       36600
+      ]
+     },
+     {
+      "class": "Run",
+      "idx": 1,
+      "line_id": "0x10",
+      "enter_stop_idx": 0,
+      "exit_stop_idx": 1,
+      "arrival_departure": [
+       37200,
+       37260,
+       37800,
+       37860
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "class": "Schedule",
+  "id": "0x6000000020001",
+  "name": "FLM Myrdal - Flåm",
+  "tz_delta_s": 0,
+  "shifts": [
+   {
+    "class": "Shift",
+    "id": "0x1dc22ea",
+    "name": "FLM 01",
+    "runs": [
+     {
+      "class": "Run",
+      "idx": 0,
+      "line_id": "0x11",
+      "enter_stop_idx": 0,
+      "exit_stop_idx": 2,
+      "arrival_departure": [
+       28800,
+       28920,
+       31800,
+       32400,
+       35400,
+       35520
+      ]
+     },
+     {
+      "class": "Run",
+      "idx": 1,
+      "line_id": "0x11",
+      "enter_stop_idx": 0,
+      "exit_stop_idx": 2,
+      "arrival_departure": [
+       36000,
+       36120,
+       39000,
+       39600,
+       42600,
+       42720
+      ]
+     }
+    ]
+   }
+  ]
+ }
+]

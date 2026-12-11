@@ -969,6 +969,7 @@ fn create_manual_departure(
         train_number: None,
         repeat_interval: None,
         repeat_until: None,
+        external_ref: None,
     })
 }
 
@@ -1000,6 +1001,7 @@ fn generate_return_route(
             destination_platform: forward_segment.origin_platform,
             duration: forward_segment.duration,
             wait_time: return_wait_time,
+            external_stop_idx: None,
         });
     }
     return_route
@@ -1073,6 +1075,7 @@ fn create_pathfound_segments(
             destination_platform: dest_platform,
             duration: segment_duration,
             wait_time: segment_wait_time,
+            external_stop_idx: None,
         }
     }).collect()
 }
@@ -1218,6 +1221,7 @@ fn build_routes(
                         routing_rules: Vec::new(),
                         label_position: None,
                         external_id: None,
+                        grade_separated: false,
                     })
                 }
             } else {
@@ -1353,6 +1357,7 @@ fn build_routes(
                     destination_platform,
                     duration: Some(travel_time),
                     wait_time: station_wait_time,
+                    external_stop_idx: None,
                 });
             }
 

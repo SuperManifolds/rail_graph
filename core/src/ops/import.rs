@@ -13,6 +13,7 @@ use crate::import::nimby::{
     build_geographic_hints, import_nimby_lines, parse_nimby_json, NimbyImportConfig,
     NimbyImportData,
 };
+use crate::import::nimby_sidecar::{self, parse_sidecar, Sidecar, SidecarReport};
 use crate::models::{Line, Project};
 
 fn default_true() -> bool {
@@ -76,6 +77,13 @@ pub enum ImportOp {
         path: String,
         #[serde(default)]
         options: NimbyImportOptions,
+        /// An infrastructure sidecar (schema v1, see
+        /// `docs/agent-api/sidecar-schema-v1.md`) read alongside the export.
+        /// Its sections apply after the infrastructure pass, so the lines
+        /// route over the real tracks, loops and junctions; its platforms
+        /// and lines apply after the lines pass.
+        #[serde(default)]
+        sidecar_path: Option<String>,
     },
     /// Import a CSV timetable with the column mapping from `analyze_csv`.
     ImportCsv {
@@ -85,6 +93,11 @@ pub enum ImportOp {
     },
     /// Import a `JTrainGraph` timetable (`.fpl`).
     ImportJTrainGraph { path: String },
+    /// Apply an infrastructure sidecar (schema v1) to the open project:
+    /// track counts, loops, junctions and block signals per section, platform
+    /// lengths per station and train data per line, matched by NIMBY ids.
+    /// Lines on split edges run over both halves.
+    ApplySidecar { path: String },
 }
 
 impl ImportOp {
@@ -95,6 +108,7 @@ impl ImportOp {
         "ImportNimby",
         "ImportCsv",
         "ImportJTrainGraph",
+        "ApplySidecar",
     ];
 
     /// The variant name, as in the `op` tag.
@@ -104,6 +118,7 @@ impl ImportOp {
             Self::ImportNimby { .. } => "ImportNimby",
             Self::ImportCsv { .. } => "ImportCsv",
             Self::ImportJTrainGraph { .. } => "ImportJTrainGraph",
+            Self::ApplySidecar { .. } => "ApplySidecar",
         }
     }
 }
@@ -156,9 +171,25 @@ fn layout_from_coordinates(project: &mut Project, data: &NimbyImportData) {
     );
 }
 
+fn read_sidecar(ctx: &ApplyCtx, path: Option<&String>) -> Result<Option<Sidecar>, OpError> {
+    path.map(|path| parse_sidecar(&read_text(ctx, path)?).map_err(OpError::InvalidArgument))
+        .transpose()
+}
+
+/// The sidecar's platforms and lines, after the lines exist.
+fn apply_sidecar_stations_and_lines(
+    project: &mut Project,
+    sidecar: &Sidecar,
+    report: &mut SidecarReport,
+) {
+    nimby_sidecar::apply_stations(&mut project.graph, sidecar, report);
+    nimby_sidecar::apply_lines(&mut project.lines, sidecar, report);
+}
+
 fn import_nimby(
     project: &mut Project,
     text: &str,
+    sidecar: Option<&Sidecar>,
     options: &NimbyImportOptions,
 ) -> Result<OpOutcome, OpError> {
     if !options.infrastructure && !options.schedules {
@@ -168,6 +199,7 @@ fn import_nimby(
     }
     let data = parse_nimby_json(text).map_err(OpError::InvalidArgument)?;
     let mut changed = FieldSet::empty();
+    let mut report = SidecarReport::default();
     if options.infrastructure {
         let config = options.config(project, true);
         let existing = project.lines.len();
@@ -176,26 +208,48 @@ fn import_nimby(
         layout_from_coordinates(project, &data);
         changed |= FieldSet::GRAPH;
     }
+    if let Some(sidecar) = sidecar {
+        nimby_sidecar::check_clock(sidecar, data.clock_epoch_s, &mut report);
+        nimby_sidecar::apply_sections(project, sidecar, &mut report);
+        changed |= FieldSet::GRAPH | FieldSet::LINES;
+    }
     let laid_out = options.infrastructure;
-    if !options.schedules {
-        return Ok(OpOutcome {
-            laid_out,
-            ..OpOutcome::changed(changed)
-        });
+    let mut outcome = if options.schedules {
+        let config = options.config(project, false);
+        let existing = project.lines.len();
+        let updated = config.update_existing.then_some(&mut project.lines);
+        let lines = import_nimby_lines(&data, &config, &mut project.graph, existing, updated)
+            .map_err(OpError::InvalidArgument)?;
+        changed |= FieldSet::GRAPH;
+        if config.update_existing {
+            changed |= FieldSet::LINES;
+        }
+        lines_added(project, lines, changed)
+    } else {
+        OpOutcome::changed(changed)
+    };
+    if let Some(sidecar) = sidecar {
+        apply_sidecar_stations_and_lines(project, sidecar, &mut report);
+        log::info!("NIMBY sidecar applied: {}", report.summary());
     }
-    let config = options.config(project, false);
-    let existing = project.lines.len();
-    let updated = config.update_existing.then_some(&mut project.lines);
-    let lines = import_nimby_lines(&data, &config, &mut project.graph, existing, updated)
-        .map_err(OpError::InvalidArgument)?;
-    changed |= FieldSet::GRAPH;
-    if config.update_existing {
-        changed |= FieldSet::LINES;
+    outcome.laid_out = laid_out;
+    outcome.warnings = report.warnings;
+    Ok(outcome)
+}
+
+/// Apply a sidecar to a project that already has the imported graph and
+/// lines. New nodes sit between their neighbours, so the commit keeps the
+/// layout.
+fn apply_sidecar(project: &mut Project, sidecar: &Sidecar) -> OpOutcome {
+    let mut report = SidecarReport::default();
+    nimby_sidecar::apply_sections(project, sidecar, &mut report);
+    apply_sidecar_stations_and_lines(project, sidecar, &mut report);
+    log::info!("NIMBY sidecar applied: {}", report.summary());
+    OpOutcome {
+        laid_out: true,
+        warnings: report.warnings,
+        ..OpOutcome::changed(FieldSet::GRAPH | FieldSet::LINES)
     }
-    Ok(OpOutcome {
-        laid_out,
-        ..lines_added(project, lines, changed)
-    })
 }
 
 fn import_csv(
@@ -241,11 +295,21 @@ pub(super) fn apply(
     ctx: &ApplyCtx,
 ) -> Result<OpOutcome, OpError> {
     match op {
-        ImportOp::ImportNimby { path, options } => {
-            import_nimby(project, &read_text(ctx, path)?, options)
+        ImportOp::ImportNimby {
+            path,
+            options,
+            sidecar_path,
+        } => {
+            let sidecar = read_sidecar(ctx, sidecar_path.as_ref())?;
+            import_nimby(project, &read_text(ctx, path)?, sidecar.as_ref(), options)
         }
         ImportOp::ImportCsv { path, config } => import_csv(project, &read_text(ctx, path)?, config),
         ImportOp::ImportJTrainGraph { path } => import_fpl(project, &read_text(ctx, path)?),
+        ImportOp::ApplySidecar { path } => {
+            let sidecar =
+                parse_sidecar(&read_text(ctx, path)?).map_err(OpError::InvalidArgument)?;
+            Ok(apply_sidecar(project, &sidecar))
+        }
     }
 }
 
@@ -253,9 +317,11 @@ pub(super) fn apply(
 mod tests {
     use std::collections::HashMap;
 
+    use petgraph::stable_graph::{EdgeIndex, NodeIndex};
+
     use super::*;
     use crate::import::csv::analyze_csv;
-    use crate::models::Stations;
+    use crate::models::{ExternalRunRef, RailwayGraph, RouteSegment, Stations, TrackDirection};
     use crate::ops::{FileSource, IdGenerations};
 
     const NIMBY_FIXTURE: &str = r#"[
@@ -312,6 +378,7 @@ mod tests {
         let op = ImportOp::ImportNimby {
             path: "vestbanen.json".to_string(),
             options: NimbyImportOptions::default(),
+            sidecar_path: None,
         };
         let outcome = run(&mut project, &op, &files).expect("import");
         assert_eq!(project.graph.graph.node_count(), 3);
@@ -339,6 +406,7 @@ mod tests {
         let op = ImportOp::ImportNimby {
             path: "vestbanen.json".to_string(),
             options,
+            sidecar_path: None,
         };
         run(&mut project, &op, &files).expect("import");
         assert_eq!(project.graph.graph.node_count(), 3);
@@ -352,6 +420,7 @@ mod tests {
         let op = ImportOp::ImportNimby {
             path: "vestbanen.json".to_string(),
             options: neither,
+            sidecar_path: None,
         };
         assert!(matches!(
             run(&mut project, &op, &files),
@@ -402,5 +471,361 @@ mod tests {
             },
         );
         assert!(matches!(without_files, Err(OpError::InvalidArgument(_))));
+    }
+
+    const BERGENSBANEN_EXPORT: &str =
+        include_str!("../../tests/fixtures/nimby_bergensbanen_export.json");
+    const BERGENSBANEN_SIDECAR: &str =
+        include_str!("../../tests/fixtures/nimby_bergensbanen_sidecar.json");
+
+    fn bergensbanen_files(sidecar: &str) -> MemoryFiles {
+        MemoryFiles(HashMap::from([
+            ("export.json".to_string(), BERGENSBANEN_EXPORT.to_string()),
+            ("sidecar.json".to_string(), sidecar.to_string()),
+        ]))
+    }
+
+    fn import_with_sidecar(files: &MemoryFiles) -> (Project, OpOutcome) {
+        let mut project = Project::empty();
+        let op = ImportOp::ImportNimby {
+            path: "export.json".to_string(),
+            options: NimbyImportOptions::default(),
+            sidecar_path: Some("sidecar.json".to_string()),
+        };
+        let outcome = run(&mut project, &op, files).expect("import with sidecar");
+        (project, outcome)
+    }
+
+    fn station(project: &Project, id: &str) -> NodeIndex {
+        project
+            .graph
+            .graph
+            .node_indices()
+            .find(|&node| {
+                project.graph.graph[node]
+                    .as_station()
+                    .is_some_and(|station| station.external_id.as_deref() == Some(id))
+            })
+            .unwrap_or_else(|| panic!("station {id}"))
+    }
+
+    fn named(project: &Project, name: &str) -> Option<NodeIndex> {
+        project
+            .graph
+            .graph
+            .node_indices()
+            .find(|&node| project.graph.graph[node].display_name() == name)
+    }
+
+    fn line<'a>(project: &'a Project, external_id: &str) -> &'a Line {
+        project
+            .lines
+            .iter()
+            .find(|line| line.external_id.as_deref() == Some(external_id))
+            .unwrap_or_else(|| panic!("line {external_id}"))
+    }
+
+    /// The nodes a route passes, walking from `start`; `None` when two
+    /// consecutive segments do not meet.
+    fn route_nodes(
+        route: &[RouteSegment],
+        graph: &RailwayGraph,
+        start: NodeIndex,
+    ) -> Option<Vec<NodeIndex>> {
+        let mut nodes = vec![start];
+        for segment in route {
+            let (source, target) = graph
+                .graph
+                .edge_endpoints(EdgeIndex::new(segment.edge_index))?;
+            let at = *nodes.last()?;
+            let next = if source == at {
+                target
+            } else if target == at {
+                source
+            } else {
+                return None;
+            };
+            nodes.push(next);
+        }
+        Some(nodes)
+    }
+
+    /// Tracks of the edge between `from` and `to`, as seen going from `from`.
+    fn tracks_from(graph: &RailwayGraph, from: NodeIndex, to: NodeIndex) -> Vec<TrackDirection> {
+        let (edge, along) = match graph.graph.find_edge(from, to) {
+            Some(edge) => (edge, true),
+            None => (graph.graph.find_edge(to, from).expect("edge"), false),
+        };
+        graph.graph[edge]
+            .tracks
+            .iter()
+            .map(|track| match (track.direction, along) {
+                (TrackDirection::Forward, false) => TrackDirection::Backward,
+                (TrackDirection::Backward, false) => TrackDirection::Forward,
+                (direction, _) => direction,
+            })
+            .collect()
+    }
+
+    fn assert_routes_valid(
+        project: &mut Project,
+        start: NodeIndex,
+        end: NodeIndex,
+        external_id: &str,
+    ) {
+        let graph = project.graph.clone();
+        let line = project
+            .lines
+            .iter_mut()
+            .find(|line| line.external_id.as_deref() == Some(external_id))
+            .expect("line");
+        let forward =
+            route_nodes(&line.forward_route, &graph, start).expect("forward route connected");
+        let back = route_nodes(&line.return_route, &graph, end).expect("return route connected");
+        assert_eq!(forward.last(), Some(&end));
+        assert_eq!(back.last(), Some(&start));
+        assert_eq!(
+            line.validate_and_fix_track_indices(&graph),
+            0,
+            "track choices fit the tracks"
+        );
+    }
+
+    #[test]
+    fn nimby_import_keeps_nimby_ids_and_run_refs() {
+        let (project, _) = import_with_sidecar(&bergensbanen_files(BERGENSBANEN_SIDECAR));
+        let r40 = line(&project, "0x10");
+        assert_eq!(r40.external_template.len(), 11);
+        assert_eq!(r40.external_template[5], (5400, 6000));
+        assert_eq!(
+            r40.forward_route.first().and_then(|s| s.external_stop_idx),
+            Some(1)
+        );
+        assert_eq!(
+            r40.forward_route.last().and_then(|s| s.external_stop_idx),
+            Some(5)
+        );
+        assert_eq!(
+            r40.return_route.last().and_then(|s| s.external_stop_idx),
+            Some(10)
+        );
+        let run_ref = |shift: &str, run_index| ExternalRunRef {
+            schedule_id: "0x6000000010001".to_string(),
+            shift_id: shift.to_string(),
+            run_index,
+        };
+        assert_eq!(
+            r40.external_departures,
+            vec![
+                (21_660, run_ref("0x1dc1e0d", 0)),
+                (25_260, run_ref("0x1dc1e0e", 0)),
+                (37_260, run_ref("0x1dc1e0e", 1)),
+            ]
+        );
+        let partial = r40
+            .manual_departures
+            .iter()
+            .find(|departure| departure.train_number.as_deref() == Some("R40 02"))
+            .expect("the Bergen - Arna short run is a manual departure");
+        assert_eq!(partial.external_ref, Some(run_ref("0x1dc1e0e", 1)));
+        assert_eq!(line(&project, "0x11").external_departures.len(), 2);
+    }
+
+    #[test]
+    fn nimby_import_applies_the_sidecar_infrastructure() {
+        let (mut project, outcome) = import_with_sidecar(&bergensbanen_files(BERGENSBANEN_SIDECAR));
+        let graph = &project.graph;
+        let (bergen, arna, dale, voss, myrdal, flam) = (
+            station(&project, "0x1"),
+            station(&project, "0x2"),
+            station(&project, "0x3"),
+            station(&project, "0x4"),
+            station(&project, "0x5"),
+            station(&project, "0x6"),
+        );
+
+        // Double track Bergen - Arna with its two block signals.
+        assert_eq!(
+            tracks_from(graph, bergen, arna),
+            vec![TrackDirection::Forward, TrackDirection::Backward]
+        );
+        let bergen_arna = graph
+            .graph
+            .find_edge(bergen, arna)
+            .or_else(|| graph.graph.find_edge(arna, bergen));
+        let blocks = &graph.graph[bergen_arna.expect("edge")].blocks;
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks.iter().all(|block| (block.at_km - 4.0).abs() < 0.11));
+
+        // The synthesized loop is replaced, a second loop is inserted, a
+        // stopping loop is left to the stations.
+        let takvam = named(&project, "Takvam kryssingsspor").expect("replaced loop");
+        let takvam = graph.graph[takvam].as_station().expect("station");
+        assert!(takvam.passing_loop);
+        assert_eq!(
+            takvam
+                .platforms
+                .iter()
+                .map(|p| p.length_m)
+                .collect::<Vec<_>>(),
+            vec![Some(610.0), Some(610.0)]
+        );
+        let stanghelle = named(&project, "Stanghelle kryssingsspor").expect("inserted loop");
+        assert_eq!(
+            graph.graph[stanghelle]
+                .as_station()
+                .map(|s| s.platforms[0].length_m),
+            Some(Some(480.0))
+        );
+        assert!(named(&project, "Passing Loop").is_none());
+        assert!(named(&project, "Haukeland").is_none());
+
+        // Track change at km 18 and a flying junction at km 27 towards Flåm.
+        let junctions: Vec<NodeIndex> = graph
+            .graph
+            .node_indices()
+            .filter(|&node| graph.graph[node].is_junction())
+            .collect();
+        assert_eq!(junctions.len(), 2);
+        let flying = junctions
+            .iter()
+            .copied()
+            .find(|&node| graph.graph.find_edge(node, flam).is_some())
+            .expect("branch edge to Flåm");
+        assert!(graph.graph[flying]
+            .as_junction()
+            .is_some_and(|j| j.grade_separated));
+        let change = junctions
+            .iter()
+            .copied()
+            .find(|&node| node != flying)
+            .expect("track change");
+        assert_eq!(
+            tracks_from(graph, voss, change),
+            vec![TrackDirection::Bidirectional]
+        );
+        assert_eq!(
+            tracks_from(graph, change, flying),
+            vec![TrackDirection::Forward, TrackDirection::Backward]
+        );
+        assert_eq!(
+            tracks_from(graph, flying, myrdal),
+            vec![TrackDirection::Forward, TrackDirection::Backward]
+        );
+
+        // Platforms by normalized name, and train data by line id.
+        let arna_platforms = &graph.graph[arna].as_station().expect("station").platforms;
+        assert_eq!(arna_platforms[0].length_m, Some(250.0));
+        assert_eq!(arna_platforms[1].length_m, Some(240.0));
+        assert_eq!(arna_platforms[1].arrive_from, vec!["0x3".to_string()]);
+        let voss_platform = graph.graph[voss]
+            .as_station()
+            .and_then(|s| s.platforms.iter().find(|p| p.name == "3"))
+            .expect("Voss 3");
+        assert_eq!(voss_platform.length_m, Some(300.0));
+        let r40 = line(&project, "0x10");
+        assert_eq!(r40.train_length_m, Some(214.6));
+        assert_eq!(r40.min_turnaround_s, Some(300));
+        assert_eq!(r40.fleet_in_save, Some(4));
+
+        // R40 runs over both halves of the track change and the new loop.
+        let forward = route_nodes(&r40.forward_route, graph, bergen).expect("connected");
+        for node in [arna, stanghelle, dale, voss, change, flying, myrdal] {
+            assert!(
+                forward.contains(&node),
+                "R40 passes {}",
+                graph.graph[node].display_name()
+            );
+        }
+        assert_routes_valid(&mut project, bergen, myrdal, "0x10");
+
+        let warnings = outcome.warnings.join("\n");
+        assert_eq!(outcome.warnings.len(), 5, "{warnings}");
+        for expected in [
+            "0x1 -> 0x3 maps to no chain",
+            "0x88",
+            "0x77",
+            "0x2 9",
+            "0x99",
+        ] {
+            assert!(
+                warnings.contains(expected),
+                "missing warning {expected}: {warnings}"
+            );
+        }
+    }
+
+    #[test]
+    fn sidecar_versions_other_than_one_are_refused() {
+        for (from, to) in [
+            ("\"version\": 1", "\"version\": 2"),
+            (
+                "\"schema\": \"nimby-railgraph-sidecar\"",
+                "\"schema\": \"nimby-sidecar\"",
+            ),
+        ] {
+            let sidecar = BERGENSBANEN_SIDECAR.replace(from, to);
+            let mut project = Project::empty();
+            let op = ImportOp::ImportNimby {
+                path: "export.json".to_string(),
+                options: NimbyImportOptions::default(),
+                sidecar_path: Some("sidecar.json".to_string()),
+            };
+            let result = run(&mut project, &op, &bergensbanen_files(&sidecar));
+            assert!(
+                matches!(result, Err(OpError::InvalidArgument(_))),
+                "{to}: {result:?}"
+            );
+            assert_eq!(project.graph.graph.node_count(), 0, "nothing applied");
+            let apply = ImportOp::ApplySidecar {
+                path: "sidecar.json".to_string(),
+            };
+            let result = run(&mut project, &apply, &bergensbanen_files(&sidecar));
+            assert!(matches!(result, Err(OpError::InvalidArgument(_))));
+        }
+    }
+
+    #[test]
+    fn a_sidecar_from_another_export_warns() {
+        let sidecar = BERGENSBANEN_SIDECAR.replace("1703297479", "1703300000");
+        let (_, outcome) = import_with_sidecar(&bergensbanen_files(&sidecar));
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.contains("clock 1703300000") && w.contains("clock 1703297479")),
+            "{:?}",
+            outcome.warnings
+        );
+    }
+
+    #[test]
+    fn apply_sidecar_keeps_imported_routes_valid() {
+        let files = bergensbanen_files(BERGENSBANEN_SIDECAR);
+        let mut project = Project::empty();
+        let import = ImportOp::ImportNimby {
+            path: "export.json".to_string(),
+            options: NimbyImportOptions::default(),
+            sidecar_path: None,
+        };
+        run(&mut project, &import, &files).expect("import");
+        let lines_before = project.lines.len();
+        let apply = ImportOp::ApplySidecar {
+            path: "sidecar.json".to_string(),
+        };
+        let outcome = run(&mut project, &apply, &files).expect("apply sidecar");
+        assert!(outcome.changed.contains(FieldSet::GRAPH | FieldSet::LINES));
+        assert!(outcome.laid_out, "new nodes sit between their neighbours");
+        assert_eq!(project.lines.len(), lines_before);
+        assert!(named(&project, "Takvam kryssingsspor").is_some());
+        let stanghelle = named(&project, "Stanghelle kryssingsspor").expect("inserted loop");
+        let bergen = station(&project, "0x1");
+        let r40 = line(&project, "0x10");
+        let forward = route_nodes(&r40.forward_route, &project.graph, bergen).expect("connected");
+        assert!(forward.contains(&stanghelle));
+        assert_eq!(r40.train_length_m, Some(214.6));
+        let (myrdal, flam) = (station(&project, "0x5"), station(&project, "0x6"));
+        assert_routes_valid(&mut project, bergen, myrdal, "0x10");
+        assert_routes_valid(&mut project, myrdal, flam, "0x11");
     }
 }

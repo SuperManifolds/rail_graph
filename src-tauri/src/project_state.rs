@@ -64,6 +64,10 @@ pub struct CommitResult {
     pub rev: u64,
     pub created: Vec<ObjectId>,
     pub touched: Vec<ObjectId>,
+    /// What the ops could not apply as asked (for example sidecar sections
+    /// that match no chain).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl CommitResult {
@@ -73,6 +77,7 @@ impl CommitResult {
             rev,
             created: Vec::new(),
             touched: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -403,6 +408,7 @@ impl ProjectState {
             rev: inner.rev,
             created,
             touched,
+            warnings: outcome.warnings,
         })
     }
 
@@ -655,6 +661,7 @@ impl ProjectState {
             rev,
             created: vec![project_object(&id)?],
             touched: Vec::new(),
+            warnings: Vec::new(),
         })
     }
 
@@ -664,6 +671,7 @@ impl ProjectState {
             rev: self.read(|view| view.rev),
             created,
             touched,
+            warnings: Vec::new(),
         }
     }
 

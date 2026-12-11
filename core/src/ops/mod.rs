@@ -30,6 +30,7 @@ pub use hooks::{run_commit_hooks, HookBaseline, HOOKS};
 pub use id::{ObjectId, ObjectIdParseError};
 pub use import::{ImportOp, NimbyImportOptions};
 pub use infra::{BatchStation, DistanceChange, EdgeEnd, InfraOp, RoutingRuleSpec, StationField};
+pub(crate) use infra::split_edge_with_node;
 pub use layout::{LayoutOp, LayoutScope, NodePosition, LAYOUT_CANVAS_HEIGHT};
 pub use legend::LegendOp;
 pub use line::{LineField, LineOp, PlatformEnd, RouteDirection, RouteEnd};
@@ -198,6 +199,8 @@ pub struct OpOutcome {
     /// The op laid the graph out itself, so the topology hook leaves the
     /// positions alone.
     pub laid_out: bool,
+    /// What the op could not apply as asked, for the caller to read.
+    pub warnings: Vec<String>,
 }
 
 impl OpOutcome {
@@ -222,6 +225,7 @@ impl OpOutcome {
         }
         self.renamed.extend(other.renamed);
         self.laid_out |= other.laid_out;
+        self.warnings.extend(other.warnings);
     }
 }
 

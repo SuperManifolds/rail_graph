@@ -365,6 +365,58 @@ mod tests {
         assert!(ProjectSettings::default().auto_layout_enabled);
     }
 
+    /// A project saved before NIMBY ids, sidecar data and block boundaries
+    /// existed.
+    const GLASGOW_PROJECT: &[u8] = include_bytes!("../../../glasgow.rgproject");
+
+    #[test]
+    fn projects_saved_before_the_nimby_fields_load_with_defaults() {
+        let project = Project::from_bytes(GLASGOW_PROJECT).expect("glasgow.rgproject loads");
+        assert!(!project.lines.is_empty());
+        assert!(project.graph.graph.edge_count() > 0);
+        for line in &project.lines {
+            assert_eq!(line.external_id, None);
+            assert!(line.external_departures.is_empty() && line.external_template.is_empty());
+            assert_eq!(line.train_length_m, None);
+            assert_eq!(line.min_turnaround_s, None);
+            assert_eq!(line.fleet_in_save, None);
+            assert!(line.forward_route.iter().all(|s| s.external_stop_idx.is_none()));
+            assert!(line.manual_departures.iter().all(|d| d.external_ref.is_none()));
+        }
+        for node in project.graph.graph.node_weights() {
+            match node {
+                crate::models::Node::Station(station) => assert!(station
+                    .platforms
+                    .iter()
+                    .all(|p| p.length_m.is_none() && p.arrive_from.is_empty())),
+                crate::models::Node::Junction(junction) => assert!(!junction.grade_separated),
+            }
+        }
+        assert!(project.graph.graph.edge_weights().all(|e| e.blocks.is_empty()));
+        let bytes = project.serialize_to_bytes().expect("save");
+        let again = Project::from_bytes(&bytes).expect("reload");
+        assert_eq!(again.lines, project.lines);
+    }
+
+    #[test]
+    fn edges_without_a_distance_keep_their_blocks_through_a_save() {
+        use crate::models::{BlockBoundary, BlockDirection, TrackSegment};
+
+        let segment = TrackSegment {
+            default_platform_target: Some(1),
+            blocks: vec![BlockBoundary {
+                at_km: 3.1,
+                track: 0,
+                direction: BlockDirection::Forward,
+                signal_id: Some("2994.3".to_string()),
+            }],
+            ..TrackSegment::new_double_track()
+        };
+        let bytes = rmp_serde::to_vec(&segment).expect("encode");
+        let back: TrackSegment = rmp_serde::from_slice(&bytes).expect("decode");
+        assert_eq!(back, segment);
+    }
+
     #[test]
     fn test_project_empty() {
         let project = Project::empty();

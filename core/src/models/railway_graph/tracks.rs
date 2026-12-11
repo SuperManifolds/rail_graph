@@ -45,6 +45,7 @@ impl Tracks for RailwayGraph {
             distance,
             default_platform_source: None,
             default_platform_target: None,
+            blocks: Vec::new(),
         })
     }
 

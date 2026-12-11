@@ -344,6 +344,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
 
         let idx = graph.add_junction(junction);
@@ -360,6 +361,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
 
         let idx = graph.add_junction(junction);
@@ -379,6 +381,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
         let j_idx = graph.add_junction(junction);
 
@@ -401,6 +404,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
         let j_idx = graph.add_junction(junction);
 
@@ -434,6 +438,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
 
         let idx = graph.add_junction(junction);
@@ -457,6 +462,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
 
         let idx = graph.add_junction(junction);
@@ -479,6 +485,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
         let j_idx = graph.add_junction(junction);
 
@@ -513,6 +520,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
 
         let idx = graph.add_junction(junction);
@@ -534,6 +542,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
         let j1 = graph.add_junction(junction);
         let s2 = graph.add_or_get_station("Station B".to_string());
@@ -573,6 +582,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         });
         let s_b = graph.add_or_get_station("B".to_string());
 
@@ -587,6 +597,7 @@ mod tests {
                 destination_platform: 0,
                 duration: Some(Duration::minutes(5)),
                 wait_time: Duration::seconds(0),
+                external_stop_idx: None,
             },
             RouteSegment {
                 edge_index: e2.index(),
@@ -595,6 +606,7 @@ mod tests {
                 destination_platform: 0,
                 duration: Some(Duration::minutes(5)),
                 wait_time: Duration::seconds(30),
+                external_stop_idx: None,
             },
         ];
 
@@ -617,6 +629,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
         let j = graph.add_junction(junction.clone());
         let s_b = graph.add_or_get_station("B".to_string());
@@ -640,6 +653,7 @@ mod tests {
                 destination_platform: 0,
                 duration: Some(Duration::minutes(5)),
                 wait_time: Duration::seconds(0),
+                external_stop_idx: None,
             },
             RouteSegment {
                 edge_index: e2.index(),
@@ -648,6 +662,7 @@ mod tests {
                 destination_platform: 0,
                 duration: Some(Duration::minutes(5)),
                 wait_time: Duration::seconds(30),
+                external_stop_idx: None,
             },
         ];
 
@@ -669,6 +684,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         });
         let s_b = graph.add_or_get_station("B".to_string());
         let s_c = graph.add_or_get_station("C".to_string());
@@ -694,6 +710,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         });
 
         graph.add_track(s_a, j, vec![Track { direction: TrackDirection::Bidirectional }], None);
@@ -729,6 +746,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
         let j = graph.add_junction(junction.clone());
         let s_b = graph.add_or_get_station("B".to_string());
@@ -769,6 +787,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
         let j = graph.add_junction(junction.clone());
 
@@ -806,6 +825,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         };
         let j = graph.add_junction(junction.clone());
         let s_b = graph.add_or_get_station("B".to_string());
@@ -833,6 +853,7 @@ mod tests {
                 destination_platform: 0,
                 duration: Some(Duration::minutes(5)),
                 wait_time: Duration::seconds(0),
+                external_stop_idx: None,
             },
             RouteSegment {
                 edge_index: e2.index(),
@@ -841,6 +862,7 @@ mod tests {
                 destination_platform: 0,
                 duration: Some(Duration::minutes(5)),
                 wait_time: Duration::seconds(30),
+                external_stop_idx: None,
             },
         ];
 
@@ -855,6 +877,7 @@ mod tests {
                 destination_platform: 0,
                 duration: Some(Duration::minutes(5)),
                 wait_time: Duration::seconds(0),
+                external_stop_idx: None,
             },
             RouteSegment {
                 edge_index: e1_rev.index(),
@@ -863,6 +886,7 @@ mod tests {
                 destination_platform: 0,
                 duration: Some(Duration::minutes(5)),
                 wait_time: Duration::seconds(30),
+                external_stop_idx: None,
             },
         ];
 
@@ -887,6 +911,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         });
 
         // Connect junction to both stations
@@ -921,6 +946,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         });
 
         // Connect junction to all three stations
@@ -948,6 +974,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         });
 
         // Should not interpolate (no connected nodes)
@@ -973,6 +1000,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         });
 
         // Connect junction to stations
@@ -1005,6 +1033,7 @@ mod tests {
             routing_rules: vec![],
             label_position: None,
             external_id: None,
+            grade_separated: false,
         });
 
         // Connect junction to stations
