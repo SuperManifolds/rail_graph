@@ -61,6 +61,51 @@ pub struct ExternalRunRef {
     pub run_index: usize,
 }
 
+/// Where the import put a NIMBY run when it was not the forward auto
+/// schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExternalRunGroup {
+    /// The return direction's auto schedule.
+    Return,
+    /// The manual departure with this id.
+    Manual(uuid::Uuid),
+    /// Nowhere: the import could not place the run.
+    Unscheduled,
+}
+
+/// What a NIMBY import made of a line, kept so the timetable export can
+/// tell what changed since.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ExternalBaseline {
+    /// NIMBY stop index the forward route departs from.
+    pub forward_start_stop: usize,
+    /// NIMBY stop index the return route departs from.
+    #[serde(default)]
+    pub return_start_stop: Option<usize>,
+    /// Forward route timing at import: (stop index, arrival, departure) in
+    /// seconds from the route's departure, for its first stop and each NIMBY
+    /// stop it reaches.
+    #[serde(default)]
+    pub forward_times: Vec<(usize, f64, f64)>,
+    /// Return route timing at import, as `forward_times`.
+    #[serde(default)]
+    pub return_times: Vec<(usize, f64, f64)>,
+    /// Forward first departure at import, in seconds from midnight.
+    #[serde(default)]
+    pub first_departure_s: i64,
+    /// Return first departure at import, in seconds from midnight.
+    #[serde(default)]
+    pub return_first_departure_s: i64,
+    /// Manual departures that hold imported runs, with their time at import
+    /// in seconds from midnight.
+    #[serde(default)]
+    pub manual_departures: Vec<(uuid::Uuid, i64)>,
+    /// Runs outside the forward auto schedule, by index into
+    /// `Line::external_departures`.
+    #[serde(default)]
+    pub run_groups: Vec<(usize, ExternalRunGroup)>,
+}
+
 fn default_wait_time() -> Duration {
     Duration::seconds(30)
 }
@@ -186,6 +231,9 @@ pub struct Line {
     /// NIMBY stop index.
     #[serde(default)]
     pub external_template: Vec<(i64, i64)>,
+    /// The import's routes and schedule, for the NIMBY timetable export.
+    #[serde(default)]
+    pub external_baseline: Option<ExternalBaseline>,
 }
 
 fn default_visible() -> bool {
@@ -367,6 +415,7 @@ impl Line {
                     min_turnaround_s: None,
                     fleet_in_save: None,
                     external_template: Vec::new(),
+                    external_baseline: None,
                 }
             })
             .collect()
@@ -1357,6 +1406,7 @@ mod tests {
             min_turnaround_s: None,
             fleet_in_save: None,
             external_template: Vec::new(),
+            external_baseline: None,
         };
 
         assert!(line.uses_edge(1));
@@ -1401,6 +1451,7 @@ mod tests {
             min_turnaround_s: None,
             fleet_in_save: None,
             external_template: Vec::new(),
+            external_baseline: None,
         };
 
         assert!(line.uses_any_edge(&[1, 5, 6]));
@@ -1448,6 +1499,7 @@ mod tests {
             min_turnaround_s: None,
             fleet_in_save: None,
             external_template: Vec::new(),
+            external_baseline: None,
         };
 
         // Simulate deleting a station that used edges 1 and 2, creating bypass edge 10
@@ -1506,6 +1558,7 @@ mod tests {
             min_turnaround_s: None,
             fleet_in_save: None,
             external_template: Vec::new(),
+            external_baseline: None,
         };
 
         // Remove edge 1 but no bypass mapping
@@ -1573,6 +1626,7 @@ mod tests {
             min_turnaround_s: None,
             fleet_in_save: None,
             external_template: Vec::new(),
+            external_baseline: None,
         };
 
         line.fix_track_indices_after_change(edge.index(), 2, &graph);
@@ -1682,6 +1736,7 @@ mod tests {
             min_turnaround_s: None,
             fleet_in_save: None,
             external_template: Vec::new(),
+            external_baseline: None,
         };
 
         // Create a minimal test graph for platform assignment
@@ -1775,6 +1830,7 @@ mod tests {
             min_turnaround_s: None,
             fleet_in_save: None,
             external_template: Vec::new(),
+            external_baseline: None,
         };
 
         // Delete the direct edge B -> C
@@ -1835,6 +1891,7 @@ mod tests {
             min_turnaround_s: None,
             fleet_in_save: None,
             external_template: Vec::new(),
+            external_baseline: None,
         };
 
         // Delete the edge

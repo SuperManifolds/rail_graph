@@ -15,7 +15,7 @@ use super::presence::{tests::FakeHost, Presence};
 use super::read_tools::tests::crowded_single_track;
 use super::server;
 use crate::file_access::SharedRoots;
-use crate::project_state::tests::{state_with_events, state_with_library};
+use crate::project_state::tests::{bergensbanen, state_with_events, state_with_library};
 
 const TOKEN: &str = "known-test-token-for-the-agent-api";
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
@@ -40,7 +40,7 @@ const WRITE_TOOLS: [&str; 15] = [
     "redo",
 ];
 const UI_TOOLS: [&str; 3] = ["get_ui_state", "ui_action", "agent_status"];
-const READ_TOOLS: [&str; 17] = [
+const READ_TOOLS: [&str; 18] = [
     "get_project_summary",
     "list_nodes",
     "list_sections",
@@ -58,6 +58,7 @@ const READ_TOOLS: [&str; 17] = [
     "list_trash",
     "analyze_csv",
     "solve_timetable",
+    "export_nimby_timetable",
 ];
 
 /// Presence over a fake app with one focused main window, `main`.
@@ -731,6 +732,86 @@ fn solve_timetable_proposes_ops_that_apply_ops_takes() {
 
     let unknown = call(75, "solve_timetable", serde_json::json!({"line_ids": ["line:00000000-0000-0000-0000-000000000000"]}));
     assert_eq!(unknown["result"]["isError"], true, "unknown line: {unknown}");
+
+    handle.stop();
+}
+
+#[test]
+fn export_nimby_timetable_returns_changes_since_the_import_or_a_rev() {
+    let mut project = bergensbanen();
+    let r40 = project
+        .lines
+        .iter()
+        .find(|line| line.external_id.as_deref() == Some("0x10"))
+        .map(|line| format!("line:{}", line.id))
+        .expect("R40");
+    let mut own = Line::create_from_ids(&["Airport express".to_string()], 0).remove(0);
+    own.name = "Airport express".to_string();
+    project.lines.push(own);
+    let (state, _events) = state_with_events(project);
+    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, TOKEN)).expect("start");
+    let (auth_name, auth_value) = authorized();
+    let auth = [(auth_name, auth_value.as_str())];
+    let call = |id, name, arguments: serde_json::Value| {
+        json(&post(handle.addr, &tool_call(id, name, &arguments), &auth))
+    };
+    let export = |id, arguments: serde_json::Value| {
+        let response = call(id, "export_nimby_timetable", arguments);
+        assert_eq!(response["result"]["isError"], false, "export: {response}");
+        response["result"]["structuredContent"].clone()
+    };
+    let changed = |content: &serde_json::Value| -> Vec<String> {
+        content["lines"]
+            .as_object()
+            .expect("lines")
+            .iter()
+            .filter(|(_, line)| line["changed"] == true)
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+
+    let imported = export(80, serde_json::json!({}));
+    assert_eq!(imported["rev"], 0);
+    assert_eq!(imported["total"], 2);
+    let lines = imported["lines"].as_object().expect("lines");
+    assert_eq!(lines.keys().collect::<Vec<_>>(), ["0x10", "0x11"], "keyed by NIMBY line id");
+    let r40_export = &lines["0x10"];
+    assert_eq!(r40_export["line"], r40.as_str());
+    assert_eq!(r40_export["changed"], false);
+    assert_eq!(r40_export["template"].as_array().map(Vec::len), Some(11));
+    assert_eq!(r40_export["template"][5], serde_json::json!([5400, 6000]));
+    assert_eq!(r40_export["runs"]["0x6000000010001"]["0x1dc1e0d"], serde_json::json!([[0, 21660]]));
+    assert_eq!(imported["not_exportable"][0]["name"], "Airport express");
+    assert!(imported["not_exportable"][0]["reason"].as_str().unwrap_or_default().starts_with("created in Rail Graph"));
+
+    let shift = serde_json::json!({"group": "line", "op": "ShiftLine", "line": r40, "direction": null, "delta_s": 240});
+    let applied = call(81, "apply_ops", serde_json::json!({"ops": [shift], "label": "Shift R40"}));
+    assert_eq!(applied["result"]["isError"], false, "apply: {applied}");
+    let shifted_rev = applied["result"]["structuredContent"]["rev"].as_u64().expect("rev");
+
+    let against_import = export(82, serde_json::json!({"changed_only": true}));
+    assert_eq!(changed(&against_import), ["0x10"]);
+    assert_eq!(against_import["total"], 1);
+    let shifted = &against_import["lines"]["0x10"];
+    assert_eq!((shifted["template_changed"].clone(), shifted["departures_changed"].clone()), (false.into(), true.into()));
+    assert_eq!(shifted["runs"]["0x6000000010001"]["0x1dc1e0d"], serde_json::json!([[0, 21900]]));
+    assert_eq!(changed(&export(83, serde_json::json!({"since_rev": 0}))), ["0x10"]);
+
+    let since_shift = export(84, serde_json::json!({"since_rev": shifted_rev, "changed_only": true}));
+    assert_eq!(since_shift["total"], 0);
+    assert_eq!(since_shift["rev"], shifted_rev);
+
+    let ahead = call(85, "export_nimby_timetable", serde_json::json!({"since_rev": shifted_rev + 1}));
+    assert_eq!(ahead["result"]["isError"], true, "since_rev ahead: {ahead}");
+
+    let first_page = export(86, serde_json::json!({"limit": 1}));
+    assert_eq!(first_page["lines"].as_object().map(serde_json::Map::len), Some(1));
+    assert_eq!(first_page["next_cursor"], "1");
+    let second_page = export(87, serde_json::json!({"limit": 1, "cursor": "1"}));
+    assert!(second_page["lines"].get("0x11").is_some());
+
+    let one = export(88, serde_json::json!({"line_ids": [r40]}));
+    assert_eq!(one["total"], 1);
 
     handle.stop();
 }

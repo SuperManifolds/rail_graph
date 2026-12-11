@@ -6,6 +6,7 @@
 
 mod auth;
 mod dto;
+mod export_tools;
 #[cfg(test)]
 mod parity;
 pub mod presence;

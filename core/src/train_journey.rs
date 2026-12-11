@@ -59,6 +59,29 @@ pub struct TrainJourney {
 }
 
 impl TrainJourney {
+    /// One train per direction of `line`'s auto schedule, from its first
+    /// departures, on a Monday: forward first, then return.
+    #[must_use]
+    pub fn reference_journeys(line: &Line, graph: &RailwayGraph) -> [Option<TrainJourney>; 2] {
+        let mut probe = line.clone();
+        probe.schedule_mode = ScheduleMode::Auto;
+        probe.manual_departures.clear();
+        probe.days_of_week = DaysOfWeek::all();
+        probe.last_departure = probe.first_departure;
+        probe.return_last_departure = probe.return_first_departure;
+        probe.forward_turnaround = false;
+        probe.return_turnaround = false;
+        let mut out = [None, None];
+        for journey in
+            Self::generate_journeys(std::slice::from_ref(&probe), graph, Some(Weekday::Mon))
+                .into_values()
+        {
+            let slot = usize::from(!journey.is_forward);
+            out[slot] = Some(journey);
+        }
+        out
+    }
+
     /// Process segments without duration (fallback for missing durations)
     #[allow(clippy::too_many_arguments)]
     fn process_segments_without_duration(
@@ -1079,6 +1102,7 @@ mod tests {
             min_turnaround_s: None,
             fleet_in_save: None,
             external_template: Vec::new(),
+            external_baseline: None,
         }
     }
 
@@ -1518,6 +1542,7 @@ mod tests {
             min_turnaround_s: None,
             fleet_in_save: None,
             external_template: Vec::new(),
+            external_baseline: None,
         };
 
         let journeys = TrainJourney::generate_journeys(&[line], &graph, None);
@@ -1660,6 +1685,7 @@ mod tests {
             min_turnaround_s: None,
             fleet_in_save: None,
             external_template: Vec::new(),
+            external_baseline: None,
         };
 
         // Apply sync to create return route
@@ -1861,6 +1887,7 @@ mod tests {
             min_turnaround_s: None,
             fleet_in_save: None,
             external_template: Vec::new(),
+            external_baseline: None,
         };
 
         line.apply_route_sync_if_enabled();

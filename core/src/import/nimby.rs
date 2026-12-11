@@ -9,9 +9,10 @@ use std::collections::HashMap;
 
 use crate::auto_layout::{self, GeographicHints};
 use crate::constants::BASE_MIDNIGHT;
+use crate::export::nimby::{route_timings, seconds_from_midnight};
 use crate::models::{
-    ExternalRunRef, Line, Node, ProjectSettings, RailwayGraph, RouteSegment, Routes, ScheduleMode,
-    StationNode, Stations, TrackHandedness, Tracks,
+    ExternalBaseline, ExternalRunGroup, ExternalRunRef, Line, Node, ProjectSettings, RailwayGraph,
+    RouteSegment, Routes, ScheduleMode, StationNode, Stations, TrackHandedness, Tracks,
 };
 
 /// Raw NIMBY Rails station from JSON
@@ -1040,6 +1041,7 @@ fn import_single_line(
     let mut forward_route: Vec<RouteSegment> = Vec::new();
     let mut prev_station: Option<(NodeIndex, &NimbyStop, usize)> = None; // (idx, stop, platform_idx)
     let mut first_stop_wait_time = Duration::zero();
+    let mut forward_start_stop = 0;
 
     // Detect turnaround (furthest point before line starts returning)
     let turnaround_idx = detect_turnaround(&nimby_line.stops, data);
@@ -1088,6 +1090,7 @@ fn import_single_line(
         // Capture first stop wait time
         if prev_station.is_none() {
             first_stop_wait_time = Duration::seconds((stop.departure - stop.arrival).max(0));
+            forward_start_stop = stop_idx;
         }
 
         // Create edge(s) and route segment(s) if we have a previous station
@@ -1211,11 +1214,12 @@ fn import_single_line(
     };
 
     // Build return route if there's a turnaround
-    let (return_route, return_route_first_wait) = if let Some(turnaround) = turnaround_idx {
-        build_return_route(&nimby_line.stops, turnaround, data, config, graph, edge_map)?
-    } else {
-        (Vec::new(), Duration::zero())
-    };
+    let (return_route, return_route_first_wait, return_start_stop) =
+        if let Some(turnaround) = turnaround_idx {
+            build_return_route(&nimby_line.stops, turnaround, data, config, graph, edge_map)?
+        } else {
+            (Vec::new(), Duration::zero(), None)
+        };
 
     let mut line = Line {
         id: uuid::Uuid::new_v4(),
@@ -1252,11 +1256,12 @@ fn import_single_line(
         min_turnaround_s: None,
         fleet_in_save: None,
         external_template: stop_template(nimby_line),
+        external_baseline: None,
     };
 
     // Import schedule data from NIMBY schedules
     let max_stop_idx = nimby_line.stops.len().saturating_sub(1);
-    import_schedule_for_line(
+    let schedule = import_schedule_for_line(
         &mut line,
         nimby_line,
         turnaround_idx,
@@ -1264,8 +1269,44 @@ fn import_single_line(
         data,
         graph,
     );
+    line.external_baseline = external_baseline(
+        &line,
+        graph,
+        forward_start_stop,
+        return_start_stop,
+        schedule,
+    );
 
     Ok(Some(line))
+}
+
+/// What the import made of `line`, for the timetable export. `None`, with
+/// a warning, when a route has no timing.
+fn external_baseline(
+    line: &Line,
+    graph: &RailwayGraph,
+    forward_start_stop: usize,
+    return_start_stop: Option<usize>,
+    schedule: ScheduleBaseline,
+) -> Option<ExternalBaseline> {
+    let [forward_times, return_times] =
+        match route_timings(line, graph, forward_start_stop, return_start_stop) {
+            Ok(timings) => timings,
+            Err(e) => {
+                log::warn!("NIMBY import: line '{}' cannot be exported: {e}", line.name);
+                return None;
+            }
+        };
+    Some(ExternalBaseline {
+        forward_start_stop,
+        return_start_stop,
+        forward_times,
+        return_times,
+        first_departure_s: seconds_from_midnight(line.first_departure),
+        return_first_departure_s: seconds_from_midnight(line.return_first_departure),
+        manual_departures: schedule.manual_departures,
+        run_groups: schedule.run_groups,
+    })
 }
 
 /// The line's (arrival, departure) seconds from the run start, per stop.
@@ -1537,7 +1578,7 @@ fn update_existing_line(
 
     // Build return route if there's a turnaround
     let (return_route, return_route_first_wait) = if let Some(turnaround) = turnaround_idx {
-        let (mut route, first_wait) =
+        let (mut route, first_wait, _) =
             build_return_route(&nimby_line.stops, turnaround, data, config, graph, edge_map)?;
 
         // Apply preserved wait times to return route
@@ -1565,6 +1606,7 @@ fn update_existing_line(
     existing_line.return_turnaround = turnaround_idx.is_some();
     existing_line.external_id = Some(nimby_line.id.clone());
     existing_line.external_template = stop_template(nimby_line);
+    existing_line.external_baseline = None;
 
     Ok(())
 }
@@ -2183,7 +2225,8 @@ struct PassingLoopCandidate {
     segment_distance: f64,
 }
 
-/// Build return route from turnaround point back to start
+/// Build return route from turnaround point back to start. Returns the
+/// route, the wait at its first stop and that stop's index.
 fn build_return_route(
     stops: &[NimbyStop],
     turnaround_idx: usize,
@@ -2191,11 +2234,12 @@ fn build_return_route(
     config: &NimbyImportConfig,
     graph: &mut RailwayGraph,
     edge_map: &mut HashMap<(NodeIndex, NodeIndex), Vec<EdgeIndex>>,
-) -> Result<(Vec<RouteSegment>, Duration), String> {
+) -> Result<(Vec<RouteSegment>, Duration, Option<usize>), String> {
     let mut return_route = Vec::new();
     let mut prev_station: Option<(NodeIndex, &NimbyStop, usize)> = None; // (idx, stop, platform_idx)
     let mut accumulated_distance: f64 = 0.0;
     let mut first_stop_wait_time = Duration::zero();
+    let mut start_stop = None;
 
     // Get the turnaround station ID - we need to find the LAST occurrence before
     // the actual return route starts (after depot area)
@@ -2245,6 +2289,7 @@ fn build_return_route(
         // Capture first stop wait time
         if prev_station.is_none() {
             first_stop_wait_time = Duration::seconds((stop.departure - stop.arrival).max(0));
+            start_stop = Some(stop_idx);
         }
 
         // Build connection context if we have a previous station
@@ -2350,7 +2395,7 @@ fn build_return_route(
         prev_station = Some((station_idx, stop, platform_idx));
     }
 
-    Ok((return_route, first_stop_wait_time))
+    Ok((return_route, first_stop_wait_time, start_stop))
 }
 
 // ============================================================================
@@ -2360,7 +2405,7 @@ fn build_return_route(
 /// Number of seconds in a day.
 const SECONDS_PER_DAY: i64 = 86_400;
 /// Number of seconds in a week. NIMBY run times are week-relative.
-const SECONDS_PER_WEEK: i64 = 7 * SECONDS_PER_DAY;
+pub(crate) const SECONDS_PER_WEEK: i64 = 7 * SECONDS_PER_DAY;
 
 /// Apply a schedule's timezone offset to a week-relative run time, wrapping at
 /// the week boundary so weekday rollover is preserved.
@@ -2768,6 +2813,15 @@ struct PartialRun<'a> {
     run_ref: ExternalRunRef,
 }
 
+/// Where a run's departure went, with the local week time it went in at.
+#[derive(Debug, Clone, Copy)]
+enum RunPlacement {
+    Forward(i64),
+    /// `None` when the run has no station to leave from.
+    Return(Option<i64>),
+    Partial(i64),
+}
+
 /// Process a single run and add to appropriate schedule.
 /// `tz_delta_s` is the owning schedule's timezone offset, applied so all
 /// collected times are in-game local time.
@@ -2780,13 +2834,14 @@ fn process_run<'a>(
     forward_schedule: &mut DirectionSchedule,
     return_schedule: &mut DirectionSchedule,
     partial_runs: &mut Vec<PartialRun<'a>>,
-) {
+) -> RunPlacement {
     let departure_time = run.arrival_departure.get(1).copied().unwrap_or(0);
+    let local_departure = apply_tz_delta(departure_time, tz_delta_s);
     let run_type = classify_run(run, ctx.turnaround_idx, ctx.max_stop_idx);
 
     match run_type {
         RunType::FullLoop => {
-            forward_schedule.add_departure(apply_tz_delta(departure_time, tz_delta_s), &run_ref);
+            forward_schedule.add_departure(local_departure, &run_ref);
             if let Some(return_dep) = get_return_departure_from_full_loop(
                 run,
                 ctx.turnaround_idx,
@@ -2795,22 +2850,29 @@ fn process_run<'a>(
             ) {
                 return_schedule.add_departure(apply_tz_delta(return_dep, tz_delta_s), &run_ref);
             }
+            RunPlacement::Forward(local_departure)
         }
         RunType::ForwardOnly => {
-            forward_schedule.add_departure(apply_tz_delta(departure_time, tz_delta_s), &run_ref);
+            forward_schedule.add_departure(local_departure, &run_ref);
+            RunPlacement::Forward(local_departure)
         }
         RunType::ReturnOnly => {
-            if let Some(dep) = get_return_departure_from_return_only(run, ctx.nimby_line, ctx.data)
-            {
-                return_schedule.add_departure(apply_tz_delta(dep, tz_delta_s), &run_ref);
+            let dep = get_return_departure_from_return_only(run, ctx.nimby_line, ctx.data)
+                .map(|dep| apply_tz_delta(dep, tz_delta_s));
+            if let Some(dep) = dep {
+                return_schedule.add_departure(dep, &run_ref);
             }
+            RunPlacement::Return(dep)
         }
-        RunType::Partial => partial_runs.push(PartialRun {
-            run,
-            shift,
-            tz_delta_s,
-            run_ref,
-        }),
+        RunType::Partial => {
+            partial_runs.push(PartialRun {
+                run,
+                shift,
+                tz_delta_s,
+                run_ref,
+            });
+            RunPlacement::Partial(local_departure)
+        }
     }
 }
 
@@ -2821,6 +2883,8 @@ struct LineRuns<'a> {
     partial: Vec<PartialRun<'a>>,
     /// Every run with its local week-relative departure, in time order.
     departures: Vec<(i64, ExternalRunRef)>,
+    /// Where each run in `departures` went.
+    placements: Vec<RunPlacement>,
 }
 
 /// Collect runs from all schedules for a specific line
@@ -2867,32 +2931,114 @@ fn collect_runs_for_line<'a>(
             run_index,
         };
         let departure = run.arrival_departure.get(1).copied().unwrap_or(0);
-        departures.push((
-            apply_tz_delta(departure, schedule.tz_delta_s),
-            run_ref.clone(),
-        ));
-        process_run(
+        let local_departure = apply_tz_delta(departure, schedule.tz_delta_s);
+        let placement = process_run(
             run,
             shift,
             schedule.tz_delta_s,
-            run_ref,
+            run_ref.clone(),
             &ctx,
             &mut forward_schedule,
             &mut return_schedule,
             &mut partial_runs,
         );
+        departures.push((local_departure, run_ref, placement));
     }
-    departures.sort_by_key(|(time, _)| *time);
+    departures.sort_by_key(|(time, _, _)| *time);
+    let (departures, placements) = departures
+        .into_iter()
+        .map(|(time, run_ref, placement)| ((time, run_ref), placement))
+        .unzip();
 
     LineRuns {
         forward: forward_schedule,
         return_: return_schedule,
         partial: partial_runs,
         departures,
+        placements,
     }
 }
 
-/// Add irregular departures as manual departures for a direction
+/// Manual departures the import made, by time of day.
+type ManualsByTime = HashMap<i64, uuid::Uuid>;
+
+/// The auto schedule imported runs fit, in seconds from midnight.
+#[derive(Debug, Clone, Copy)]
+struct AutoPattern {
+    first_forward: Option<i64>,
+    first_return: Option<i64>,
+    headway_s: i64,
+}
+
+/// What the import made runs into: the auto pattern, when the line has one,
+/// and the manual departures of each kind.
+#[derive(Debug, Default)]
+struct RunTargets {
+    auto: Option<AutoPattern>,
+    forward: ManualsByTime,
+    return_: ManualsByTime,
+    partial: ManualsByTime,
+}
+
+/// What the schedule import did with the runs, for the export baseline.
+#[derive(Debug, Default)]
+struct ScheduleBaseline {
+    manual_departures: Vec<(uuid::Uuid, i64)>,
+    run_groups: Vec<(usize, ExternalRunGroup)>,
+}
+
+impl RunTargets {
+    fn fits_auto(&self, time: i64, first: impl Fn(&AutoPattern) -> Option<i64>) -> bool {
+        self.auto.is_some_and(|auto| {
+            first(&auto).is_some_and(|first| {
+                fits_frequency_pattern(time % SECONDS_PER_DAY, first, auto.headway_s)
+            })
+        })
+    }
+
+    /// Where a run went; `None` for the forward auto schedule.
+    fn group(&self, placement: RunPlacement) -> Option<ExternalRunGroup> {
+        let manual = |made: &ManualsByTime, time: i64| {
+            Some(
+                made.get(&(time % SECONDS_PER_DAY))
+                    .map_or(ExternalRunGroup::Unscheduled, |&id| {
+                        ExternalRunGroup::Manual(id)
+                    }),
+            )
+        };
+        match placement {
+            RunPlacement::Forward(time) if self.fits_auto(time, |auto| auto.first_forward) => None,
+            RunPlacement::Forward(time) => manual(&self.forward, time),
+            RunPlacement::Return(Some(time)) if self.fits_auto(time, |auto| auto.first_return) => {
+                Some(ExternalRunGroup::Return)
+            }
+            RunPlacement::Return(Some(time)) => manual(&self.return_, time),
+            RunPlacement::Return(None) => Some(ExternalRunGroup::Unscheduled),
+            RunPlacement::Partial(time) => manual(&self.partial, time),
+        }
+    }
+
+    fn baseline(&self, placements: &[RunPlacement]) -> ScheduleBaseline {
+        let mut manual_departures: Vec<(uuid::Uuid, i64)> =
+            [&self.forward, &self.return_, &self.partial]
+                .into_iter()
+                .flatten()
+                .map(|(&time, &id)| (id, time))
+                .collect();
+        manual_departures.sort_unstable_by_key(|&(id, time)| (time, id));
+        ScheduleBaseline {
+            manual_departures,
+            run_groups: placements
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &placement)| self.group(placement).map(|group| (index, group)))
+                .collect(),
+        }
+    }
+}
+
+/// Add irregular departures as manual departures for a direction, and
+/// return them by time of day
 fn add_irregular_departures(
     line: &mut Line,
     schedule: &DirectionSchedule,
@@ -2900,40 +3046,43 @@ fn add_irregular_departures(
     freq_secs: i64,
     origin: NodeIndex,
     destination: NodeIndex,
-) {
+) -> ManualsByTime {
+    let mut made = ManualsByTime::new();
     for &dep in &schedule.departures {
         if !fits_frequency_pattern(dep, first_departure, freq_secs) {
             let days = schedule.get_days_for_departure(dep);
-            line.manual_departures.push(create_manual_departure(
+            let departure = create_manual_departure(
                 dep,
                 origin,
                 destination,
                 None,
                 days,
                 schedule.run_ref(dep),
-            ));
+            );
+            made.insert(dep, departure.id);
+            line.manual_departures.push(departure);
         }
     }
+    made
 }
 
-/// Add all departures as manual departures for a direction
+/// Add all departures as manual departures for a direction, and return
+/// them by time of day
 fn add_all_as_manual(
     line: &mut Line,
     schedule: &DirectionSchedule,
     origin: NodeIndex,
     destination: NodeIndex,
-) {
+) -> ManualsByTime {
+    let mut made = ManualsByTime::new();
     for &dep in &schedule.departures {
         let days = schedule.get_days_for_departure(dep);
-        line.manual_departures.push(create_manual_departure(
-            dep,
-            origin,
-            destination,
-            None,
-            days,
-            schedule.run_ref(dep),
-        ));
+        let departure =
+            create_manual_departure(dep, origin, destination, None, days, schedule.run_ref(dep));
+        made.insert(dep, departure.id);
+        line.manual_departures.push(departure);
     }
+    made
 }
 
 /// Import schedule data for a line from NIMBY schedules
@@ -2945,15 +3094,17 @@ fn import_schedule_for_line(
     max_stop_idx: usize,
     data: &NimbyImportData,
     graph: &RailwayGraph,
-) {
+) -> ScheduleBaseline {
     // Collect and classify all runs
     let LineRuns {
         forward: mut forward_schedule,
         return_: mut return_schedule,
         partial: partial_runs,
         departures,
+        placements,
     } = collect_runs_for_line(data, nimby_line, turnaround_idx, max_stop_idx);
     line.external_departures = departures;
+    let mut targets = RunTargets::default();
 
     forward_schedule.finalize();
     return_schedule.finalize();
@@ -2963,7 +3114,7 @@ fn import_schedule_for_line(
 
     if !has_forward && !has_return && partial_runs.is_empty() {
         line.schedule_mode = ScheduleMode::Manual;
-        return;
+        return targets.baseline(&placements);
     }
 
     // Get route endpoints once
@@ -2995,19 +3146,38 @@ fn import_schedule_for_line(
         }
 
         let freq_secs = frequency.num_seconds();
+        targets.auto = Some(AutoPattern {
+            first_forward: forward_schedule.first_departure,
+            first_return: return_schedule.first_departure,
+            headway_s: freq_secs,
+        });
 
         // Add irregular forward departures
         if let (Some(first_fwd), Some((origin, dest))) =
             (forward_schedule.first_departure, forward_endpoints)
         {
-            add_irregular_departures(line, &forward_schedule, first_fwd, freq_secs, origin, dest);
+            targets.forward = add_irregular_departures(
+                line,
+                &forward_schedule,
+                first_fwd,
+                freq_secs,
+                origin,
+                dest,
+            );
         }
 
         // Add irregular return departures
         if let (Some(first_ret), Some((origin, dest))) =
             (return_schedule.first_departure, return_endpoints)
         {
-            add_irregular_departures(line, &return_schedule, first_ret, freq_secs, origin, dest);
+            targets.return_ = add_irregular_departures(
+                line,
+                &return_schedule,
+                first_ret,
+                freq_secs,
+                origin,
+                dest,
+            );
         }
     } else {
         // No consistent frequency - all manual
@@ -3017,16 +3187,17 @@ fn import_schedule_for_line(
         line.days_of_week = forward_schedule.days_of_week | return_schedule.days_of_week;
 
         if let Some((origin, dest)) = forward_endpoints {
-            add_all_as_manual(line, &forward_schedule, origin, dest);
+            targets.forward = add_all_as_manual(line, &forward_schedule, origin, dest);
         }
         if let Some((origin, dest)) = return_endpoints {
-            add_all_as_manual(line, &return_schedule, origin, dest);
+            targets.return_ = add_all_as_manual(line, &return_schedule, origin, dest);
         }
     }
 
     // Add partial runs as manual departures
     // Group by normalized time to track days
-    add_partial_runs_as_manual(line, &partial_runs, nimby_line, data, graph);
+    targets.partial = add_partial_runs_as_manual(line, &partial_runs, nimby_line, data, graph);
+    targets.baseline(&placements)
 }
 
 /// Data for a partial run grouped by departure time
@@ -3084,14 +3255,15 @@ fn resolve_stop_to_node(
 /// From/to stations are resolved from the NIMBY line's stop list (enter/exit
 /// indices are NIMBY stop indices, not route-segment indices), which keeps the
 /// direction correct: return-half stops appear later in the list, so their nodes
-/// map back to the return direction naturally.
+/// map back to the return direction naturally. Returns the departures made,
+/// by time of day.
 fn add_partial_runs_as_manual(
     line: &mut Line,
     partial_runs: &[PartialRun<'_>],
     nimby_line: &NimbyLine,
     data: &NimbyImportData,
     graph: &RailwayGraph,
-) {
+) -> ManualsByTime {
     let station_id_to_node = build_station_id_to_node(graph);
 
     let mut partial_by_time: std::collections::HashMap<i64, PartialRunData> =
@@ -3150,18 +3322,22 @@ fn add_partial_runs_as_manual(
             });
     }
 
+    let mut made = ManualsByTime::new();
     for (time, data) in partial_by_time {
         if let (Some(from_station), Some(to_station)) = (data.from_station, data.to_station) {
-            line.manual_departures.push(create_manual_departure(
+            let departure = create_manual_departure(
                 time,
                 from_station,
                 to_station,
                 data.train_number,
                 data.days,
                 Some(data.external_ref),
-            ));
+            );
+            made.insert(time, departure.id);
+            line.manual_departures.push(departure);
         }
     }
+    made
 }
 
 #[cfg(test)]

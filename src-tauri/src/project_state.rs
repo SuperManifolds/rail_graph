@@ -5,12 +5,13 @@
 //! exactly one `project-changed` payload to an emitter queue while the lock is
 //! still held, so windows receive changes in rev order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
+use railgraph_core::export::nimby::{self, Fingerprint};
 use railgraph_core::models::{Project, UndoEntry, UndoManager, ViewportState, WindowLayout};
 use railgraph_core::ops::{
     self, imported, new_project, run_commit_hooks, saved_as, with_default_view, ApplyCtx, FieldSet,
@@ -32,6 +33,9 @@ const UNDO_LABEL_PREFIX: &str = "Undo: ";
 const REDO_LABEL_PREFIX: &str = "Redo: ";
 /// Heavy ops get this many attempts at a clone-and-swap before `Busy`.
 const HEAVY_ATTEMPTS: usize = 2;
+/// Changes to lines whose NIMBY export fingerprints are kept for exports
+/// that compare with an earlier rev.
+pub const EXPORT_HISTORY_DEPTH: usize = 256;
 
 /// How a change came about: ops (undo and redo included) or a whole-project
 /// replace. Every window applies every event, its own included.
@@ -82,12 +86,66 @@ impl CommitResult {
     }
 }
 
+/// Fingerprints of each line's NIMBY export by line id.
+pub type ExportFingerprints = Arc<HashMap<uuid::Uuid, Fingerprint>>;
+
+/// The NIMBY export fingerprints after each change to lines, oldest first,
+/// so an export can compare with an earlier rev. Cleared when the project
+/// is replaced.
+#[derive(Default)]
+pub struct ExportHistory {
+    entries: VecDeque<(u64, ExportFingerprints)>,
+}
+
+impl ExportHistory {
+    fn starting_at(rev: u64, project: &Project) -> Self {
+        let mut history = Self::default();
+        history.record(rev, project);
+        history
+    }
+
+    fn record(&mut self, rev: u64, project: &Project) {
+        if self.entries.len() == EXPORT_HISTORY_DEPTH {
+            self.entries.pop_front();
+        }
+        self.entries
+            .push_back((rev, Arc::new(nimby::fingerprints(project))));
+    }
+
+    /// The fingerprints at `rev`: those of the last change to lines at or
+    /// before it.
+    ///
+    /// # Errors
+    /// When `rev` is after `current`, or older than the oldest kept change.
+    pub fn at(&self, rev: u64, current: u64) -> Result<ExportFingerprints, String> {
+        if rev > current {
+            return Err(format!(
+                "since_rev {rev} is ahead of the project, which is at rev {current}"
+            ));
+        }
+        self.entries
+            .iter()
+            .rev()
+            .find(|(recorded, _)| *recorded <= rev)
+            .map(|(_, fingerprints)| Arc::clone(fingerprints))
+            .ok_or_else(|| {
+                let oldest = self.entries.front().map_or(current, |(recorded, _)| *recorded);
+                format!(
+                    "since_rev {rev} is older than the oldest kept state (rev {oldest}; the last \
+                     {EXPORT_HISTORY_DEPTH} changes to lines since the project was opened are \
+                     kept): export without since_rev to compare with the import"
+                )
+            })
+    }
+}
+
 /// A read-only view of the state, held under the lock.
 pub struct ReadView<'a> {
     pub project: &'a Project,
     pub generations: &'a IdGenerations,
     pub undo: &'a UndoManager,
     pub rev: u64,
+    pub export_history: &'a ExportHistory,
 }
 
 struct Inner {
@@ -95,6 +153,7 @@ struct Inner {
     undo: UndoManager,
     rev: u64,
     generations: IdGenerations,
+    export_history: ExportHistory,
 }
 
 struct PendingSave {
@@ -305,12 +364,15 @@ impl ProjectState {
             })
             .expect("spawn project event thread");
         let save_dir = library.as_ref().map(|library| library.projects_dir().to_path_buf());
+        let project = with_default_view(project);
+        let export_history = ExportHistory::starting_at(0, &project);
         Arc::new(Self {
             inner: Mutex::new(Inner {
-                project: with_default_view(project),
+                project,
                 undo: UndoManager::default(),
                 rev: 0,
                 generations: IdGenerations::default(),
+                export_history,
             }),
             events,
             saver: Saver::new(save_dir),
@@ -333,6 +395,7 @@ impl ProjectState {
             generations: &inner.generations,
             undo: &inner.undo,
             rev: inner.rev,
+            export_history: &inner.export_history,
         })
     }
 
@@ -362,6 +425,7 @@ impl ProjectState {
         before: ProjectData,
         outcome: OpOutcome,
     ) -> Result<CommitResult, String> {
+        let lines_changed = outcome.changed.contains(FieldSet::LINES);
         let fields = match encode_fields(&inner.project, outcome.changed) {
             Ok(fields) => fields,
             Err(e) => {
@@ -393,6 +457,9 @@ impl ProjectState {
             inner.undo.push(entry, outcome.coalesce_key, Instant::now());
         }
         inner.rev += 1;
+        if lines_changed {
+            inner.export_history.record(inner.rev, &inner.project);
+        }
         inner.project.touch_updated_at();
         self.emit(ProjectChanged {
             rev: inner.rev,
@@ -572,6 +639,9 @@ impl ProjectState {
         entry.before.restore_into(&mut inner.project);
         let fields = encode_fields(&inner.project, changed)?;
         inner.rev += 1;
+        if changed.contains(FieldSet::LINES) {
+            inner.export_history.record(inner.rev, &inner.project);
+        }
         inner.project.touch_updated_at();
         let prefix = match step {
             HistoryStep::Undo => UNDO_LABEL_PREFIX,
@@ -607,6 +677,7 @@ impl ProjectState {
             .generations
             .observe_replace(&old.graph, &inner.project.graph);
         inner.rev += 1;
+        inner.export_history = ExportHistory::starting_at(inner.rev, &inner.project);
         let mut fields = BTreeMap::new();
         fields.insert(
             REPLACE_FIELD.to_string(),
@@ -774,7 +845,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::library::tests::TempLibrary;
     use railgraph_core::models::{Line, RouteDirection, Stations, Track, TrackDirection, Tracks};
-    use railgraph_core::ops::{FolderOp, ImportOp, InfraOp, LegendOp, Placement, SettingsOp};
+    use railgraph_core::ops::{FolderOp, ImportOp, InfraOp, LegendOp, LineOp, Placement, SettingsOp};
 
     const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -1568,5 +1639,80 @@ pub(crate) mod tests {
         state.undo(&window()).expect("undo");
         assert_eq!(order(&state), vec![Some(0.0), Some(1.0)]);
         state.read(|view| assert!(!view.undo.can_undo()));
+    }
+
+    const BERGENSBANEN_EXPORT: &str =
+        include_str!("../../core/tests/fixtures/nimby_bergensbanen_export.json");
+
+    /// Serves the Bergensbanen NIMBY export for every path.
+    struct BergensbanenFile;
+
+    impl FileSource for BergensbanenFile {
+        fn read(&self, _path: &str) -> Result<Vec<u8>, OpError> {
+            Ok(BERGENSBANEN_EXPORT.as_bytes().to_vec())
+        }
+    }
+
+    /// The Bergensbanen NIMBY export imported: lines R40 (NIMBY id `0x10`)
+    /// and FLM (`0x11`).
+    pub(crate) fn bergensbanen() -> Project {
+        let mut project = Project::empty();
+        let generations = IdGenerations::default();
+        let ctx = ApplyCtx {
+            generations: &generations,
+            files: Some(&BergensbanenFile),
+        };
+        let import = Op::Import(ImportOp::ImportNimby {
+            path: "bergensbanen.json".to_string(),
+            options: railgraph_core::ops::NimbyImportOptions::default(),
+            sidecar_path: None,
+        });
+        ops::apply(&mut project, &import, &ctx).expect("import");
+        project
+    }
+
+    fn nimby_line(state: &ProjectState, nimby_id: &str) -> uuid::Uuid {
+        state.read(|view| {
+            view.project
+                .lines
+                .iter()
+                .find(|line| line.external_id.as_deref() == Some(nimby_id))
+                .map(|line| line.id)
+                .expect("imported line")
+        })
+    }
+
+    fn fingerprint_at(state: &ProjectState, rev: u64, line: uuid::Uuid) -> Result<Option<Fingerprint>, String> {
+        state.read(|view| view.export_history.at(rev, view.rev).map(|prints| prints.get(&line).copied()))
+    }
+
+    #[test]
+    fn export_history_answers_earlier_revs_until_evicted_or_replaced() {
+        let (state, _events) = state_with_events(bergensbanen());
+        let r40 = nimby_line(&state, "0x10");
+        let imported = fingerprint_at(&state, 0, r40).expect("rev 0").expect("R40 exports");
+
+        let shift = Op::Line(LineOp::ShiftLine { line: ObjectId::Line(r40), direction: None, delta_s: 240 });
+        let shifted = state.commit(&window(), "Shift R40", &[shift]).expect("shift").rev;
+        let after = fingerprint_at(&state, shifted, r40).expect("now").expect("R40 exports");
+        assert_eq!(after.template, imported.template);
+        assert_ne!(after.departures, imported.departures);
+        assert_eq!(fingerprint_at(&state, shifted - 1, r40), Ok(Some(imported)));
+        assert!(fingerprint_at(&state, shifted + 1, r40).is_err(), "a rev ahead of the project");
+
+        let margin = state.commit(&window(), "Margin", &[margin(30)]).expect("settings only").rev;
+        assert_eq!(fingerprint_at(&state, margin, r40), Ok(Some(after)), "the last line change before a rev counts");
+
+        for step in 0..EXPORT_HISTORY_DEPTH {
+            let visible = Op::Line(LineOp::SetLineVisible { line: ObjectId::Line(r40), visible: step % 2 == 0 });
+            state.commit(&window(), "Toggle", &[visible]).expect("toggle");
+        }
+        let evicted = fingerprint_at(&state, shifted, r40).expect_err("the shift has been evicted");
+        assert!(evicted.contains("older than the oldest kept state"), "{evicted}");
+
+        let opened = state.replace(&window(), bergensbanen()).expect("replace");
+        assert!(fingerprint_at(&state, opened - 1, r40).is_err(), "revs before the project was opened");
+        let reopened_r40 = nimby_line(&state, "0x10");
+        assert!(fingerprint_at(&state, opened, reopened_r40).expect("opened").is_some());
     }
 }

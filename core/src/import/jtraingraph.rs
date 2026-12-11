@@ -707,6 +707,7 @@ pub fn import_jtraingraph(
             min_turnaround_s: None,
             fleet_in_save: None,
             external_template: Vec::new(),
+            external_baseline: None,
         };
 
         new_lines.push(line);

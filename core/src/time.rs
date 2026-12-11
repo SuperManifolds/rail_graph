@@ -114,6 +114,29 @@ pub fn format_duration_hms(duration: chrono::Duration) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}")
 }
 
+/// Seconds of a duration as a float, sign kept, to the nanosecond.
+#[must_use]
+pub fn seconds_f64(duration: chrono::Duration) -> f64 {
+    let magnitude = duration.abs().to_std().map_or(0.0, |d| d.as_secs_f64());
+    if duration < chrono::Duration::zero() {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
+
+/// `value` rounded to the nearest whole second.
+#[must_use]
+pub fn round_seconds(value: f64) -> i64 {
+    let magnitude = std::time::Duration::try_from_secs_f64(value.abs() + 0.5)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    if value < 0.0 {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

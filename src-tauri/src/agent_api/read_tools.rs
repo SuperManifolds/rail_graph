@@ -48,7 +48,8 @@ project files; deleted projects stay in the trash for 30 days (list_trash, resto
 paths must sit in a folder the owner listed in Settings. undo and redo step through the shared history. \
 get_ui_state shows what a window displays, ui_action does view and app actions there (tabs, zoom, editors, \
 selection), and agent_status tells the owner what you are doing; the owner sees each step in an activity log. \
-solve_timetable proposes a periodic timetable as ops for apply_ops and applies nothing.";
+solve_timetable proposes a periodic timetable as ops for apply_ops and applies nothing. \
+export_nimby_timetable returns the timetable keyed by NIMBY ids for writing back into NIMBY Rails.";
 
 /// The MCP server: read tools here, write tools in `write_tools` and
 /// project-file tools in `project_tools`, over a shared [`ProjectState`].
@@ -212,13 +213,13 @@ impl TimeWindow {
 }
 
 /// Offset and size of one page.
-struct PageRequest {
+pub(super) struct PageRequest {
     offset: usize,
     limit: usize,
 }
 
 impl PageRequest {
-    fn parse(limit: Option<usize>, cursor: Option<&str>) -> Result<Self, String> {
+    pub(super) fn parse(limit: Option<usize>, cursor: Option<&str>) -> Result<Self, String> {
         let limit = limit.unwrap_or(DEFAULT_PAGE_LIMIT);
         if limit == 0 || limit > MAX_PAGE_LIMIT {
             return Err(format!("limit must be 1 to {MAX_PAGE_LIMIT}, got {limit}"));
@@ -234,7 +235,7 @@ impl PageRequest {
 
     /// The page's index range within `len` items and the cursor for the
     /// next page.
-    fn bounds(&self, len: usize) -> (std::ops::Range<usize>, Option<String>) {
+    pub(super) fn bounds(&self, len: usize) -> (std::ops::Range<usize>, Option<String>) {
         let start = self.offset.min(len);
         let end = start.saturating_add(self.limit).min(len);
         let next = (end < len).then(|| end.to_string());
@@ -354,7 +355,8 @@ impl AgentServer {
                 + Self::write_tool_router()
                 + Self::project_tool_router()
                 + Self::ui_tool_router()
-                + Self::solver_tool_router(),
+                + Self::solver_tool_router()
+                + Self::export_tool_router(),
         }
     }
 

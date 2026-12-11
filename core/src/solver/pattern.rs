@@ -7,13 +7,13 @@
 //! do, including routes kept in sync and durations shared by several
 //! sections.
 
-use chrono::{Duration, Weekday};
+use chrono::Duration;
 use petgraph::stable_graph::NodeIndex;
 
 use super::expr::{LinExpr, Program, VarId, VarSpec};
 use super::{invalid, round_seconds, seconds_f64, whole_seconds_f64, Limits, SolveError};
 use crate::constants::BASE_MIDNIGHT;
-use crate::models::{DaysOfWeek, Line, Project, RailwayGraph, RouteSegment, ScheduleMode};
+use crate::models::{Line, Project, RailwayGraph, RouteSegment, ScheduleMode};
 use crate::ops::{self, ApplyCtx, IdGenerations, LineOp, ObjectId, Op, RouteDirection};
 use crate::train_journey::{JourneySegment, TrainJourney};
 
@@ -119,28 +119,6 @@ pub(super) struct Patterns {
 /// seconds from Monday 00:00.
 type ReferenceTimes = [Option<Vec<(f64, f64)>>; 2];
 
-/// One train per direction of `line`'s auto schedule, from its first
-/// departures, on a Monday.
-fn reference_journeys(line: &Line, graph: &RailwayGraph) -> [Option<TrainJourney>; 2] {
-    let mut probe = line.clone();
-    probe.schedule_mode = ScheduleMode::Auto;
-    probe.manual_departures.clear();
-    probe.days_of_week = DaysOfWeek::all();
-    probe.last_departure = probe.first_departure;
-    probe.return_last_departure = probe.return_first_departure;
-    probe.forward_turnaround = false;
-    probe.return_turnaround = false;
-    let mut out = [None, None];
-    for journey in
-        TrainJourney::generate_journeys(std::slice::from_ref(&probe), graph, Some(Weekday::Mon))
-            .into_values()
-    {
-        let slot = usize::from(!journey.is_forward);
-        out[slot] = Some(journey);
-    }
-    out
-}
-
 fn journey_times(journey: &TrainJourney) -> Vec<(f64, f64)> {
     journey
         .station_times
@@ -155,7 +133,7 @@ fn journey_times(journey: &TrainJourney) -> Vec<(f64, f64)> {
 }
 
 pub(super) fn reference_times(line: &Line, graph: &RailwayGraph) -> ReferenceTimes {
-    reference_journeys(line, graph).map(|journey| journey.as_ref().map(journey_times))
+    TrainJourney::reference_journeys(line, graph).map(|journey| journey.as_ref().map(journey_times))
 }
 
 fn route(line: &Line, direction: RouteDirection) -> &[RouteSegment] {
@@ -275,7 +253,7 @@ fn add_line(
     let mut slots = [None, None];
     for (slot, (direction, journey)) in DIRECTIONS
         .into_iter()
-        .zip(reference_journeys(line, graph))
+        .zip(TrainJourney::reference_journeys(line, graph))
         .enumerate()
     {
         let Some(journey) = journey else { continue };

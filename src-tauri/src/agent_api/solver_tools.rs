@@ -92,7 +92,7 @@ fn line_id(line: uuid::Uuid) -> String {
 }
 
 /// Line ids in the order given, without repeats.
-fn parse_lines(project: &Project, texts: &[String]) -> Result<Vec<uuid::Uuid>, String> {
+pub(super) fn parse_lines(project: &Project, texts: &[String]) -> Result<Vec<uuid::Uuid>, String> {
     let mut ids = Vec::with_capacity(texts.len());
     for text in texts {
         let id = match text.parse::<ObjectId>() {

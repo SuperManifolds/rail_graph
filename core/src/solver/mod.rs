@@ -35,6 +35,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::models::Project;
+use crate::time::{round_seconds, seconds_f64};
 
 pub use check::pattern_conflicts;
 pub use proposal::{FleetNeed, ModelStats, Proposal, SolveStatus, Unresolved};
@@ -229,28 +230,7 @@ pub fn solve(project: &Project, request: &SolveRequest) -> Result<Proposal, Solv
     ))
 }
 
-/// Seconds of a duration as a float, sign kept, to the nanosecond.
-fn seconds_f64(duration: chrono::Duration) -> f64 {
-    let magnitude = duration.abs().to_std().map_or(0.0, |d| d.as_secs_f64());
-    if duration < chrono::Duration::zero() {
-        -magnitude
-    } else {
-        magnitude
-    }
-}
-
 /// Whole seconds as a float.
 fn whole_seconds_f64(seconds: i64) -> f64 {
     seconds_f64(chrono::Duration::seconds(seconds))
-}
-
-/// `value` rounded to the nearest whole second.
-fn round_seconds(value: f64) -> i64 {
-    let magnitude = std::time::Duration::try_from_secs_f64(value.abs() + 0.5)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    if value < 0.0 {
-        -magnitude
-    } else {
-        magnitude
-    }
 }
