@@ -1,4 +1,3 @@
-use crate::state_sync::LegacyWrite;
 use crate::models::{RailwayGraph, Line, Track, Stations, Junctions};
 use crate::components::infrastructure_canvas::{renderer, hit_detection};
 use crate::components::infrastructure_toolbar::{InfrastructureToolbar, EditMode};
@@ -1236,14 +1235,10 @@ fn create_event_handlers(
 #[allow(clippy::too_many_lines)]
 pub fn InfrastructureView(
     graph: ReadSignal<RailwayGraph>,
-    set_graph: LegacyWrite<RailwayGraph>,
     lines: ReadSignal<Vec<Line>>,
-    set_lines: LegacyWrite<Vec<Line>>,
     folders: ReadSignal<Vec<crate::models::LineFolder>>,
-    set_folders: LegacyWrite<Vec<crate::models::LineFolder>>,
-    on_create_view: leptos::Callback<crate::models::GraphView>,
+    on_create_view: leptos::Callback<railgraph_core::ops::ViewOp>,
     settings: ReadSignal<crate::models::ProjectSettings>,
-    set_settings: LegacyWrite<crate::models::ProjectSettings>,
     #[prop(optional)]
     initial_viewport: Option<crate::models::ViewportState>,
     #[prop(optional)]
@@ -1335,7 +1330,7 @@ pub fn InfrastructureView(
 
     // View creation state - multi-point waypoint approach
     let view_creation = crate::components::view_creation::ViewCreationState::new(edit_mode);
-    let view_creation_callbacks = view_creation.create_callbacks(graph, set_edit_mode, on_create_view);
+    let view_creation_callbacks = view_creation.create_callbacks(graph, generations, set_edit_mode, on_create_view);
 
     // Extract sidebar width before moving initial_viewport
     let initial_sidebar_width = initial_viewport.as_ref().map_or(320.0, |v| v.sidebar_width);
@@ -1709,13 +1704,8 @@ pub fn InfrastructureView(
             {move || sidebar_visible.get().then(|| view! {
                 <Sidebar
                     lines=lines
-                    set_lines=set_lines
                     folders=folders
-                    set_folders=set_folders
-                    graph=graph
-                    set_graph=set_graph
                     settings=settings
-                    set_settings=set_settings
                     on_create_view=on_create_view
                     on_line_editor_opened=on_line_editor_opened
                     on_line_editor_closed=on_line_editor_closed

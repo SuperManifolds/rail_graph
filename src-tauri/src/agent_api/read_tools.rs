@@ -20,6 +20,7 @@ use super::dto::{
     UndoHistoryDto, ViewDto,
 };
 use crate::conflicts::{self, ConflictInput};
+use crate::file_access::SharedRoots;
 use crate::project_state::{ProjectState, ReadView};
 
 /// Largest page any list tool returns.
@@ -35,14 +36,19 @@ const SERVER_INSTRUCTIONS: &str = "Rail Graph project in the running app, shared
 Read tools return JSON. Graph ids look like node:12@3 and edge:57@1; the @n part is a generation that \
 changes when the object at that index changes, so re-read ids after edits. Lines, views and folders use \
 line:<uuid>, view:<uuid> and folder:<uuid>. List tools page with limit (at most 500) and cursor. \
-Write tools (edit_line, edit_schedule, apply_ops) apply ops atomically as one step on the undo stack \
-the owner shares; an error result means nothing changed.";
+Write tools (edit_line, edit_schedule, edit_infrastructure, edit_layout, edit_folders, edit_views, \
+edit_settings, edit_legend, import, apply_ops) apply ops atomically as one step on the undo stack the \
+owner shares; an error result means nothing changed. manage_projects opens, creates, copies and deletes \
+project files; deleted projects stay in the trash for 30 days (list_trash, restore_from_trash). File \
+paths must sit in a folder the owner listed in Settings.";
 
-/// The MCP server: read tools here and write tools in `write_tools`, over a
-/// shared [`ProjectState`].
+/// The MCP server: read tools here, write tools in `write_tools` and
+/// project-file tools in `project_tools`, over a shared [`ProjectState`].
 #[derive(Clone)]
 pub struct AgentServer {
     pub(super) state: Arc<ProjectState>,
+    /// The folders the owner lets the agent read and write files in.
+    pub(super) roots: SharedRoots,
     tool_router: ToolRouter<Self>,
 }
 
@@ -133,7 +139,7 @@ pub(super) fn json_result<T: Serialize>(value: &T) -> Result<CallToolResult, Err
     Ok(CallToolResult::structured(value))
 }
 
-fn respond<T: Serialize>(result: Result<T, String>) -> Result<CallToolResult, ErrorData> {
+pub(super) fn respond<T: Serialize>(result: Result<T, String>) -> Result<CallToolResult, ErrorData> {
     match result {
         Ok(value) => json_result(&value),
         Err(message) => Ok(tool_error(message)),
@@ -258,17 +264,18 @@ struct Detection {
     edges: Option<Vec<usize>>,
 }
 
-async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, ErrorData> {
+pub(super) async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, ErrorData> {
     tauri::async_runtime::spawn_blocking(f)
         .await
         .map_err(|e| ErrorData::internal_error(format!("task failed: {e}"), None))
 }
 
 impl AgentServer {
-    pub fn new(state: Arc<ProjectState>) -> Self {
+    pub fn new(state: Arc<ProjectState>, roots: SharedRoots) -> Self {
         Self {
             state,
-            tool_router: Self::tool_router() + Self::write_tool_router(),
+            roots,
+            tool_router: Self::tool_router() + Self::write_tool_router() + Self::project_tool_router(),
         }
     }
 
@@ -717,7 +724,7 @@ mod tests {
     #[test]
     fn conflicts_page_through_a_truncated_list() {
         let (state, _events) = state_with_events(crowded_single_track(LINE_COUNT));
-        let server = AgentServer::new(state);
+        let server = AgentServer::new(state, SharedRoots::default());
         let mut params = ConflictsParams {
             day: Some("monday".to_string()),
             limit: Some(PAGE),
@@ -754,7 +761,7 @@ mod tests {
     #[test]
     fn conflict_filters_narrow_the_total() {
         let (state, _events) = state_with_events(crowded_single_track(1));
-        let server = AgentServer::new(state);
+        let server = AgentServer::new(state, SharedRoots::default());
         let morning = ConflictsParams {
             day: Some("monday".to_string()),
             from: Some("05:00".to_string()),
@@ -774,7 +781,7 @@ mod tests {
     #[test]
     fn journeys_page_and_filter_by_time() {
         let (state, _events) = state_with_events(crowded_single_track(LINE_COUNT));
-        let server = AgentServer::new(state);
+        let server = AgentServer::new(state, SharedRoots::default());
         let params = JourneysParams {
             day: Some("monday".to_string()),
             from: Some("06:00".to_string()),

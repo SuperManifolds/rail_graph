@@ -1,6 +1,13 @@
-use crate::state_sync::LegacyWrite;
+use crate::components::line_controls::dispatch_folder_op;
 use crate::components::window::Window;
 use crate::models::LineFolder;
+use railgraph_core::ops::{FolderOp, ObjectId};
+
+/// Save a folder's name and colour.
+fn save_folder(folder: uuid::Uuid, name: String, color: String) {
+    let op = FolderOp::EditFolder { folder: ObjectId::Folder(folder), name: Some(name), color: Some(color) };
+    dispatch_folder_op("Edit folder", op);
+}
 use leptos::{ReadSignal, Signal, SignalGet, SignalSet, WriteSignal, component, view, IntoView, create_signal, event_target_value};
 
 #[component]
@@ -9,7 +16,6 @@ pub fn EditFolderDialog(
     folder_edit_pending: ReadSignal<Option<uuid::Uuid>>,
     set_folder_edit_pending: WriteSignal<Option<uuid::Uuid>>,
     folders: ReadSignal<Vec<LineFolder>>,
-    set_folders: LegacyWrite<Vec<LineFolder>>,
 ) -> impl IntoView {
     view! {
         <Window
@@ -37,12 +43,7 @@ pub fn EditFolderDialog(
                                     on:input=move |ev| set_edit_name.set(event_target_value(&ev))
                                     on:keydown=move |ev| {
                                         if ev.key() == "Enter" && !edit_name.get().trim().is_empty() {
-                                            set_folders.legacy_set_folders_with(|folders_vec| {
-                                                if let Some(f) = folders_vec.iter_mut().find(|f| f.id == edit_folder_id) {
-                                                    f.name = edit_name.get();
-                                                    f.color = edit_color.get();
-                                                }
-                                            });
+                                            save_folder(edit_folder_id, edit_name.get(), edit_color.get());
                                             set_folder_edit_pending.set(None);
                                         }
                                     }
@@ -67,12 +68,7 @@ pub fn EditFolderDialog(
                                     class="primary"
                                     on:click=move |_| {
                                         if !edit_name.get().trim().is_empty() {
-                                            set_folders.legacy_set_folders_with(|folders_vec| {
-                                                if let Some(f) = folders_vec.iter_mut().find(|f| f.id == edit_folder_id) {
-                                                    f.name = edit_name.get();
-                                                    f.color = edit_color.get();
-                                                }
-                                            });
+                                            save_folder(edit_folder_id, edit_name.get(), edit_color.get());
                                             set_folder_edit_pending.set(None);
                                         }
                                     }

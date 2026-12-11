@@ -1,4 +1,3 @@
-use crate::state_sync::LegacyWrite;
 use crate::components::{
     day_selector::DaySelector,
     error_list::ErrorList,
@@ -9,6 +8,7 @@ use crate::components::{
 use crate::conflict::Conflict;
 #[allow(unused_imports)]
 use crate::logging::log;
+use railgraph_core::ops::LegendOp;
 use crate::models::{Line, RailwayGraph, GraphView, Stations, Routes};
 use crate::train_journey::TrainJourney;
 use leptos::{component, view, Signal, IntoView, SignalGet, SignalGetUntracked, create_signal, create_memo, ReadSignal, WriteSignal, SignalUpdate, SignalSet, create_effect, Callable};
@@ -131,20 +131,20 @@ fn compute_station_index_map(
     })
 }
 
+/// Change a display option. Display options are not undoable.
+fn dispatch_legend(op: LegendOp) {
+    crate::state_sync::dispatch(vec![railgraph_core::ops::Op::Legend(op)], "Display options");
+}
+
 #[component]
 #[allow(clippy::too_many_lines)]
 #[must_use]
 pub fn TimeGraph(
     lines: ReadSignal<Vec<Line>>,
-    set_lines: LegacyWrite<Vec<Line>>,
     folders: ReadSignal<Vec<crate::models::LineFolder>>,
-    set_folders: LegacyWrite<Vec<crate::models::LineFolder>>,
     graph: ReadSignal<RailwayGraph>,
-    set_graph: LegacyWrite<RailwayGraph>,
     legend: ReadSignal<crate::models::Legend>,
-    set_legend: LegacyWrite<crate::models::Legend>,
     settings: ReadSignal<crate::models::ProjectSettings>,
-    set_settings: LegacyWrite<crate::models::ProjectSettings>,
     #[prop(optional)]
     view: Option<GraphView>,
     train_journeys: ReadSignal<std::collections::HashMap<uuid::Uuid, TrainJourney>>,
@@ -152,7 +152,7 @@ pub fn TimeGraph(
     set_selected_day: WriteSignal<Option<chrono::Weekday>>,
     raw_conflicts: Signal<Vec<Conflict>>,
     #[prop(optional)] is_calculating_conflicts: Option<ReadSignal<bool>>,
-    on_create_view: leptos::Callback<GraphView>,
+    on_create_view: leptos::Callback<railgraph_core::ops::ViewOp>,
     on_viewport_change: leptos::Callback<crate::models::ViewportState>,
     #[prop(optional)]
     on_open_changelog: Option<leptos::Callback<()>>,
@@ -168,15 +168,9 @@ pub fn TimeGraph(
     let show_line_blocks = Signal::derive(move || legend.get().show_line_blocks);
     let spacing_mode = Signal::derive(move || legend.get().spacing_mode);
 
-    let set_show_conflicts = move |value: bool| {
-        set_legend.legacy_set_legend_with(|l| l.show_conflicts = value);
-    };
-    let set_show_line_blocks = move |value: bool| {
-        set_legend.legacy_set_legend_with(|l| l.show_line_blocks = value);
-    };
-    let set_spacing_mode = move |value: crate::models::SpacingMode| {
-        set_legend.legacy_set_legend_with(|l| l.spacing_mode = value);
-    };
+    let set_show_conflicts = move |show: bool| dispatch_legend(LegendOp::SetShowConflicts { show });
+    let set_show_line_blocks = move |show: bool| dispatch_legend(LegendOp::SetShowLineBlocks { show });
+    let set_spacing_mode = move |mode: crate::models::SpacingMode| dispatch_legend(LegendOp::SetSpacingMode { mode });
 
     // Track hovered journey for block visualization
     let (hovered_journey_id, set_hovered_journey_id) = create_signal(None::<uuid::Uuid>);
@@ -304,13 +298,8 @@ pub fn TimeGraph(
             {move || sidebar_visible.get().then(|| view! {
                 <Sidebar
                     lines=lines
-                    set_lines=set_lines
                     folders=folders
-                    set_folders=set_folders
-                    graph=graph
-                    set_graph=set_graph
                     settings=settings
-                    set_settings=set_settings
                     on_create_view=on_create_view
                     on_line_editor_opened=on_line_editor_opened
                     on_line_editor_closed=on_line_editor_closed

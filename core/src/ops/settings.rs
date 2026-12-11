@@ -1,10 +1,14 @@
-//! Project settings ops (inventory P2-P6, S11, S15).
+//! Project settings ops (inventory P2-P6, S11, S15). Automatic layout is
+//! `LayoutOp::SetAutoLayoutEnabled`.
 
 use chrono::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::{FieldSet, OpError, OpOutcome};
 use crate::models::{LineSortMode, Project, TrackHandedness};
+
+/// Prefix of the coalesce key of a settings field, followed by the field.
+const COALESCE_KEY_PREFIX: &str = "settings:";
 
 /// Bounds of the default node distance, as the Settings window clamps it.
 pub const MIN_NODE_DISTANCE_GRID_SQUARES: f64 = 1.0;
@@ -33,6 +37,9 @@ pub enum SettingsOp {
     SetIgnoreSameDirectionPlatformConflicts {
         ignore: bool,
     },
+    /// Switch to manual line order when a sidebar drag starts, even if the
+    /// drop is cancelled. Not undoable.
+    StartManualSort,
 }
 
 fn non_negative_duration(seconds: i64, name: &str) -> Result<Duration, OpError> {
@@ -44,11 +51,37 @@ fn non_negative_duration(seconds: i64, name: &str) -> Result<Duration, OpError> 
     Ok(Duration::seconds(seconds))
 }
 
+/// The settings field an op writes, for its coalesce key.
+fn field_name(op: &SettingsOp) -> &'static str {
+    match op {
+        SettingsOp::SetTrackHandedness { .. } => "track_handedness",
+        SettingsOp::SetLineSortMode { .. } | SettingsOp::StartManualSort => "line_sort_mode",
+        SettingsOp::SetDefaultNodeDistance { .. } => "default_node_distance_grid_squares",
+        SettingsOp::SetMinimumSeparation { .. } => "minimum_separation",
+        SettingsOp::SetStationMargin { .. } => "station_margin",
+        SettingsOp::SetIgnoreSameDirectionPlatformConflicts { .. } => {
+            "ignore_same_direction_platform_conflicts"
+        }
+    }
+}
+
+fn start_manual_sort(project: &mut Project) -> OpOutcome {
+    if project.settings.line_sort_mode == LineSortMode::Manual {
+        return OpOutcome::default();
+    }
+    project.settings.line_sort_mode = LineSortMode::Manual;
+    OpOutcome {
+        undoable: false,
+        ..OpOutcome::changed(FieldSet::SETTINGS)
+    }
+}
+
 pub(super) fn apply(project: &mut Project, op: &SettingsOp) -> Result<OpOutcome, OpError> {
     let settings = &mut project.settings;
     match op {
         SettingsOp::SetTrackHandedness { handedness } => settings.track_handedness = *handedness,
         SettingsOp::SetLineSortMode { mode } => settings.line_sort_mode = *mode,
+        SettingsOp::StartManualSort => return Ok(start_manual_sort(project)),
         SettingsOp::SetDefaultNodeDistance { grid_squares } => {
             if !grid_squares.is_finite() {
                 return Err(OpError::InvalidArgument(format!(
@@ -70,7 +103,10 @@ pub(super) fn apply(project: &mut Project, op: &SettingsOp) -> Result<OpOutcome,
             settings.ignore_same_direction_platform_conflicts = *ignore;
         }
     }
-    Ok(OpOutcome::changed(FieldSet::SETTINGS))
+    Ok(OpOutcome {
+        coalesce_key: Some(format!("{COALESCE_KEY_PREFIX}{}", field_name(op))),
+        ..OpOutcome::changed(FieldSet::SETTINGS)
+    })
 }
 
 #[cfg(test)]
@@ -113,5 +149,24 @@ mod tests {
         assert!(outcome.undoable);
         assert_eq!(outcome.changed, FieldSet::SETTINGS);
         assert!(apply(&mut project, &SettingsOp::SetStationMargin { seconds: -1 }).is_err());
+    }
+
+    #[test]
+    fn the_drag_start_sort_flip_is_not_undoable_and_skips_manual_order() {
+        let mut project = Project::empty();
+        let outcome = apply(&mut project, &SettingsOp::StartManualSort).expect("apply");
+        assert_eq!(project.settings.line_sort_mode, LineSortMode::Manual);
+        assert!(!outcome.undoable);
+        let again = apply(&mut project, &SettingsOp::StartManualSort).expect("apply");
+        assert!(again.changed.is_empty());
+        let chosen = apply(
+            &mut project,
+            &SettingsOp::SetLineSortMode {
+                mode: LineSortMode::Alphabetical,
+            },
+        )
+        .expect("apply");
+        assert!(chosen.undoable);
+        assert_eq!(chosen.coalesce_key.as_deref(), Some("settings:line_sort_mode"));
     }
 }

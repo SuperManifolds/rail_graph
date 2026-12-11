@@ -1,6 +1,6 @@
 mod file;
 
-pub use file::{serialize_project_to_bytes, deserialize_project_from_bytes, create_export_filename, trigger_download, regenerate_project_ids};
+pub use file::{create_export_filename, deserialize_project_from_bytes};
 
 /// Current project file format version (re-exported from core)
 pub use railgraph_core::models::CURRENT_PROJECT_VERSION;

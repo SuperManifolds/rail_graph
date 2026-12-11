@@ -170,14 +170,7 @@ fn render_child_content(window_type: &str, session: &str, init_data: &str) -> le
             };
             leptos::view! { <LineEditorChild init=init /> }.into_view()
         }
-        "settings" => {
-            let Ok(init) = serde_json::from_str::<crate::window_protocol::SettingsInit>(init_data)
-            else {
-                leptos::logging::error!("Failed to deserialize SettingsInit");
-                return leptos::view! { <div>"Failed to load data"</div> }.into_view();
-            };
-            leptos::view! { <SettingsChild init=init session=session.to_string() /> }.into_view()
-        }
+        "settings" => leptos::view! { <SettingsChild /> }.into_view(),
         "importer-csv" => {
             let Ok(init) =
                 serde_json::from_str::<crate::window_protocol::ImporterCsvInit>(init_data)

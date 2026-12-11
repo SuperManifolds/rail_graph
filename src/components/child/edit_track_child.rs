@@ -39,8 +39,7 @@ fn parse_distance(text: &str) -> Option<f64> {
 pub fn EditTrackChild(init: EditTrackInit) -> impl IntoView {
     let edge = init.edge;
     let handedness = init.track_handedness;
-    let window_label = crate::tauri_bridge::get_current_window_label().unwrap_or_default();
-    let project = crate::state_sync::mirror(&window_label);
+    let project = crate::state_sync::mirror();
     let backend = backend_segment(project, EdgeIndex::new(init.edge_idx), edge);
 
     let tracks = create_rw_signal(init.tracks);

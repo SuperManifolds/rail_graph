@@ -1,5 +1,6 @@
-use leptos::{create_signal, create_effect, ReadSignal, WriteSignal, SignalGet, SignalSet, Callable};
+use leptos::{create_signal, create_effect, ReadSignal, WriteSignal, SignalGet, SignalSet, SignalWith, Callable};
 use petgraph::stable_graph::{NodeIndex, EdgeIndex};
+use railgraph_core::ops::{IdGenerations, ViewOp};
 use std::rc::Rc;
 use crate::models::{RailwayGraph, GraphView, Routes};
 use super::infrastructure_toolbar::EditMode;
@@ -82,8 +83,9 @@ impl ViewCreationState {
     pub fn create_callbacks(
         &self,
         graph: ReadSignal<RailwayGraph>,
+        generations: ReadSignal<IdGenerations>,
         set_edit_mode: WriteSignal<EditMode>,
-        on_create_view: leptos::Callback<GraphView>,
+        on_create_view: leptos::Callback<ViewOp>,
     ) -> ViewCreationCallbacks {
         let waypoints = self.waypoints;
         let set_waypoints = self.set_waypoints;
@@ -94,9 +96,10 @@ impl ViewCreationState {
         // Callback for creating a view from waypoints
         let handle_create_view = Rc::new(move |name: String, wps: Vec<NodeIndex>| {
             let current_graph = graph.get();
-            match GraphView::from_waypoints(name, &wps, &current_graph) {
-                Ok(new_view) => {
-                    on_create_view.call(new_view);
+            match GraphView::from_waypoints(name.clone(), &wps, &current_graph) {
+                Ok(_) => {
+                    let waypoints = generations.with(|g| wps.iter().map(|node| g.node_id(*node)).collect());
+                    on_create_view.call(ViewOp::CreateViewFromWaypoints { name, waypoints });
                     set_show_dialog.set(false);
                     set_edit_mode.set(EditMode::None);
                     set_waypoints.set(Vec::new());

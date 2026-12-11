@@ -5,45 +5,6 @@ use leptos::{SignalSet, WriteSignal};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
-/// Invoke a Tauri command with a raw binary body and optional headers.
-/// Returns the response as raw bytes.
-async fn invoke_binary(cmd: &str, body: &[u8], headers: &[(&str, &str)]) -> Result<Vec<u8>, String> {
-    let window = web_sys::window().ok_or("No window")?;
-    let tauri = js_sys::Reflect::get(&window, &"__TAURI__".into())
-        .map_err(|_| "Tauri not available")?;
-    let core = js_sys::Reflect::get(&tauri, &"core".into())
-        .map_err(|_| "Tauri core not available")?;
-    let invoke_fn = js_sys::Reflect::get(&core, &"invoke".into())
-        .map_err(|_| "invoke not available")?;
-    let invoke_fn: js_sys::Function = invoke_fn.dyn_into().map_err(|_| "invoke is not a function")?;
-
-    let uint8 = js_sys::Uint8Array::from(body);
-
-    // Build headers object
-    let headers_obj = js_sys::Object::new();
-    for (key, value) in headers {
-        js_sys::Reflect::set(&headers_obj, &(*key).into(), &(*value).into())
-            .map_err(|_| "Failed to set header")?;
-    }
-
-    // Build options: { headers }
-    let options = js_sys::Object::new();
-    js_sys::Reflect::set(&options, &"headers".into(), &headers_obj)
-        .map_err(|_| "Failed to set options")?;
-
-    let promise = invoke_fn
-        .call3(&core, &cmd.into(), &uint8.into(), &options)
-        .map_err(|e| format!("invoke failed: {e:?}"))?;
-
-    let result = JsFuture::from(js_sys::Promise::from(promise))
-        .await
-        .map_err(|e| format!("invoke promise rejected: {e:?}"))?;
-
-    // Result should be an ArrayBuffer
-    let array = js_sys::Uint8Array::new(&result);
-    Ok(array.to_vec())
-}
-
 /// Invoke a Tauri command with JSON args (for small payloads).
 async fn invoke_json(cmd: &str, args: &JsValue) -> Result<JsValue, String> {
     let window = web_sys::window().ok_or("No window")?;
@@ -68,37 +29,77 @@ async fn invoke_json(cmd: &str, args: &JsValue) -> Result<JsValue, String> {
 
 /// # Errors
 /// Returns an error if the Tauri command fails.
-pub async fn save_project(bytes: &[u8], id: &str) -> Result<(), String> {
-    invoke_binary("save_project", bytes, &[("id", id)]).await?;
-    Ok(())
-}
-
-/// # Errors
-/// Returns an error if the Tauri command fails.
-pub async fn load_project(id: &str) -> Result<Vec<u8>, String> {
-    let args = js_sys::Object::new();
-    js_sys::Reflect::set(&args, &"id".into(), &id.into())
-        .map_err(|_| "Failed to set id")?;
-    let result = invoke_json("load_project", &args.into()).await?;
-    let array = js_sys::Uint8Array::new(&result);
-    Ok(array.to_vec())
-}
-
-/// # Errors
-/// Returns an error if the Tauri command fails.
-pub async fn delete_project(id: &str) -> Result<(), String> {
-    let args = js_sys::Object::new();
-    js_sys::Reflect::set(&args, &"id".into(), &id.into())
-        .map_err(|_| "Failed to set id")?;
-    invoke_json("delete_project", &args.into()).await?;
-    Ok(())
-}
-
-/// # Errors
-/// Returns an error if the Tauri command fails.
 pub async fn list_projects() -> Result<Vec<crate::models::ProjectMetadata>, String> {
     let result = invoke_json("list_projects", &JsValue::UNDEFINED).await?;
     serde_wasm_bindgen::from_value(result).map_err(|e| format!("Failed to deserialize: {e}"))
+}
+
+/// A deleted project in the trash (see the backend's `library`).
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct TrashEntry {
+    pub entry: String,
+    pub id: String,
+    pub name: String,
+    pub deleted_at: String,
+}
+
+/// # Errors
+/// Returns an error if the Tauri command fails.
+pub async fn list_trash() -> Result<Vec<TrashEntry>, String> {
+    from_js_json(&invoke_json("list_trash", &JsValue::UNDEFINED).await?)
+}
+
+/// Decode a command result through JSON, which keeps map keys that
+/// `serde_wasm_bindgen` would not read (such as numbers).
+fn from_js_json<T: serde::de::DeserializeOwned>(value: &JsValue) -> Result<T, String> {
+    let json = js_sys::JSON::stringify(value)
+        .ok()
+        .and_then(|text| text.as_string())
+        .ok_or("command returned no JSON")?;
+    serde_json::from_str(&json).map_err(|e| format!("Malformed command result: {e}"))
+}
+
+/// Encode command arguments (`serde_json` values) as a JS object.
+fn js_args(args: &serde_json::Value) -> Result<JsValue, String> {
+    js_sys::JSON::parse(&args.to_string()).map_err(|e| format!("Failed to encode arguments: {e:?}"))
+}
+
+/// Ask the owner for a file to open, filtered to `extensions`. `None` when
+/// the dialog is cancelled.
+///
+/// # Errors
+/// Returns an error if the Tauri command fails.
+pub async fn pick_open_file(title: &str, extensions: &[&str]) -> Result<Option<String>, String> {
+    let args = js_args(&serde_json::json!({ "title": title, "extensions": extensions }))?;
+    from_js_json(&invoke_json("pick_open_file", &args).await?)
+}
+
+/// Ask the owner where to save a file, starting with `file_name`. `None`
+/// when the dialog is cancelled.
+///
+/// # Errors
+/// Returns an error if the Tauri command fails.
+pub async fn pick_save_file(title: &str, file_name: &str, extensions: &[&str]) -> Result<Option<String>, String> {
+    let args = js_args(&serde_json::json!({ "title": title, "fileName": file_name, "extensions": extensions }))?;
+    from_js_json(&invoke_json("pick_save_file", &args).await?)
+}
+
+/// The stations, lines and schedules of a NIMBY Rails export.
+///
+/// # Errors
+/// Returns an error if the file cannot be read or parsed.
+pub async fn read_nimby_file(path: &str) -> Result<crate::import::nimby::NimbyImportData, String> {
+    let args = js_args(&serde_json::json!({ "path": path }))?;
+    from_js_json(&invoke_json("read_nimby_file", &args).await?)
+}
+
+/// The suggested column mapping of a CSV timetable.
+///
+/// # Errors
+/// Returns an error if the file cannot be read or is not a CSV timetable.
+pub async fn analyze_csv_file(path: &str) -> Result<crate::import::csv::CsvImportConfig, String> {
+    let args = js_args(&serde_json::json!({ "path": path }))?;
+    from_js_json(&invoke_json("analyze_csv_file", &args).await?)
 }
 
 /// # Errors
@@ -225,52 +226,7 @@ pub fn create_conflict_detector() -> (
 /// Edge filter type for view-based line filtering
 pub type ViewEdgeFilter = Vec<usize>;
 
-/// Compute auto-layout on the Tauri backend (runs MIP solver natively).
-/// Returns a map of node index → (x, y) positions.
-///
-/// # Errors
-/// Returns an error if the Tauri command fails or deserialization fails.
-pub async fn compute_auto_layout(
-    graph: &crate::models::RailwayGraph,
-    geo_hints: Option<&railgraph_core::auto_layout::GeographicHints>,
-    settings: &crate::models::ProjectSettings,
-    height: f64,
-) -> Result<std::collections::HashMap<usize, (f64, f64)>, String> {
-    #[derive(serde::Serialize)]
-    struct LayoutRequest<'a> {
-        graph: &'a crate::models::RailwayGraph,
-        geo_hints: Option<&'a railgraph_core::auto_layout::GeographicHints>,
-        settings: &'a crate::models::ProjectSettings,
-        height: f64,
-    }
-
-    let req = LayoutRequest {
-        graph,
-        geo_hints,
-        settings,
-        height,
-    };
-
-    let req_bytes = rmp_serde::to_vec(&req)
-        .map_err(|e| format!("Failed to serialize layout request: {e}"))?;
-
-    let result_bytes = invoke_binary("compute_auto_layout", &req_bytes, &[]).await?;
-
-    rmp_serde::from_slice(&result_bytes)
-        .map_err(|e| format!("Failed to deserialize layout positions: {e}"))
-}
-
 // --- Backend-Managed Project State ---
-
-/// Send a per-field update to the backend. The backend applies it to canonical
-/// state, broadcasts to all windows, and queues a disk save.
-///
-/// # Errors
-/// Returns an error if the Tauri command fails.
-pub async fn update_field(field: &str, bytes: &[u8], source_window: &str) -> Result<(), String> {
-    invoke_binary("update_field", bytes, &[("field", field), ("source", source_window)]).await?;
-    Ok(())
-}
 
 /// Load the full project state from the backend (for window initialization):
 /// the rev, the id generations and the versioned project bytes (see
@@ -282,15 +238,6 @@ pub async fn load_project_state() -> Result<Vec<u8>, String> {
     let result = invoke_json("load_project_state", &JsValue::UNDEFINED).await?;
     let array = js_sys::Uint8Array::new(&result);
     Ok(array.to_vec())
-}
-
-/// Replace the entire project in the backend (for project load/import).
-///
-/// # Errors
-/// Returns an error if the Tauri command fails.
-pub async fn replace_project(bytes: &[u8], source_window: &str) -> Result<(), String> {
-    invoke_binary("replace_project", bytes, &[("source", source_window)]).await?;
-    Ok(())
 }
 
 /// Request an undo from the backend. Returns the undone step's label, or
@@ -313,19 +260,6 @@ pub async fn backend_redo() -> Result<Option<String>, String> {
     Ok(result.as_string())
 }
 
-/// Save a copy of the backend's project under `name` and switch to it.
-/// Returns the new project id.
-///
-/// # Errors
-/// Returns an error if the Tauri command fails.
-pub async fn save_project_as(name: &str) -> Result<String, String> {
-    let args = js_sys::Object::new();
-    js_sys::Reflect::set(&args, &"name".into(), &name.into())
-        .map_err(|_| "Failed to set name")?;
-    let result = invoke_json("save_project_as", &args.into()).await?;
-    result.as_string().ok_or_else(|| "Save As returned no project id".to_string())
-}
-
 /// The part of an `apply_ops` result windows use: the ids of the objects the
 /// commit created and of the objects it changed.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -341,14 +275,8 @@ pub struct CommitResult {
 /// # Errors
 /// Returns the op error, or an error if the Tauri command fails.
 pub async fn apply_ops(ops: &[railgraph_core::ops::Op], label: &str) -> Result<CommitResult, String> {
-    let args = serde_json::json!({ "ops": ops, "label": label }).to_string();
-    let args = js_sys::JSON::parse(&args).map_err(|e| format!("Failed to encode ops: {e:?}"))?;
-    let result = invoke_json("apply_ops", &args).await?;
-    let json = js_sys::JSON::stringify(&result)
-        .ok()
-        .and_then(|value| value.as_string())
-        .ok_or("apply_ops returned no result")?;
-    serde_json::from_str(&json).map_err(|e| format!("Malformed apply_ops result: {e}"))
+    let args = js_args(&serde_json::json!({ "ops": ops, "label": label }))?;
+    from_js_json(&invoke_json("apply_ops", &args).await?)
 }
 
 /// Save per-window metadata (viewport states, window layouts) to the backend.

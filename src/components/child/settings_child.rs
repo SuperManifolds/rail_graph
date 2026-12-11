@@ -1,9 +1,9 @@
 use crate::components::duration_input::DurationInput;
 use crate::components::keyboard_shortcuts_editor::KeyboardShortcutsEditor;
 use crate::components::tab_view::{Tab, TabPanel, TabView};
-use crate::models::{ProjectSettings, TrackHandedness};
-use crate::window_protocol::{SettingsInit, SettingsResult};
+use crate::models::TrackHandedness;
 use chrono::Duration;
+use railgraph_core::ops::{Op, SettingsOp};
 use leptos::{
     component, create_rw_signal, create_signal, view, IntoView, Signal, SignalGet, SignalSet,
     WriteSignal,
@@ -244,99 +244,40 @@ fn ApplicationSettings() -> impl IntoView {
     }
 }
 
+/// Change one project setting in the backend.
+fn set_setting(op: SettingsOp, label: &str) {
+    crate::state_sync::dispatch(vec![Op::Settings(op)], label);
+}
+
 #[component]
 #[must_use]
 #[allow(clippy::too_many_lines)]
-pub fn SettingsChild(init: SettingsInit, session: String) -> impl IntoView {
-    let (settings, set_settings) = create_signal(init.settings);
+pub fn SettingsChild() -> impl IntoView {
+    let settings = crate::state_sync::mirror().settings;
     let active_tab = create_rw_signal("project".to_string());
 
     let handle_handedness_change = move |handedness: TrackHandedness| {
-        let current = settings.get();
-        set_settings.set(ProjectSettings {
-            track_handedness: handedness,
-            line_sort_mode: current.line_sort_mode,
-            default_node_distance_grid_squares: current.default_node_distance_grid_squares,
-            minimum_separation: current.minimum_separation,
-            station_margin: current.station_margin,
-            ignore_same_direction_platform_conflicts: current
-                .ignore_same_direction_platform_conflicts,
-            auto_layout_enabled: current.auto_layout_enabled,
-        });
+        set_setting(SettingsOp::SetTrackHandedness { handedness }, "Set track handedness");
     };
 
-    let handle_node_distance_change = move |distance: f64| {
-        let clamped_distance = distance.clamp(1.0, 20.0);
-        let current = settings.get();
-        set_settings.set(ProjectSettings {
-            track_handedness: current.track_handedness,
-            line_sort_mode: current.line_sort_mode,
-            default_node_distance_grid_squares: clamped_distance,
-            minimum_separation: current.minimum_separation,
-            station_margin: current.station_margin,
-            ignore_same_direction_platform_conflicts: current
-                .ignore_same_direction_platform_conflicts,
-            auto_layout_enabled: current.auto_layout_enabled,
-        });
+    let handle_node_distance_change = move |grid_squares: f64| {
+        set_setting(SettingsOp::SetDefaultNodeDistance { grid_squares }, "Set node distance");
     };
 
     let handle_minimum_separation_change = move |duration: Duration| {
-        let current = settings.get();
-        set_settings.set(ProjectSettings {
-            track_handedness: current.track_handedness,
-            line_sort_mode: current.line_sort_mode,
-            default_node_distance_grid_squares: current.default_node_distance_grid_squares,
-            minimum_separation: duration,
-            station_margin: current.station_margin,
-            ignore_same_direction_platform_conflicts: current
-                .ignore_same_direction_platform_conflicts,
-            auto_layout_enabled: current.auto_layout_enabled,
-        });
+        let op = SettingsOp::SetMinimumSeparation { seconds: duration.num_seconds() };
+        set_setting(op, "Set minimum separation");
     };
 
     let handle_station_margin_change = move |duration: Duration| {
-        let current = settings.get();
-        set_settings.set(ProjectSettings {
-            track_handedness: current.track_handedness,
-            line_sort_mode: current.line_sort_mode,
-            default_node_distance_grid_squares: current.default_node_distance_grid_squares,
-            minimum_separation: current.minimum_separation,
-            station_margin: duration,
-            ignore_same_direction_platform_conflicts: current
-                .ignore_same_direction_platform_conflicts,
-            auto_layout_enabled: current.auto_layout_enabled,
-        });
+        let op = SettingsOp::SetStationMargin { seconds: duration.num_seconds() };
+        set_setting(op, "Set station margin");
     };
 
-    let handle_ignore_same_direction_change = move |checked: bool| {
-        let current = settings.get();
-        set_settings.set(ProjectSettings {
-            track_handedness: current.track_handedness,
-            line_sort_mode: current.line_sort_mode,
-            default_node_distance_grid_squares: current.default_node_distance_grid_squares,
-            minimum_separation: current.minimum_separation,
-            station_margin: current.station_margin,
-            ignore_same_direction_platform_conflicts: checked,
-            auto_layout_enabled: current.auto_layout_enabled,
-        });
+    let handle_ignore_same_direction_change = move |ignore: bool| {
+        let op = SettingsOp::SetIgnoreSameDirectionPlatformConflicts { ignore };
+        set_setting(op, "Set platform conflict check");
     };
-
-    // Emit settings on every change for live updates
-    let session_for_effect = session.clone();
-    leptos::create_effect(move |prev: Option<ProjectSettings>| {
-        let current = settings.get();
-        if prev.is_some() {
-            let result = SettingsResult {
-                settings: current.clone(),
-            };
-            let json = serde_json::to_string(&result).unwrap_or_default();
-            let event_name = format!("result:{session_for_effect}");
-            leptos::spawn_local(async move {
-                let _ = crate::tauri_bridge::emit_event(&event_name, &json).await;
-            });
-        }
-        current
-    });
 
     let tabs = vec![
         Tab {

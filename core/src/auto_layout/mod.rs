@@ -52,7 +52,7 @@ pub fn apply_layout(
         LayoutPinning::PreservePositioned => positioned_nodes(graph),
         LayoutPinning::RearrangeAll => HashSet::new(),
     };
-    solver::compute_and_apply_layout(graph, height, settings, geo_hints, &pinned_nodes, None);
+    solver::compute_and_apply_layout(graph, height, settings, geo_hints, &pinned_nodes);
 }
 
 /// Collect nodes that already have a non-origin position, to preserve them
@@ -79,7 +79,7 @@ pub fn apply_layout_with_pinned(
     geo_hints: Option<&GeographicHints>,
     pinned_nodes: &HashSet<NodeIndex>,
 ) {
-    solver::compute_and_apply_layout(graph, height, settings, geo_hints, pinned_nodes, None);
+    solver::compute_and_apply_layout(graph, height, settings, geo_hints, pinned_nodes);
 }
 
 /// Apply automatic layout with edge weights for importance-based spacing
@@ -94,7 +94,7 @@ pub fn apply_layout_with_edge_weights(
     pinned_nodes: &HashSet<NodeIndex>,
     edge_weights: &HashMap<EdgeIndex, usize>,
 ) {
-    solver::compute_and_apply_layout(
+    solver::compute_and_apply_bfs_layout(
         graph,
         height,
         settings,

@@ -3,6 +3,7 @@ mod folder;
 mod junction;
 mod keyboard_shortcuts;
 mod line;
+mod line_tree;
 mod node;
 mod project;
 mod railway_graph;
@@ -19,6 +20,7 @@ pub use keyboard_shortcuts::{
     KeyboardShortcut, KeyboardShortcuts, ShortcutCategory, ShortcutMetadata,
 };
 pub use line::{Line, LineStyle, ScheduleMode, ManualDeparture, RouteSegment, generate_random_color};
+pub use line_tree::{build_tree, find_folder_children, find_item_context, is_folder_ancestor, TreeItem};
 pub use node::Node;
 pub use project::{Project, ProjectMetadata, Legend, SpacingMode, ProjectSettings, TrackHandedness, LineSortMode, WindowLayout, WindowBounds, CURRENT_PROJECT_VERSION};
 pub use railway_graph::{RailwayGraph, Stations, Tracks, Routes, Junctions};

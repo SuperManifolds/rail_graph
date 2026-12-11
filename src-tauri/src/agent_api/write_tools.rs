@@ -7,7 +7,10 @@
 
 use std::sync::Arc;
 
-use railgraph_core::ops::{InfraOp, LayoutOp, LineOp, Op, ScheduleOp, Source};
+use railgraph_core::ops::{
+    FolderOp, ImportOp, InfraOp, LayoutOp, LegendOp, LineOp, Op, ScheduleOp, SettingsOp, Source,
+    ViewOp,
+};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
 use rmcp::service::RequestContext;
@@ -56,6 +59,46 @@ pub struct EditLayoutParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct EditFoldersParams {
+    /// Folder and line-tree ops, applied in order as one atomic step.
+    pub ops: Vec<FolderOp>,
+    /// What the step does, for the undo history. Default: the op names.
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct EditViewsParams {
+    /// View ops, applied in order as one atomic step.
+    pub ops: Vec<ViewOp>,
+    /// What the step does, for the undo history. Default: the op names.
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct EditSettingsParams {
+    /// Settings ops, applied in order as one atomic step.
+    pub ops: Vec<SettingsOp>,
+    /// What the step does, for the undo history. Default: the op names.
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct EditLegendParams {
+    /// Display option ops, applied in order. Not undoable.
+    pub ops: Vec<LegendOp>,
+    /// What the step does, for the activity history. Default: the op names.
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ImportParams {
+    /// The import, with a path in a folder the owner listed in Settings.
+    pub op: ImportOp,
+    /// What the step does, for the undo history. Default: the op name.
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ApplyOpsParams {
     /// Ops of any group, applied in order as one atomic step.
     pub ops: Vec<Op>,
@@ -77,7 +120,7 @@ fn client_name(raw: Option<String>) -> String {
     name
 }
 
-fn agent_source(ctx: &RequestContext<RoleServer>) -> Source {
+pub(super) fn agent_source(ctx: &RequestContext<RoleServer>) -> Source {
     Source::Agent(client_name(ctx.meta.client_info().map(|info| info.name)))
 }
 
@@ -96,7 +139,7 @@ fn agent_label(label: Option<String>, ops: &[Op]) -> String {
 }
 
 impl AgentServer {
-    async fn commit_as_agent(
+    pub(super) async fn commit_as_agent(
         &self,
         ctx: &RequestContext<RoleServer>,
         ops: Vec<Op>,
@@ -107,7 +150,7 @@ impl AgentServer {
         }
         let label = agent_label(label, &ops);
         let result = Arc::clone(&self.state)
-            .commit_ops(agent_source(ctx), label, ops)
+            .commit_ops(agent_source(ctx), label, ops, self.roots.access())
             .await;
         match result {
             Ok(result) => json_result(&result),
@@ -164,6 +207,66 @@ impl AgentServer {
     ) -> Result<CallToolResult, ErrorData> {
         let ops = params.ops.into_iter().map(Op::Layout).collect();
         self.commit_as_agent(&ctx, ops, params.label).await
+    }
+
+    #[tool(
+        description = "Edit line folders as one undoable step: create (name, CSS colour, optional parent folder), rename or recolour, delete (its lines and subfolders move to its parent), move a line or folder into a folder or to the root, and place a line or folder before or after another (this switches the line list to manual order). Collapsing a folder is not undoable. Folders are folder:<uuid>, lines line:<uuid> (read them with list_folders and list_lines). Returns the new rev and created folder ids."
+    )]
+    async fn edit_folders(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<EditFoldersParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let ops = params.ops.into_iter().map(Op::Folder).collect();
+        self.commit_as_agent(&ctx, ops, params.label).await
+    }
+
+    #[tool(
+        description = "Edit graph views (time-distance diagrams) as one undoable step: create a view along the path through waypoint nodes, create a view that follows a line's route, or rename a view. Returns the new rev and created view ids (view:<uuid>); the owner opens them as tabs."
+    )]
+    async fn edit_views(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<EditViewsParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let ops = params.ops.into_iter().map(Op::View).collect();
+        self.commit_as_agent(&ctx, ops, params.label).await
+    }
+
+    #[tool(
+        description = "Edit project settings as one undoable step: track handedness, line sort mode (AddedOrder, Alphabetical, Manual), default node distance (1-20 grid squares), minimum separation and station margin in seconds, and whether same-direction platform conflicts are ignored. Returns the new rev."
+    )]
+    async fn edit_settings(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<EditSettingsParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let ops = params.ops.into_iter().map(Op::Settings).collect();
+        self.commit_as_agent(&ctx, ops, params.label).await
+    }
+
+    #[tool(
+        description = "Set graph display options: conflict markers, block occupancy on hover, and equal or distance-based station spacing. Display options are not undoable. Returns the new rev."
+    )]
+    async fn edit_legend(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<EditLegendParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let ops = params.ops.into_iter().map(Op::Legend).collect();
+        self.commit_as_agent(&ctx, ops, params.label).await
+    }
+
+    #[tool(
+        description = "Import a timetable file into the open project as one undoable step: a NIMBY Rails export (.json; by default builds stations and tracks, lays them out from coordinates, then adds every line with its schedule; options pick lines and passes), a CSV timetable (pass the config analyze_csv returns, edited as needed), or a JTrainGraph file (.fpl). The path must be in a folder the owner listed in Settings; files over 256 MiB are refused. Returns the new rev and created line ids."
+    )]
+    async fn import(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<ImportParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.commit_as_agent(&ctx, vec![Op::Import(params.op)], params.label)
+            .await
     }
 
     #[tool(

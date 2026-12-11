@@ -8,6 +8,7 @@ use std::time::Duration;
 use railgraph_core::models::{Line, Project, Stations, Track, TrackDirection, Tracks};
 
 use super::server;
+use crate::file_access::SharedRoots;
 use crate::project_state::tests::state_with_events;
 
 const TOKEN: &str = "known-test-token-for-the-agent-api";
@@ -15,14 +16,22 @@ const IO_TIMEOUT: Duration = Duration::from_secs(20);
 const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"railgraph-test","version":"1.0"}}}"#;
 const TOOLS_LIST: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
 const SUMMARY_CALL: &str = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_project_summary","arguments":{}}}"#;
-const WRITE_TOOLS: [&str; 5] = [
+const WRITE_TOOLS: [&str; 13] = [
     "edit_line",
     "edit_schedule",
     "edit_infrastructure",
     "edit_layout",
+    "edit_folders",
+    "edit_views",
+    "edit_settings",
+    "edit_legend",
+    "import",
+    "manage_projects",
+    "export_project",
+    "restore_from_trash",
     "apply_ops",
 ];
-const READ_TOOLS: [&str; 13] = [
+const READ_TOOLS: [&str; 16] = [
     "get_project_summary",
     "list_nodes",
     "list_sections",
@@ -36,6 +45,9 @@ const READ_TOOLS: [&str; 13] = [
     "get_journeys",
     "get_conflicts",
     "get_station_crossings",
+    "list_projects",
+    "list_trash",
+    "analyze_csv",
 ];
 
 fn fixture() -> Project {
@@ -121,7 +133,7 @@ fn server_requires_token_rejects_browsers_and_serves_read_tools() {
     let project = fixture();
     let node_count = project.graph.graph.node_count();
     let (state, _events) = state_with_events(project);
-    let handle = tauri::async_runtime::block_on(server::start(state, 0, TOKEN)).expect("start");
+    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), 0, TOKEN)).expect("start");
     let addr = handle.addr;
     assert!(addr.ip().is_loopback());
     let (auth_name, auth_value) = authorized();
@@ -194,7 +206,7 @@ fn edit_line_commits_one_agent_undo_entry() {
     let project = fixture();
     let line_id = format!("line:{}", project.lines[0].id);
     let (state, _events) = state_with_events(project);
-    let handle = tauri::async_runtime::block_on(server::start(state, 0, TOKEN)).expect("start");
+    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), 0, TOKEN)).expect("start");
     let (auth_name, auth_value) = authorized();
     let auth = [(auth_name, auth_value.as_str())];
     let call = |id, name, arguments: serde_json::Value| {
@@ -249,7 +261,7 @@ fn edit_infrastructure_round_trips_and_stale_ids_fail() {
         let index = view.project.graph.get_station_index("Arna").expect("arna");
         view.generations.node_id(index).to_string()
     });
-    let handle = tauri::async_runtime::block_on(server::start(state, 0, TOKEN)).expect("start");
+    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), 0, TOKEN)).expect("start");
     let (auth_name, auth_value) = authorized();
     let auth = [(auth_name, auth_value.as_str())];
     let call = |id, name, arguments: serde_json::Value| {
@@ -294,6 +306,80 @@ fn edit_infrastructure_round_trips_and_stale_ids_fail() {
         .collect();
     assert_eq!(labels.len(), 3, "history: {history}");
     assert!(labels.iter().any(|label| label == "agent: Rename Arna"));
+
+    handle.stop();
+}
+
+#[test]
+fn edit_folders_round_trips_and_file_tools_need_a_root() {
+    let project = fixture();
+    let line_id = format!("line:{}", project.lines[0].id);
+    let (state, _events) = state_with_events(project);
+    let roots = SharedRoots::default();
+    let handle = tauri::async_runtime::block_on(server::start(state, roots.clone(), 0, TOKEN))
+        .expect("start");
+    let (auth_name, auth_value) = authorized();
+    let auth = [(auth_name, auth_value.as_str())];
+    let call = |id, name, arguments: serde_json::Value| {
+        json(&post(handle.addr, &tool_call(id, name, &arguments), &auth))
+    };
+
+    let create = serde_json::json!({
+        "ops": [{"op": "CreateFolder", "name": "Vossebanen", "color": "#cc3300", "parent": null}],
+        "label": "Add Vossebanen folder"
+    });
+    let created = call(30, "edit_folders", create);
+    assert_eq!(created["result"]["isError"], false, "create: {created}");
+    let folder_id = created["result"]["structuredContent"]["created"][0]
+        .as_str()
+        .expect("folder id")
+        .to_string();
+    assert!(folder_id.starts_with("folder:"), "{folder_id}");
+
+    let move_line = serde_json::json!({
+        "ops": [{"op": "MoveItem", "item": line_id, "into": folder_id}]
+    });
+    let moved = call(31, "edit_folders", move_line);
+    assert_eq!(moved["result"]["isError"], false, "move: {moved}");
+    let lines = call(32, "list_lines", serde_json::json!({}));
+    assert_eq!(
+        lines["result"]["structuredContent"]["lines"][0]["folder"], folder_id,
+        "lines: {lines}"
+    );
+    let folders = call(33, "list_folders", serde_json::json!({}));
+    assert_eq!(
+        folders["result"]["structuredContent"]["folders"][0]["name"], "Vossebanen",
+        "folders: {folders}"
+    );
+
+    let settings = serde_json::json!({"ops": [{"op": "SetStationMargin", "seconds": 90}]});
+    let set = call(34, "edit_settings", settings);
+    assert_eq!(set["result"]["isError"], false, "settings: {set}");
+
+    // No file folders listed: file tools are refused.
+    let csv = std::env::temp_dir().join(format!("railgraph-{}.csv", uuid::Uuid::new_v4()));
+    std::fs::write(&csv, "Station,R10\nBergen,0:00:00\nArna,0:10:00\n").expect("csv");
+    let analyze = serde_json::json!({"path": csv.to_string_lossy()});
+    let refused = call(35, "analyze_csv", analyze.clone());
+    assert_eq!(refused["result"]["isError"], true, "refused: {refused}");
+    roots.set(vec![std::env::temp_dir()]);
+    let analyzed = call(36, "analyze_csv", analyze);
+    assert_eq!(analyzed["result"]["isError"], false, "analyzed: {analyzed}");
+    assert_eq!(
+        analyzed["result"]["structuredContent"]["columns"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    std::fs::remove_file(&csv).ok();
+
+    let history = call(37, "get_undo_history", serde_json::json!({}));
+    let undo = history["result"]["structuredContent"]["undo"]
+        .as_array()
+        .expect("undo entries")
+        .clone();
+    assert_eq!(undo.len(), 3, "history: {history}");
+    assert_eq!(undo[2]["label"], "agent: Add Vossebanen folder");
 
     handle.stop();
 }

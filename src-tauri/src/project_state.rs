@@ -1,32 +1,31 @@
 //! The canonical project state and its sequencer.
 //!
-//! Every change (ops, legacy whole-field writes, undo, redo, project replace)
-//! goes through this module under one lock. Each change bumps `rev` and hands
+//! Every change (ops, undo, redo, project replace) goes through this module
+//! under one lock. Each change bumps `rev` and hands
 //! exactly one `project-changed` payload to an emitter queue while the lock is
 //! still held, so windows receive changes in rev order.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use railgraph_core::models::{
-    GraphView, Legend, Line, LineFolder, Project, ProjectSettings, RailwayGraph, UndoEntry,
-    UndoManager, ViewportState, WindowLayout,
-};
+use railgraph_core::models::{Project, UndoEntry, UndoManager, ViewportState, WindowLayout};
 use railgraph_core::ops::{
-    self, run_commit_hooks, ApplyCtx, FieldSet, GenerationsDelta, IdGenerations, ObjectId, Op,
-    OpError, OpOutcome, ProjectData, ProjectField, Source, Topology,
+    self, imported, new_project, run_commit_hooks, saved_as, with_default_view, ApplyCtx, FieldSet,
+    FileSource, GenerationsDelta, HookBaseline, IdGenerations, ObjectId, Op, OpError, OpOutcome,
+    ProjectData, ProjectField, ProjectOp, Source,
 };
 use serde::Serialize;
+
+use crate::file_access::FileAccess;
+use crate::library::{unix_now, ProjectLibrary};
 
 /// Tauri event name for every project change.
 pub const PROJECT_CHANGED_EVENT: &str = "project-changed";
 /// Delay before a change is written to disk; later changes restart it.
 const DEBOUNCE_SAVE_MS: u64 = 500;
-/// Coalesce-key prefix for legacy whole-field writes, followed by the source.
-const LEGACY_KEY_PREFIX: &str = "legacy:";
 /// Field name carrying the whole project in `replace` events.
 pub const REPLACE_FIELD: &str = "project";
 const UNDO_LABEL_PREFIX: &str = "Undo: ";
@@ -34,13 +33,12 @@ const REDO_LABEL_PREFIX: &str = "Redo: ";
 /// Heavy ops get this many attempts at a clone-and-swap before `Busy`.
 const HEAVY_ATTEMPTS: usize = 2;
 
-/// How a change came about. Windows skip their own `field-write` events and
-/// apply every other event, their own included.
+/// How a change came about: ops (undo and redo included) or a whole-project
+/// replace. Every window applies every event, its own included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ChangeKind {
     Op,
-    FieldWrite,
     Replace,
 }
 
@@ -182,6 +180,7 @@ pub struct ProjectState {
     inner: Mutex<Inner>,
     events: mpsc::Sender<ProjectChanged>,
     saver: Saver,
+    library: Option<ProjectLibrary>,
 }
 
 fn encode_field(project: &Project, field: ProjectField) -> Result<Vec<u8>, String> {
@@ -207,72 +206,66 @@ fn encode_fields(project: &Project, fields: FieldSet) -> Result<BTreeMap<String,
         .collect()
 }
 
-/// A decoded whole-field value from a legacy write.
-enum FieldValue {
-    Graph(RailwayGraph),
-    Lines(Vec<Line>),
-    Views(Vec<GraphView>),
-    Folders(Vec<LineFolder>),
-    Settings(ProjectSettings),
-    Legend(Legend),
-}
-
-impl FieldValue {
-    fn decode(field: ProjectField, bytes: &[u8]) -> Result<Self, String> {
-        let error = |e: rmp_serde::decode::Error| format!("Deserialize {field}: {e}");
-        Ok(match field {
-            ProjectField::Graph => Self::Graph(rmp_serde::from_slice(bytes).map_err(error)?),
-            ProjectField::Lines => Self::Lines(rmp_serde::from_slice(bytes).map_err(error)?),
-            ProjectField::Views => Self::Views(rmp_serde::from_slice(bytes).map_err(error)?),
-            ProjectField::Folders => Self::Folders(rmp_serde::from_slice(bytes).map_err(error)?),
-            ProjectField::Settings => Self::Settings(rmp_serde::from_slice(bytes).map_err(error)?),
-            ProjectField::Legend => Self::Legend(rmp_serde::from_slice(bytes).map_err(error)?),
-        })
-    }
-
-    fn write_into(self, project: &mut Project) {
-        match self {
-            Self::Graph(value) => project.graph = value,
-            Self::Lines(value) => project.lines = value,
-            Self::Views(value) => project.views = value,
-            Self::Folders(value) => project.folders = value,
-            Self::Settings(value) => project.settings = value,
-            Self::Legend(value) => project.legend = value,
-        }
-    }
-}
-
-fn legacy_label(field: ProjectField) -> &'static str {
-    match field {
-        ProjectField::Graph => "Edit infrastructure",
-        ProjectField::Lines => "Edit lines",
-        ProjectField::Views => "Edit views",
-        ProjectField::Folders => "Edit folders",
-        ProjectField::Settings => "Edit settings",
-        ProjectField::Legend => "Edit display options",
-    }
-}
-
-/// Apply `ops` in order, resolving graph ids against `generations`, fold
-/// their outcomes, then run the commit hooks (topology relayout and view
-/// regeneration) so their changes join the same commit. Stops at the first
-/// error, leaving `project` partly changed; callers restore or discard it.
+/// Apply `ops` in order through `ctx`, fold their outcomes, then run the
+/// commit hooks (topology relayout, view regeneration, sort-index init) so
+/// their changes join the same commit. Stops at the first error, leaving
+/// `project` partly changed; callers restore or discard it.
 ///
 /// # Errors
 /// The first op error.
-pub fn apply_all(
-    project: &mut Project,
-    generations: &IdGenerations,
-    ops: &[Op],
-) -> Result<OpOutcome, OpError> {
-    let ctx = ApplyCtx { generations };
-    let topology = Topology::of(&project.graph);
+pub fn apply_all(project: &mut Project, ctx: &ApplyCtx, ops: &[Op]) -> Result<OpOutcome, OpError> {
+    let baseline = HookBaseline::of(project);
     let mut outcome = OpOutcome::default();
     for op in ops {
-        outcome.merge(ops::apply(project, op, &ctx)?);
+        outcome.merge(ops::apply(project, op, ctx)?);
     }
-    outcome.changed |= run_commit_hooks(project, topology);
+    let baseline = if outcome.laid_out {
+        baseline.keeping_layout()
+    } else {
+        baseline
+    };
+    outcome.changed |= run_commit_hooks(project, baseline);
     Ok(outcome)
+}
+
+/// The project op of a batch, when it has one; it must be the only op.
+fn single_project_op(ops: &[Op]) -> Result<Option<&ProjectOp>, OpError> {
+    let Some(project_op) = ops.iter().find_map(|op| match op {
+        Op::Project(project_op) => Some(project_op),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    if ops.len() > 1 {
+        return Err(OpError::InvalidArgument(
+            "a project op must be the only op in its batch".to_string(),
+        ));
+    }
+    Ok(Some(project_op))
+}
+
+/// A project name with surrounding space removed; it must not be empty.
+fn project_name(name: &str) -> Result<&str, OpError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(OpError::InvalidArgument("project name cannot be empty".to_string()));
+    }
+    Ok(trimmed)
+}
+
+/// The `project:<uuid>` id of a saved project.
+fn project_object(id: &str) -> Result<ObjectId, OpError> {
+    uuid::Uuid::parse_str(id)
+        .map(ObjectId::Project)
+        .map_err(|_| OpError::InvalidArgument(format!("invalid project id: {id}")))
+}
+
+/// The file name without its extension, for naming an imported project.
+fn file_stem(path: &str) -> Option<String> {
+    Path::new(path)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::to_string)
 }
 
 /// Ops that take long enough to run on a clone outside the lock.
@@ -290,12 +283,12 @@ enum HistoryStep {
 
 impl ProjectState {
     /// Create the state and start its emitter thread, which hands every
-    /// `project-changed` payload to `sink` in rev order. `save_dir` is where
-    /// project files are written; `None` disables saving.
+    /// `project-changed` payload to `sink` in rev order. `library` holds the
+    /// project files; `None` disables saving and project-file ops.
     pub fn new(
         project: Project,
         sink: impl Fn(ProjectChanged) + Send + 'static,
-        save_dir: Option<PathBuf>,
+        library: Option<ProjectLibrary>,
     ) -> Arc<Self> {
         let (events, receiver) = mpsc::channel::<ProjectChanged>();
         std::thread::Builder::new()
@@ -306,15 +299,17 @@ impl ProjectState {
                 }
             })
             .expect("spawn project event thread");
+        let save_dir = library.as_ref().map(|library| library.projects_dir().to_path_buf());
         Arc::new(Self {
             inner: Mutex::new(Inner {
-                project,
+                project: with_default_view(project),
                 undo: UndoManager::default(),
                 rev: 0,
                 generations: IdGenerations::default(),
             }),
             events,
             saver: Saver::new(save_dir),
+            library,
         })
     }
 
@@ -425,7 +420,11 @@ impl ProjectState {
         let mut guard = self.lock();
         let inner = &mut *guard;
         let before = ProjectData::capture(&inner.project, FieldSet::all());
-        let outcome = match apply_all(&mut inner.project, &inner.generations, ops) {
+        let ctx = ApplyCtx {
+            generations: &inner.generations,
+            files: None,
+        };
+        let outcome = match apply_all(&mut inner.project, &ctx, ops) {
             Ok(outcome) => outcome,
             Err(e) => {
                 before.restore_into(&mut inner.project);
@@ -440,7 +439,8 @@ impl ProjectState {
     }
 
     /// Apply `ops` as one change labelled `label`, like [`Self::commit`].
-    /// Heavy ops run on a clone in a blocking task, outside the lock.
+    /// Heavy ops run on a clone in a blocking task, outside the lock, and
+    /// read their files through `files`. A project op runs on its own.
     ///
     /// # Errors
     /// The first op error, `Busy`, or `Internal` when the task fails.
@@ -449,13 +449,22 @@ impl ProjectState {
         source: Source,
         label: String,
         ops: Vec<Op>,
+        files: FileAccess,
     ) -> Result<CommitResult, OpError> {
+        if let Some(project_op) = single_project_op(&ops)? {
+            let project_op = project_op.clone();
+            return tauri::async_runtime::spawn_blocking(move || {
+                self.run_project_op(&source, &project_op, &files)
+            })
+            .await
+            .map_err(|e| OpError::Internal(format!("task failed: {e}")))?;
+        }
         if !ops.iter().any(is_heavy) {
             return self.commit(&source, &label, &ops);
         }
         tauri::async_runtime::spawn_blocking(move || {
-            self.commit_on_clone(&source, &label, |project, ctx| {
-                apply_all(project, ctx.generations, &ops)
+            self.commit_on_clone(&source, &label, &files, |project, ctx| {
+                apply_all(project, ctx, &ops)
             })
         })
         .await
@@ -473,6 +482,7 @@ impl ProjectState {
         &self,
         source: &Source,
         label: &str,
+        files: &FileAccess,
         apply: impl Fn(&mut Project, &ApplyCtx) -> Result<OpOutcome, OpError>,
     ) -> Result<CommitResult, OpError> {
         for _ in 0..HEAVY_ATTEMPTS {
@@ -484,6 +494,7 @@ impl ProjectState {
                 &mut working,
                 &ApplyCtx {
                     generations: &generations,
+                    files: Some(files as &dyn FileSource),
                 },
             )?;
             let mut inner = self.lock();
@@ -500,51 +511,6 @@ impl ProjectState {
                 .map_err(OpError::Internal);
         }
         Err(OpError::Busy)
-    }
-
-    /// Legacy whole-field write from a window. Undoable except for the legend;
-    /// writes from one source within the coalesce window join one undo entry
-    /// whatever the field, so a graph write and a lines write for one action
-    /// undo together. A graph write runs the commit hooks; when they change
-    /// anything the event is kind `op`, so the writing window applies it too.
-    ///
-    /// # Errors
-    /// When the bytes do not decode as the field.
-    pub fn write_field(
-        &self,
-        source: &Source,
-        field: ProjectField,
-        bytes: &[u8],
-    ) -> Result<u64, String> {
-        let value = FieldValue::decode(field, bytes)?;
-        let mut inner = self.lock();
-        let hooked = field == ProjectField::Graph;
-        let captured = if hooked {
-            FieldSet::GRAPH | FieldSet::VIEWS
-        } else {
-            field.flag()
-        };
-        let before = ProjectData::capture(&inner.project, captured);
-        let topology = Topology::of(&inner.project.graph);
-        value.write_into(&mut inner.project);
-        let hook_changes = if hooked {
-            run_commit_hooks(&mut inner.project, topology)
-        } else {
-            FieldSet::empty()
-        };
-        let outcome = OpOutcome {
-            undoable: field != ProjectField::Legend,
-            coalesce_key: Some(format!("{LEGACY_KEY_PREFIX}{source}")),
-            ..OpOutcome::changed(field.flag() | hook_changes)
-        };
-        let kind = if hook_changes.is_empty() {
-            ChangeKind::FieldWrite
-        } else {
-            ChangeKind::Op
-        };
-        let label = legacy_label(field);
-        self.finish(&mut inner, source, label, kind, before, outcome)
-            .map(|result| result.rev)
     }
 
     /// Undo the newest entry. Returns its label, or `None` when there is
@@ -624,6 +590,7 @@ impl ProjectState {
     /// # Errors
     /// When the new project cannot be serialized for the event.
     pub fn replace(&self, source: &Source, project: Project) -> Result<u64, String> {
+        let project = with_default_view(project);
         let bytes = project.serialize_to_bytes()?;
         let mut guard = self.lock();
         let inner = &mut *guard;
@@ -650,6 +617,120 @@ impl ProjectState {
         });
         self.saver.queue(&inner.project);
         Ok(inner.rev)
+    }
+
+    /// The project files.
+    ///
+    /// # Errors
+    /// When the state runs without project files (tests).
+    pub fn library(&self) -> Result<&ProjectLibrary, OpError> {
+        self.library
+            .as_ref()
+            .ok_or_else(|| OpError::Internal("project files are not available".to_string()))
+    }
+
+    fn open_project_id(&self) -> String {
+        self.read(|view| view.project.metadata.id.clone())
+    }
+
+    /// The open project when `id` names it, else the saved file.
+    fn project_or_saved(&self, library: &ProjectLibrary, id: &str) -> Result<Project, OpError> {
+        if self.open_project_id() == id {
+            return Ok(self.read(|view| view.project.clone()));
+        }
+        library.read(id).map_err(OpError::NotFound)
+    }
+
+    /// Save `project`, open it in place of the current one (kind `replace`,
+    /// undo cleared) and remember it as the current project.
+    fn open(&self, source: &Source, project: Project, save: bool) -> Result<CommitResult, OpError> {
+        let library = self.library()?;
+        let id = project.metadata.id.clone();
+        if save {
+            library.write(&project).map_err(OpError::Internal)?;
+        }
+        let rev = self.replace(source, project).map_err(OpError::Internal)?;
+        library.set_current_id(&id).map_err(OpError::Internal)?;
+        Ok(CommitResult {
+            rev,
+            created: vec![project_object(&id)?],
+            touched: Vec::new(),
+        })
+    }
+
+    /// The result of a file-level op, which leaves the open project alone.
+    fn file_result(&self, created: Vec<ObjectId>, touched: Vec<ObjectId>) -> CommitResult {
+        CommitResult {
+            rev: self.read(|view| view.rev),
+            created,
+            touched,
+        }
+    }
+
+    /// Run a project-file op. `New`, `Load` and `SaveAs` replace the open
+    /// project; the others work on saved files and leave it alone. Paths
+    /// are checked against `files`.
+    ///
+    /// # Errors
+    /// Invalid names, ids or paths, the open project as a delete target,
+    /// and file errors.
+    pub fn run_project_op(
+        &self,
+        source: &Source,
+        op: &ProjectOp,
+        files: &FileAccess,
+    ) -> Result<CommitResult, OpError> {
+        let library = self.library()?;
+        match op {
+            ProjectOp::New { name } => self.open(source, new_project(project_name(name)?), true),
+            ProjectOp::Load { id } => {
+                let project = library.read(id).map_err(OpError::NotFound)?;
+                self.open(source, project, false)
+            }
+            ProjectOp::SaveAs { name } => {
+                let name = project_name(name)?;
+                let copy = self.read(|view| saved_as(view.project, name));
+                self.open(source, copy, true)
+            }
+            ProjectOp::Duplicate { id, name } => {
+                let name = project_name(name)?;
+                let copy = self
+                    .project_or_saved(library, id)?
+                    .duplicate_with_name(name.to_string());
+                library.write(&copy).map_err(OpError::Internal)?;
+                Ok(self.file_result(vec![project_object(&copy.metadata.id)?], Vec::new()))
+            }
+            ProjectOp::ImportProjectFile { path } => {
+                let bytes = files.read(path)?;
+                let project = Project::from_bytes(&bytes).map_err(OpError::InvalidArgument)?;
+                let project = imported(project, file_stem(path));
+                library.write(&project).map_err(OpError::Internal)?;
+                Ok(self.file_result(vec![project_object(&project.metadata.id)?], Vec::new()))
+            }
+            ProjectOp::ExportProjectFile { id, path } => {
+                let target = files.writable(path)?;
+                let bytes = self
+                    .project_or_saved(library, id)?
+                    .serialize_to_bytes()
+                    .map_err(OpError::Internal)?;
+                std::fs::write(&target, bytes)
+                    .map_err(|e| OpError::Internal(format!("write {}: {e}", target.display())))?;
+                Ok(self.file_result(Vec::new(), vec![project_object(id)?]))
+            }
+            ProjectOp::DeleteProject { id } => {
+                if self.open_project_id() == *id {
+                    return Err(OpError::InvalidArgument(
+                        "the open project can't be deleted; open another project first".to_string(),
+                    ));
+                }
+                library.trash(id, unix_now()).map_err(OpError::NotFound)?;
+                Ok(self.file_result(Vec::new(), vec![project_object(id)?]))
+            }
+            ProjectOp::RestoreFromTrash { entry } => {
+                let id = library.restore(entry).map_err(OpError::InvalidArgument)?;
+                Ok(self.file_result(vec![project_object(&id)?], Vec::new()))
+            }
+        }
     }
 
     /// Merge window layouts (by window id) and per-view viewports into the
@@ -683,8 +764,9 @@ impl ProjectState {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use railgraph_core::models::{Stations, Track, TrackDirection, Tracks};
-    use railgraph_core::ops::{LegendOp, SettingsOp};
+    use crate::library::tests::TempLibrary;
+    use railgraph_core::models::{Line, RouteDirection, Stations, Track, TrackDirection, Tracks};
+    use railgraph_core::ops::{FolderOp, ImportOp, InfraOp, LegendOp, Placement, SettingsOp};
 
     const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -713,10 +795,6 @@ pub(crate) mod tests {
 
     fn margin_seconds(state: &ProjectState) -> i64 {
         state.read(|view| view.project.settings.station_margin.num_seconds())
-    }
-
-    fn graph_bytes(graph: &RailwayGraph) -> Vec<u8> {
-        rmp_serde::to_vec(graph).expect("serialize graph")
     }
 
     fn single_track() -> Vec<Track> {
@@ -761,21 +839,28 @@ pub(crate) mod tests {
         assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
     }
 
-    #[test]
-    fn unimplemented_ops_are_rejected_atomically() {
+        #[test]
+    fn project_ops_in_a_batch_are_rejected_atomically() {
         let (state, _events) = state_with_events(Project::empty());
-        let ops = [
+        let ops = vec![
             margin(45),
-            Op::Folder(railgraph_core::ops::FolderOp::DeleteFolder {
-                folder: ObjectId::Folder(uuid::Uuid::nil()),
+            Op::Project(ProjectOp::New {
+                name: "Bybanen".to_string(),
             }),
         ];
-        let error = state
-            .commit(&window(), "Batch", &ops)
-            .expect_err("must fail");
-        assert!(matches!(error, OpError::NotYetImplemented(_)));
+        let error = tauri::async_runtime::block_on(Arc::clone(&state).commit_ops(
+            window(),
+            "Batch".to_string(),
+            ops.clone(),
+            FileAccess::Owner,
+        ))
+        .expect_err("must fail");
+        assert!(matches!(error, OpError::InvalidArgument(_)));
+        let error = state.commit(&window(), "Batch", &ops).expect_err("must fail");
+        assert!(matches!(error, OpError::InvalidArgument(_)));
         assert_eq!(margin_seconds(&state), 30);
     }
+
 
     #[test]
     fn events_leave_in_rev_order_under_concurrent_commits() {
@@ -837,19 +922,13 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn legacy_writes_are_field_writes_and_the_legend_is_not_undoable() {
+        #[test]
+    fn legend_ops_are_not_undoable() {
         let (state, events) = state_with_events(Project::empty());
-        let legend = Legend {
-            show_conflicts: false,
-            ..Legend::default()
-        };
-        let bytes = rmp_serde::to_vec(&legend).expect("serialize");
-        state
-            .write_field(&window(), ProjectField::Legend, &bytes)
-            .expect("write");
+        let hide = Op::Legend(LegendOp::SetShowConflicts { show: false });
+        state.commit(&window(), "Hide conflicts", &[hide]).expect("commit");
         let event = events.recv_timeout(EVENT_TIMEOUT).expect("event");
-        assert_eq!(event.kind, ChangeKind::FieldWrite);
+        assert_eq!(event.kind, ChangeKind::Op);
         assert_eq!(event.source, "main");
         state.read(|view| {
             assert!(!view.project.legend.show_conflicts);
@@ -857,35 +936,40 @@ pub(crate) mod tests {
         });
     }
 
-    #[test]
-    fn legacy_delete_station_graph_then_lines_undoes_in_one_step() {
-        let mut project = Project::empty();
-        let a = project.graph.add_or_get_station("A".to_string());
-        let b = project.graph.add_or_get_station("B".to_string());
-        project.graph.add_track(a, b, single_track(), None);
-        project.lines = Line::create_from_ids(&["R10".to_string()], 0);
-        let (state, _events) = state_with_events(project.clone());
 
-        let mut graph = project.graph.clone();
-        graph.delete_station(b);
-        state
-            .write_field(&window(), ProjectField::Graph, &graph_bytes(&graph))
-            .expect("graph write");
-        let lines_bytes = rmp_serde::to_vec(&Vec::<Line>::new()).expect("serialize");
-        state
-            .write_field(&window(), ProjectField::Lines, &lines_bytes)
-            .expect("lines write");
-
-        assert_eq!(
-            state.undo(&window()).expect("undo").as_deref(),
-            Some("Edit infrastructure")
-        );
+        #[test]
+    fn deleting_a_station_on_a_route_undoes_in_one_step() {
+        let mut project = positioned_corridor();
+        let bergen = project.graph.get_station_index("Bergen").expect("bergen");
+        let voss = project.graph.get_station_index("Voss").expect("voss");
+        let mut line = Line::create_from_ids(&["R10".to_string()], 0).remove(0);
+        assert!(line.create_route_between_stations(
+            bergen,
+            voss,
+            &project.graph,
+            RouteDirection::Forward,
+            project.settings.track_handedness,
+        ));
+        project.lines.push(line);
+        let (state, _events) = state_with_events(project);
+        let arna = node_id(&state, "Arna");
+        let delete = Op::Infra(InfraOp::DeleteStation { node: arna });
+        state.commit(&window(), "Delete station", &[delete]).expect("delete");
         state.read(|view| {
             assert_eq!(view.project.graph.graph.node_count(), 2);
-            assert_eq!(view.project.lines.len(), 1);
+            assert_eq!(view.project.lines[0].forward_route.len(), 1);
+        });
+        assert_eq!(
+            state.undo(&window()).expect("undo").as_deref(),
+            Some("Delete station")
+        );
+        state.read(|view| {
+            assert_eq!(view.project.graph.graph.node_count(), 3);
+            assert_eq!(view.project.lines[0].forward_route.len(), 2);
             assert!(!view.undo.can_undo());
         });
     }
+
 
     /// A1: index reuse across delete with bypass, add, undo and reload.
     #[test]
@@ -896,7 +980,7 @@ pub(crate) mod tests {
         let c = project.graph.add_or_get_station("C".to_string());
         project.graph.add_track(a, b, single_track(), None);
         project.graph.add_track(b, c, single_track(), None);
-        let (state, _events) = state_with_events(project.clone());
+        let (state, _events) = state_with_events(project);
         let ids_at_start = state.read(|view| {
             let nodes: Vec<ObjectId> = view
                 .project
@@ -914,24 +998,20 @@ pub(crate) mod tests {
                 .collect();
             (nodes, edges)
         });
-        let id_b = state.read(|view| view.generations.node_id(b));
+        let id_b = node_id(&state, "B");
 
-        // Delete B with a bypass edge (one legacy write).
-        let mut graph = project.graph.clone();
-        graph.delete_station(b);
-        state
-            .write_field(&window(), ProjectField::Graph, &graph_bytes(&graph))
-            .expect("delete");
-        // Add D into the freed slot (a second write, outside the coalesce window).
-        std::thread::sleep(Duration::from_millis(
-            railgraph_core::models::UNDO_COALESCE_MS + 50,
-        ));
-        let d = graph.add_or_get_station("D".to_string());
-        assert_eq!(d, b);
-        state
-            .write_field(&window(), ProjectField::Graph, &graph_bytes(&graph))
+        // Delete B, which bypasses it with a new edge.
+        let delete = Op::Infra(InfraOp::DeleteStation { node: id_b });
+        state.commit(&window(), "Delete B", &[delete]).expect("delete");
+        // Add D into the freed slot.
+        let added = state
+            .commit(&window(), "Add D", &[add_station("D", None)])
             .expect("add");
-        let id_d = state.read(|view| view.generations.node_id(d));
+        let id_d = added.created[0];
+        let (ObjectId::Node(d_index, _), ObjectId::Node(b_index, _)) = (id_d, id_b) else {
+            panic!("node ids");
+        };
+        assert_eq!(d_index, b_index, "D reuses B's slot");
 
         let assert_stale = |id: &ObjectId| {
             state.read(|view| {
@@ -981,12 +1061,13 @@ pub(crate) mod tests {
         });
     }
 
+
     #[test]
     fn heavy_commits_retry_once_then_report_busy() {
         let (state, _events) = state_with_events(Project::empty());
         let attempts = std::sync::atomic::AtomicUsize::new(0);
         let interfering = Arc::clone(&state);
-        let result = state.commit_on_clone(&window(), "Heavy", |project, _| {
+        let result = state.commit_on_clone(&window(), "Heavy", &FileAccess::Owner, |project, _| {
             if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 interfering
                     .commit(&window(), "Meanwhile", &[margin(60)])
@@ -1003,7 +1084,7 @@ pub(crate) mod tests {
         });
 
         let always = Arc::clone(&state);
-        let busy = state.commit_on_clone(&window(), "Heavy", |_, _| {
+        let busy = state.commit_on_clone(&window(), "Heavy", &FileAccess::Owner, |_, _| {
             always
                 .commit(&window(), "Meanwhile", &[margin(61)])
                 .expect("commit");
@@ -1012,23 +1093,21 @@ pub(crate) mod tests {
         assert_eq!(busy, Err(OpError::Busy));
     }
 
-    #[test]
+        #[test]
     fn replace_flushes_the_old_projects_pending_save() {
-        let dir = std::env::temp_dir().join(format!("railgraph-save-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let temp = TempLibrary::new();
         let old = Project::empty();
         let old_id = old.metadata.id.clone();
-        let state = ProjectState::new(old, |_| {}, Some(dir.clone()));
+        let library = ProjectLibrary::open(&temp.dir).expect("library");
+        let state = ProjectState::new(old, |_| {}, Some(library));
         state
             .commit(&window(), "Set margin", &[margin(45)])
             .expect("commit");
         state.replace(&window(), Project::empty()).expect("replace");
-        let saved = std::fs::read(dir.join(format!("{old_id}.rgproject")))
-            .expect("old project written at once");
-        let saved = Project::from_bytes(&saved).expect("valid project");
+        let saved = temp.library.read(&old_id).expect("old project written at once");
         assert_eq!(saved.settings.station_margin.num_seconds(), 45);
-        std::fs::remove_dir_all(&dir).ok();
     }
+
 
     #[test]
     fn glasgow_project_loads_and_round_trips_through_replace() {
@@ -1226,35 +1305,7 @@ pub(crate) mod tests {
         state.read(|view| assert_eq!(view.project.views, views_before));
     }
 
-    #[test]
-    fn legacy_graph_writes_run_hooks_and_reach_the_writing_window() {
-        let project = positioned_corridor();
-        let mut graph = project.graph.clone();
-        let (state, events) = state_with_events(project);
-        graph.add_or_get_station("Finse".to_string());
-        state
-            .write_field(&window(), ProjectField::Graph, &graph_bytes(&graph))
-            .expect("write");
-        let event = events.recv_timeout(EVENT_TIMEOUT).expect("event");
-        assert_eq!(event.kind, ChangeKind::Op, "hook changes reach the writer");
-        state.read(|view| {
-            let finse = view
-                .project
-                .graph
-                .get_station_index("Finse")
-                .expect("finse");
-            assert!(view.project.graph.get_station_position(finse).is_some());
-        });
-
-        // A write that leaves the topology alone stays a field write.
-        let moved = state.read(|view| view.project.graph.clone());
-        state
-            .write_field(&window(), ProjectField::Graph, &graph_bytes(&moved))
-            .expect("write");
-        let event = events.recv_timeout(EVENT_TIMEOUT).expect("event");
-        assert_eq!(event.kind, ChangeKind::FieldWrite);
-    }
-
+    
     /// An editor opened on a station keeps its id. After the agent deletes
     /// the station (and adds another into the freed slot), the editor's save
     /// is rejected as stale instead of editing the new station.
@@ -1335,6 +1386,7 @@ pub(crate) mod tests {
             window(),
             "Auto layout".to_string(),
             ops,
+            FileAccess::Owner,
         ))
         .expect("layout");
         assert_eq!(result.rev, 1);
@@ -1342,5 +1394,171 @@ pub(crate) mod tests {
             assert!(view.project.graph.get_station_position(finse).is_some());
             assert_eq!(view.undo.undo_entries().count(), 1);
         });
+    }
+
+    /// A state over a library in a temporary folder.
+    fn state_with_library(project: Project) -> (Arc<ProjectState>, mpsc::Receiver<ProjectChanged>, TempLibrary) {
+        let temp = TempLibrary::new();
+        let library = ProjectLibrary::open(&temp.dir).expect("library");
+        temp.library.write(&project).expect("save");
+        let (sender, receiver) = mpsc::channel();
+        let state = ProjectState::new(
+            project,
+            move |event| {
+                let _ = sender.send(event);
+            },
+            Some(library),
+        );
+        (state, receiver, temp)
+    }
+
+    fn run(state: &Arc<ProjectState>, source: Source, op: Op, files: FileAccess) -> Result<CommitResult, OpError> {
+        tauri::async_runtime::block_on(Arc::clone(state).commit_ops(source, "Project".to_string(), vec![op], files))
+    }
+
+    fn project_op(op: ProjectOp) -> Op {
+        Op::Project(op)
+    }
+
+    fn open_name(state: &ProjectState) -> String {
+        state.read(|view| view.project.metadata.name.clone())
+    }
+
+    fn created_project(result: &CommitResult) -> String {
+        let ObjectId::Project(id) = result.created[0] else {
+            panic!("project id");
+        };
+        id.to_string()
+    }
+
+    #[test]
+    fn new_load_and_save_as_replace_the_project_and_clear_undo() {
+        let first = Project::new_with_name("Vestlandet".to_string());
+        let first_id = first.metadata.id.clone();
+        let (state, events, temp) = state_with_library(first);
+        state.commit(&window(), "Set margin", &[margin(45)]).expect("commit");
+        events.recv_timeout(EVENT_TIMEOUT).expect("margin event");
+
+        let created = run(&state, window(), project_op(ProjectOp::New { name: " Bybanen ".to_string() }), FileAccess::Owner)
+            .expect("new");
+        let event = events.recv_timeout(EVENT_TIMEOUT).expect("replace event");
+        assert_eq!(event.kind, ChangeKind::Replace);
+        assert_eq!(open_name(&state), "Bybanen");
+        state.read(|view| {
+            assert!(!view.undo.can_undo());
+            assert_eq!(view.project.views.len(), 1, "a new project gets the main line view");
+        });
+        let bybanen_id = created_project(&created);
+        assert_eq!(temp.library.current_id().as_deref(), Some(bybanen_id.as_str()));
+
+        run(&state, window(), project_op(ProjectOp::SaveAs { name: "Bybanen 2".to_string() }), FileAccess::Owner)
+            .expect("save as");
+        assert_eq!(open_name(&state), "Bybanen 2");
+        let mut names: Vec<String> = temp.library.list().expect("list").into_iter().map(|m| m.name).collect();
+        names.sort();
+        assert_eq!(names, ["Bybanen", "Bybanen 2", "Vestlandet"]);
+
+        run(&state, window(), project_op(ProjectOp::Load { id: first_id.clone() }), FileAccess::Owner).expect("load");
+        assert_eq!(open_name(&state), "Vestlandet");
+        assert_eq!(temp.library.current_id(), Some(first_id));
+        let bad = run(&state, window(), project_op(ProjectOp::Load { id: "../config".to_string() }), FileAccess::Owner);
+        assert!(bad.is_err());
+        assert!(run(&state, window(), project_op(ProjectOp::New { name: "  ".to_string() }), FileAccess::Owner).is_err());
+    }
+
+    #[test]
+    fn agents_delete_to_the_trash_without_asking_and_restore() {
+        let open = Project::new_with_name("Open".to_string());
+        let open_id = open.metadata.id.clone();
+        let (state, _events, temp) = state_with_library(open);
+        let agent = Source::Agent("claude-code".to_string());
+        let duplicate = run(
+            &state,
+            agent.clone(),
+            project_op(ProjectOp::Duplicate { id: open_id.clone(), name: "Copy".to_string() }),
+            FileAccess::Roots(Vec::new()),
+        )
+        .expect("duplicate");
+        let copy_id = created_project(&duplicate);
+        assert_eq!(open_name(&state), "Open", "duplicating leaves the open project");
+
+        let refused = run(&state, agent.clone(), project_op(ProjectOp::DeleteProject { id: open_id }), FileAccess::Roots(Vec::new()));
+        assert!(matches!(refused, Err(OpError::InvalidArgument(_))), "the open project stays");
+
+        run(&state, agent.clone(), project_op(ProjectOp::DeleteProject { id: copy_id.clone() }), FileAccess::Roots(Vec::new()))
+            .expect("delete");
+        let trash = temp.library.list_trash().expect("trash");
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].name, "Copy");
+        assert!(temp.library.list().expect("list").iter().all(|m| m.id != copy_id));
+
+        let restored = run(
+            &state,
+            agent,
+            project_op(ProjectOp::RestoreFromTrash { entry: trash[0].entry.clone() }),
+            FileAccess::Roots(Vec::new()),
+        )
+        .expect("restore");
+        assert_eq!(created_project(&restored), copy_id);
+        assert!(temp.library.list_trash().expect("trash").is_empty());
+    }
+
+    #[test]
+    fn agent_file_ops_stay_inside_the_file_roots() {
+        let (state, _events, temp) = state_with_library(Project::new_with_name("Vestlandet".to_string()));
+        let open_id = state.read(|view| view.project.metadata.id.clone());
+        let root = temp.dir.join("agent-files");
+        std::fs::create_dir_all(&root).expect("root");
+        let agent = Source::Agent("claude-code".to_string());
+        let roots = FileAccess::Roots(vec![root.clone()]);
+        let inside = root.join("vestlandet.rgproject").to_string_lossy().into_owned();
+        let outside = temp.dir.join("vestlandet.rgproject").to_string_lossy().into_owned();
+
+        let export = |path: &str| ProjectOp::ExportProjectFile { id: open_id.clone(), path: path.to_string() };
+        run(&state, agent.clone(), project_op(export(&inside)), roots.clone()).expect("export inside");
+        assert!(run(&state, agent.clone(), project_op(export(&outside)), roots.clone()).is_err());
+        assert!(!std::path::Path::new(&outside).exists());
+
+        let imported = run(
+            &state,
+            agent.clone(),
+            project_op(ProjectOp::ImportProjectFile { path: inside.clone() }),
+            roots.clone(),
+        )
+        .expect("import inside");
+        let imported = temp.library.read(&created_project(&imported)).expect("saved");
+        assert_eq!(imported.metadata.name, "vestlandet");
+        assert_ne!(imported.metadata.id, open_id);
+
+        std::fs::copy(&inside, &outside).expect("copy outside");
+        let refused = run(&state, agent.clone(), project_op(ProjectOp::ImportProjectFile { path: outside.clone() }), roots.clone());
+        assert!(matches!(refused, Err(OpError::InvalidArgument(_))));
+        let import_outside = Op::Import(ImportOp::ImportJTrainGraph { path: outside });
+        let refused = run(&state, agent, import_outside, roots);
+        assert!(matches!(refused, Err(OpError::InvalidArgument(message)) if message.contains("outside")));
+    }
+
+    #[test]
+    fn the_drag_start_sort_flip_is_not_undoable_and_a_reorder_is_one_step() {
+        let mut project = Project::empty();
+        project.lines = Line::create_from_ids(&["R10".to_string(), "R20".to_string()], 0);
+        let (r10, r20) = (ObjectId::Line(project.lines[0].id), ObjectId::Line(project.lines[1].id));
+        let (state, events) = state_with_events(project);
+        state
+            .commit(&window(), "Start drag", &[Op::Settings(SettingsOp::StartManualSort)])
+            .expect("flip");
+        let event = events.recv_timeout(EVENT_TIMEOUT).expect("event");
+        assert_eq!(event.fields.keys().collect::<Vec<_>>(), vec!["lines", "settings"], "the hook numbered the lines");
+        state.read(|view| assert!(!view.undo.can_undo()));
+
+        let reorder = Op::Folder(FolderOp::ReorderItem { item: r20, target: r10, placement: Placement::Before });
+        state.commit(&window(), "Move line", &[reorder]).expect("reorder");
+        let order = |state: &ProjectState| {
+            state.read(|view| view.project.lines.iter().map(|line| line.sort_index).collect::<Vec<_>>())
+        };
+        assert_eq!(order(&state), vec![Some(0.0), Some(-1.0)]);
+        state.undo(&window()).expect("undo");
+        assert_eq!(order(&state), vec![Some(0.0), Some(1.0)]);
+        state.read(|view| assert!(!view.undo.can_undo()));
     }
 }

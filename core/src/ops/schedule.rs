@@ -367,6 +367,7 @@ mod tests {
             op,
             &ApplyCtx {
                 generations: &generations,
+                files: None,
             },
         )
     }

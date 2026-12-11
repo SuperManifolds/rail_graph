@@ -59,8 +59,7 @@ fn rules_with_change(
 pub fn EditJunctionChild(init: EditJunctionInit) -> impl IntoView {
     let node = init.node;
     let junction_idx = NodeIndex::new(init.junction_idx);
-    let window_label = crate::tauri_bridge::get_current_window_label().unwrap_or_default();
-    let project = crate::state_sync::mirror(&window_label);
+    let project = crate::state_sync::mirror();
     let backend = backend_junction(project, junction_idx, node);
     let (shown_junction, _) = create_signal(Some(junction_idx));
     let junction_name = create_rw_signal(init.junction_name);

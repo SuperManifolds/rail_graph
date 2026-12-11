@@ -2,6 +2,8 @@ mod agent_api;
 mod commands;
 mod conflicts;
 mod crash_reporting;
+mod file_access;
+mod library;
 mod menu;
 mod project_state;
 mod updates;
@@ -16,12 +18,47 @@ pub struct AppState {
     pub agent_api: agent_api::AgentApi,
 }
 
-/// The canonical project state, broadcasting every change to all windows.
-fn create_project_state(app: &tauri::AppHandle, project: Project) -> Arc<project_state::ProjectState> {
-    let emitter = app.clone();
-    let save_dir = commands::projects_dir_internal(app)
+/// The project files under the app data folder, with trash entries older
+/// than `TRASH_RETENTION_DAYS` purged.
+fn open_library(app: &tauri::AppHandle) -> Option<library::ProjectLibrary> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| log::error!("Project saving disabled: no app data dir: {e}"))
+        .ok()?;
+    let library = library::ProjectLibrary::open(&data_dir)
         .map_err(|e| log::error!("Project saving disabled: {e}"))
-        .ok();
+        .ok()?;
+    match library.purge_trash(library::unix_now()) {
+        Ok(0) => {}
+        Ok(purged) => log::info!("Purged {purged} projects from the trash"),
+        Err(e) => log::warn!("Could not purge the trash: {e}"),
+    }
+    Some(library)
+}
+
+/// The project that was open last, or an empty one.
+fn load_initial_project(library: Option<&library::ProjectLibrary>) -> Project {
+    let saved = library.and_then(|library| {
+        let id = library.current_id()?;
+        library
+            .read(&id)
+            .map_err(|e| log::warn!("Could not open the last project: {e}"))
+            .ok()
+    });
+    if let Some(project) = saved {
+        log::info!("Loaded project: {}", project.metadata.name);
+        return project;
+    }
+    log::info!("No saved project found, creating empty project");
+    Project::empty()
+}
+
+/// The canonical project state, broadcasting every change to all windows.
+fn create_project_state(app: &tauri::AppHandle) -> Arc<project_state::ProjectState> {
+    let emitter = app.clone();
+    let library = open_library(app);
+    let project = load_initial_project(library.as_ref());
     project_state::ProjectState::new(
         project,
         move |event| {
@@ -29,26 +66,8 @@ fn create_project_state(app: &tauri::AppHandle, project: Project) -> Arc<project
                 log::error!("Failed to emit project change: {e}");
             }
         },
-        save_dir,
+        library,
     )
-}
-
-fn load_initial_project(app: &tauri::AppHandle) -> Project {
-    let project_id = commands::get_current_project_id_internal(app);
-    if let Some(id) = project_id {
-        let Ok(dir) = commands::projects_dir_internal(app) else {
-            return Project::empty();
-        };
-        let path = dir.join(format!("{id}.rgproject"));
-        if let Ok(bytes) = std::fs::read(&path) {
-            if let Ok(project) = Project::from_bytes(&bytes) {
-                log::info!("Loaded project: {}", project.metadata.name);
-                return project;
-            }
-        }
-    }
-    log::info!("No saved project found, creating empty project");
-    Project::empty()
 }
 
 /// Dependency log targets that emit transient or benign operational noise —
@@ -172,11 +191,11 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            let project = load_initial_project(app.handle());
             app.manage(AppState {
-                project: create_project_state(app.handle(), project),
+                project: create_project_state(app.handle()),
                 agent_api: agent_api::AgentApi::default(),
             });
+            agent_api::load_file_roots(app.handle());
             let agent_api_item =
                 menu::setup(app.handle(), agent_api::enabled_at_launch(app.handle()))?;
             app.state::<AppState>().agent_api.set_menu_item(agent_api_item);
@@ -206,21 +225,19 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            commands::save_project,
-            commands::load_project,
-            commands::delete_project,
             commands::list_projects,
+            commands::list_trash,
             commands::get_current_project_id,
             commands::set_current_project_id,
+            commands::pick_open_file,
+            commands::pick_save_file,
+            commands::read_nimby_file,
+            commands::analyze_csv_file,
             commands::detect_conflicts,
-            commands::compute_auto_layout,
-            commands::update_field,
             commands::load_project_state,
-            commands::replace_project,
             commands::undo,
             commands::redo,
             commands::save_window_metadata,
-            commands::save_project_as,
             commands::apply_ops,
             agent_api::agent_api_status,
             agent_api::agent_api_set_enabled,

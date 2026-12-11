@@ -1,13 +1,12 @@
 use crate::components::native_window::NativeWindow;
 use crate::models::Project;
 use crate::window_protocol::{ProjectManagerInit, ProjectManagerResult};
-use leptos::{component, view, IntoView, Callback, Callable, Signal, SignalGet, SignalWith};
+use leptos::{component, view, IntoView, Signal, SignalGet, SignalWith};
 
 #[component]
 pub fn ProjectManager(
     is_open: Signal<bool>,
     on_close: impl Fn() + 'static + Clone,
-    on_load_project: Callback<Project>,
     current_project: Signal<Project>,
 ) -> impl IntoView {
     let on_close_for_window = on_close.clone();
@@ -15,34 +14,13 @@ pub fn ProjectManager(
 
     let result_handler: Box<dyn Fn(String)> = Box::new(move |json: String| {
         match serde_json::from_str::<ProjectManagerResult>(&json) {
-            Ok(ProjectManagerResult::LoadProject(bytes)) => {
-                match Project::from_bytes(&bytes) {
-                    Ok(project) => {
-                        on_load_project.call(project);
-                    }
-                    Err(e) => {
-                        leptos::logging::error!("Failed to deserialize loaded project: {}", e);
-                    }
-                }
-            }
-            Ok(ProjectManagerResult::CreateProject(bytes)) => {
-                match Project::from_bytes(&bytes) {
-                    Ok(project) => {
-                        on_load_project.call(project);
-                    }
-                    Err(e) => {
-                        leptos::logging::error!("Failed to deserialize new project: {}", e);
-                    }
-                }
-            }
-            Ok(ProjectManagerResult::SavedAs) => {}
+            Ok(ProjectManagerResult::Opened) => {}
             Err(e) => {
                 leptos::logging::error!("Failed to parse ProjectManagerResult: {}", e);
             }
         }
         on_close_for_result();
     });
-
     view! {
         <NativeWindow
             is_open=is_open

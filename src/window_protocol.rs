@@ -4,7 +4,7 @@
 
 use crate::import::csv::CsvImportConfig;
 use crate::import::nimby::{NimbyImportConfig, NimbyImportData};
-use crate::models::{Platform, ProjectSettings, RailwayGraph, Track, TrackHandedness};
+use crate::models::{Platform, RailwayGraph, Track, TrackHandedness};
 use railgraph_core::ops::ObjectId;
 use serde::{Deserialize, Serialize};
 
@@ -62,18 +62,6 @@ pub enum EditStationResult {
 pub struct LineEditorInit {
     pub initial_tab: Option<String>,
     pub line_id: uuid::Uuid,
-}
-
-// --- Settings ---
-
-#[derive(Serialize, Deserialize)]
-pub struct SettingsInit {
-    pub settings: ProjectSettings,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct SettingsResult {
-    pub settings: ProjectSettings,
 }
 
 // --- CSV Column Mapper ---
@@ -184,10 +172,9 @@ pub struct ProjectManagerInit {
     pub current_project_id: String,
 }
 
+/// The Project Manager runs project ops itself; it reports only that it
+/// opened a project (load, new, Save As), so the parent closes it.
 #[derive(Serialize, Deserialize)]
 pub enum ProjectManagerResult {
-    LoadProject(Vec<u8>),
-    CreateProject(Vec<u8>),
-    /// The backend saved the project under a new name and switched to it.
-    SavedAs,
+    Opened,
 }

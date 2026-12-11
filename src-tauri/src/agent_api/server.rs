@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::auth;
 use super::read_tools::AgentServer;
+use crate::file_access::SharedRoots;
 use crate::project_state::ProjectState;
 
 /// Path of the MCP endpoint.
@@ -29,7 +30,12 @@ impl ServerHandle {
 /// Build the HTTP router: the MCP service behind the bearer-token check.
 /// Stateless JSON responses; browser `Origin` headers are rejected and only
 /// loopback `Host` headers are accepted.
-fn router(state: Arc<ProjectState>, token: &str, cancel: &CancellationToken) -> axum::Router {
+fn router(
+    state: Arc<ProjectState>,
+    roots: SharedRoots,
+    token: &str,
+    cancel: &CancellationToken,
+) -> axum::Router {
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
@@ -37,7 +43,7 @@ fn router(state: Arc<ProjectState>, token: &str, cancel: &CancellationToken) -> 
         .with_cancellation_token(cancel.child_token())
         .enforce_origin_validation();
     let service: StreamableHttpService<AgentServer, LocalSessionManager> = StreamableHttpService::new(
-        move || Ok(AgentServer::new(Arc::clone(&state))),
+        move || Ok(AgentServer::new(Arc::clone(&state), roots.clone())),
         Arc::new(LocalSessionManager::default()),
         config,
     );
@@ -48,10 +54,16 @@ fn router(state: Arc<ProjectState>, token: &str, cancel: &CancellationToken) -> 
 }
 
 /// Bind `127.0.0.1:port` (0 picks a free port) and serve until stopped.
+/// File tools may use only the folders in `roots`.
 ///
 /// # Errors
 /// When the port cannot be bound.
-pub async fn start(state: Arc<ProjectState>, port: u16, token: &str) -> Result<ServerHandle, String> {
+pub async fn start(
+    state: Arc<ProjectState>,
+    roots: SharedRoots,
+    port: u16,
+    token: &str,
+) -> Result<ServerHandle, String> {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .await
         .map_err(|e| format!("Could not listen on 127.0.0.1:{port}: {e}"))?;
@@ -59,7 +71,7 @@ pub async fn start(state: Arc<ProjectState>, port: u16, token: &str) -> Result<S
         .local_addr()
         .map_err(|e| format!("Could not read the bound address: {e}"))?;
     let cancel = CancellationToken::new();
-    let app = router(state, token, &cancel);
+    let app = router(state, roots, token, &cancel);
     let shutdown = cancel.clone();
     tauri::async_runtime::spawn(async move {
         let result = axum::serve(listener, app)

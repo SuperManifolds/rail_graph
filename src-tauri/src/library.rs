@@ -1,0 +1,376 @@
+//! Saved projects on disk: `<app data>/projects/<id>.rgproject`, the trash
+//! at `<app data>/trash/<id>.<unix seconds>.rgproject`, and the current
+//! project id in `<app data>/config.json`.
+
+use std::path::{Path, PathBuf};
+
+use railgraph_core::models::{Project, ProjectMetadata};
+use serde::{Deserialize, Serialize};
+
+/// Days a deleted project stays in the trash before it is purged.
+pub const TRASH_RETENTION_DAYS: u64 = 30;
+const SECONDS_PER_DAY: u64 = 86_400;
+const PROJECT_EXTENSION: &str = "rgproject";
+const PROJECTS_DIR: &str = "projects";
+const TRASH_DIR: &str = "trash";
+const CONFIG_FILE: &str = "config.json";
+
+#[derive(Serialize, Deserialize, Default)]
+struct AppConfig {
+    current_project_id: Option<String>,
+}
+
+/// A project in the trash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrashEntry {
+    /// The trash file name, which `RestoreFromTrash` takes.
+    pub entry: String,
+    pub id: String,
+    pub name: String,
+    /// When it was deleted, RFC 3339.
+    pub deleted_at: String,
+}
+
+/// Seconds since the Unix epoch.
+#[must_use]
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+fn trash_file_name(id: uuid::Uuid, deleted_unix: u64) -> String {
+    format!("{id}.{deleted_unix}.{PROJECT_EXTENSION}")
+}
+
+/// The project id and deletion time in a trash file name.
+fn parse_trash_file_name(name: &str) -> Option<(uuid::Uuid, u64)> {
+    let stem = name.strip_suffix(PROJECT_EXTENSION)?.strip_suffix('.')?;
+    let (id, deleted) = stem.rsplit_once('.')?;
+    Some((uuid::Uuid::parse_str(id).ok()?, deleted.parse().ok()?))
+}
+
+fn rfc3339(unix: u64) -> String {
+    i64::try_from(unix)
+        .ok()
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+        .map(|time| time.to_rfc3339())
+        .unwrap_or_default()
+}
+
+fn parse_project_id(id: &str) -> Result<uuid::Uuid, String> {
+    uuid::Uuid::parse_str(id).map_err(|_| format!("Invalid project id: {id}"))
+}
+
+fn read_project(path: &Path) -> Result<Project, String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    Project::from_bytes(&bytes)
+}
+
+fn file_names(dir: &Path) -> Result<Vec<String>, String> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("Failed to read {}: {e}", dir.display()))?;
+    Ok(entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+        .collect())
+}
+
+/// The project files under one app data directory.
+pub struct ProjectLibrary {
+    projects: PathBuf,
+    trash: PathBuf,
+    config: PathBuf,
+}
+
+impl ProjectLibrary {
+    /// The library under `data_dir`, creating its folders.
+    ///
+    /// # Errors
+    /// When the folders cannot be created.
+    pub fn open(data_dir: &Path) -> Result<Self, String> {
+        let library = Self {
+            projects: data_dir.join(PROJECTS_DIR),
+            trash: data_dir.join(TRASH_DIR),
+            config: data_dir.join(CONFIG_FILE),
+        };
+        for dir in [&library.projects, &library.trash] {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+        }
+        Ok(library)
+    }
+
+    pub fn projects_dir(&self) -> &Path {
+        &self.projects
+    }
+
+    /// Path of a saved project. The id must be a UUID, so it cannot leave
+    /// the projects directory.
+    ///
+    /// # Errors
+    /// When `id` is not a UUID.
+    pub fn project_path(&self, id: &str) -> Result<PathBuf, String> {
+        let id = parse_project_id(id)?;
+        Ok(self.projects.join(format!("{id}.{PROJECT_EXTENSION}")))
+    }
+
+    /// Metadata of every saved project that loads.
+    ///
+    /// # Errors
+    /// When the projects directory cannot be read.
+    pub fn list(&self) -> Result<Vec<ProjectMetadata>, String> {
+        Ok(file_names(&self.projects)?
+            .into_iter()
+            .filter_map(|name| {
+                let id = name.strip_suffix(PROJECT_EXTENSION)?.strip_suffix('.')?;
+                parse_project_id(id).ok()?;
+                Self::metadata(&self.projects.join(&name), id)
+            })
+            .collect())
+    }
+
+    fn metadata(path: &Path, id: &str) -> Option<ProjectMetadata> {
+        let project = read_project(path).ok()?;
+        let updated_at = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .map(|time| chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339())
+            .unwrap_or_default();
+        Some(ProjectMetadata {
+            id: id.to_string(),
+            name: project.metadata.name,
+            created_at: updated_at.clone(),
+            updated_at,
+        })
+    }
+
+    /// # Errors
+    /// When the id is invalid or the file is missing or unreadable.
+    pub fn read(&self, id: &str) -> Result<Project, String> {
+        read_project(&self.project_path(id)?)
+    }
+
+    /// The saved bytes of a project.
+    ///
+    /// # Errors
+    /// When the id is invalid or the file is missing.
+    pub fn read_bytes(&self, id: &str) -> Result<Vec<u8>, String> {
+        let path = self.project_path(id)?;
+        std::fs::read(&path).map_err(|e| format!("Failed to read project {id}: {e}"))
+    }
+
+    /// # Errors
+    /// When the project cannot be serialized or written.
+    pub fn write(&self, project: &Project) -> Result<(), String> {
+        let bytes = project.serialize_to_bytes()?;
+        std::fs::write(self.project_path(&project.metadata.id)?, bytes)
+            .map_err(|e| format!("Failed to write project: {e}"))
+    }
+
+    pub fn current_id(&self) -> Option<String> {
+        std::fs::read_to_string(&self.config)
+            .ok()
+            .and_then(|text| serde_json::from_str::<AppConfig>(&text).ok())
+            .and_then(|config| config.current_project_id)
+    }
+
+    /// # Errors
+    /// When the config file cannot be written.
+    pub fn set_current_id(&self, id: &str) -> Result<(), String> {
+        let config = AppConfig {
+            current_project_id: Some(id.to_string()),
+        };
+        let json = serde_json::to_string_pretty(&config)
+            .map_err(|e| format!("Failed to serialize config: {e}"))?;
+        std::fs::write(&self.config, json).map_err(|e| format!("Failed to write config: {e}"))
+    }
+
+    /// Move a saved project to the trash at time `now` (Unix seconds).
+    ///
+    /// # Errors
+    /// When the project does not exist or cannot be moved.
+    pub fn trash(&self, id: &str, now: u64) -> Result<TrashEntry, String> {
+        let uuid = parse_project_id(id)?;
+        let source = self.project_path(id)?;
+        let name = read_project(&source)?.metadata.name;
+        let entry = trash_file_name(uuid, now);
+        std::fs::rename(&source, self.trash.join(&entry))
+            .map_err(|e| format!("Failed to move project {id} to the trash: {e}"))?;
+        Ok(TrashEntry {
+            entry,
+            id: uuid.to_string(),
+            name,
+            deleted_at: rfc3339(now),
+        })
+    }
+
+    /// Trashed projects, newest first.
+    ///
+    /// # Errors
+    /// When the trash directory cannot be read.
+    pub fn list_trash(&self) -> Result<Vec<TrashEntry>, String> {
+        let mut entries: Vec<(u64, TrashEntry)> = file_names(&self.trash)?
+            .into_iter()
+            .filter_map(|entry| {
+                let (id, deleted) = parse_trash_file_name(&entry)?;
+                let name = read_project(&self.trash.join(&entry)).ok()?.metadata.name;
+                let item = TrashEntry {
+                    id: id.to_string(),
+                    name,
+                    deleted_at: rfc3339(deleted),
+                    entry,
+                };
+                Some((deleted, item))
+            })
+            .collect();
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+        Ok(entries.into_iter().map(|(_, entry)| entry).collect())
+    }
+
+    /// Move a trashed project back. Returns its id.
+    ///
+    /// # Errors
+    /// When the entry is not a trash file name, is missing, or a saved
+    /// project already has its id.
+    pub fn restore(&self, entry: &str) -> Result<String, String> {
+        let (id, _) =
+            parse_trash_file_name(entry).ok_or_else(|| format!("Not a trash entry: {entry}"))?;
+        let source = self.trash.join(entry);
+        if !source.is_file() {
+            return Err(format!("Trash entry {entry} not found"));
+        }
+        let target = self.project_path(&id.to_string())?;
+        if target.exists() {
+            return Err(format!("A saved project already has id {id}"));
+        }
+        std::fs::rename(&source, &target).map_err(|e| format!("Failed to restore {entry}: {e}"))?;
+        Ok(id.to_string())
+    }
+
+    /// Delete trash entries older than `TRASH_RETENTION_DAYS` at time `now`
+    /// (Unix seconds). Returns how many were deleted.
+    ///
+    /// # Errors
+    /// When the trash directory cannot be read.
+    pub fn purge_trash(&self, now: u64) -> Result<usize, String> {
+        let cutoff = now.saturating_sub(TRASH_RETENTION_DAYS * SECONDS_PER_DAY);
+        let mut purged = 0;
+        for entry in file_names(&self.trash)? {
+            let Some((_, deleted)) = parse_trash_file_name(&entry) else {
+                continue;
+            };
+            if deleted >= cutoff {
+                continue;
+            }
+            match std::fs::remove_file(self.trash.join(&entry)) {
+                Ok(()) => purged += 1,
+                Err(e) => log::warn!("Could not purge trash entry {entry}: {e}"),
+            }
+        }
+        Ok(purged)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A library in a fresh temporary directory, removed on drop.
+    pub(crate) struct TempLibrary {
+        pub dir: PathBuf,
+        pub library: ProjectLibrary,
+    }
+
+    impl TempLibrary {
+        pub(crate) fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("railgraph-library-{}", uuid::Uuid::new_v4()));
+            let library = ProjectLibrary::open(&dir).expect("library");
+            Self { dir, library }
+        }
+    }
+
+    impl Drop for TempLibrary {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    fn saved(library: &ProjectLibrary, name: &str) -> Project {
+        let project = Project::new_with_name(name.to_string());
+        library.write(&project).expect("write");
+        project
+    }
+
+    #[test]
+    fn delete_moves_to_the_trash_and_restore_brings_it_back() {
+        let temp = TempLibrary::new();
+        let library = &temp.library;
+        let project = saved(library, "Vestlandet");
+        let id = project.metadata.id.clone();
+        let entry = library.trash(&id, 1_765_000_000).expect("trash");
+        assert_eq!(entry.entry, format!("{id}.1765000000.rgproject"));
+        assert!(library.list().expect("list").is_empty());
+        assert_eq!(library.list_trash().expect("trash"), vec![entry.clone()]);
+        assert_eq!(entry.name, "Vestlandet");
+
+        assert_eq!(library.restore(&entry.entry).expect("restore"), id);
+        assert_eq!(library.list().expect("list")[0].name, "Vestlandet");
+        assert!(library.list_trash().expect("trash").is_empty());
+        assert!(library.restore(&entry.entry).is_err(), "already restored");
+    }
+
+    #[test]
+    fn restore_refuses_bad_entries_and_existing_ids() {
+        let temp = TempLibrary::new();
+        let library = &temp.library;
+        let project = saved(library, "Bybanen");
+        let id = project.metadata.id.clone();
+        let entry = library.trash(&id, 100).expect("trash");
+        library.write(&project).expect("saved again");
+        assert!(library.restore(&entry.entry).is_err());
+        assert!(library.restore("../config.json").is_err());
+        assert!(library.restore(&format!("{id}.x.rgproject")).is_err());
+        assert!(library.trash("../escape", 1).is_err());
+    }
+
+    #[test]
+    fn purge_removes_entries_older_than_thirty_days() {
+        let temp = TempLibrary::new();
+        let library = &temp.library;
+        let now = 1_765_000_000;
+        let day = SECONDS_PER_DAY;
+        let old = saved(library, "Old");
+        let edge = saved(library, "Edge");
+        let recent = saved(library, "Recent");
+        library
+            .trash(&old.metadata.id, now - 31 * day)
+            .expect("old");
+        library
+            .trash(&edge.metadata.id, now - TRASH_RETENTION_DAYS * day)
+            .expect("edge");
+        library
+            .trash(&recent.metadata.id, now - day)
+            .expect("recent");
+        assert_eq!(library.purge_trash(now).expect("purge"), 1);
+        let names: Vec<String> = library
+            .list_trash()
+            .expect("trash")
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(names, vec!["Recent".to_string(), "Edge".to_string()]);
+    }
+
+    #[test]
+    fn the_current_project_id_round_trips() {
+        let temp = TempLibrary::new();
+        assert_eq!(temp.library.current_id(), None);
+        temp.library.set_current_id("abc").expect("set");
+        assert_eq!(temp.library.current_id().as_deref(), Some("abc"));
+    }
+}

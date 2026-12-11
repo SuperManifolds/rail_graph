@@ -132,8 +132,7 @@ pub fn EditStationChild(init: EditStationInit, session: String) -> impl IntoView
     let station_idx_raw = init.station_idx;
     let station_node_idx = NodeIndex::new(station_idx_raw);
     let node = init.node;
-    let window_label = crate::tauri_bridge::get_current_window_label().unwrap_or_default();
-    let project = crate::state_sync::mirror(&window_label);
+    let project = crate::state_sync::mirror();
     let backend = backend_station(project, station_node_idx, node);
     let form = StationForm::new(&init, backend);
     let (editing_station, _) = create_signal(Some(station_node_idx));

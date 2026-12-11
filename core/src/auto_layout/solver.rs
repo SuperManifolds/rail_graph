@@ -17,14 +17,14 @@ use super::types::{LayoutConfig, LayoutState};
 #[cfg(feature = "solver")]
 const MIP_MIN_EDGE_LENGTH: f64 = 4.0;
 
-/// Main entry point: compute layout and apply to graph
+/// Main entry point: compute layout and apply to graph. Fresh imports with
+/// coordinates use the MIP solver when it is built (feature `solver`).
 pub fn compute_and_apply_layout(
     graph: &mut RailwayGraph,
     height: f64,
     settings: &ProjectSettings,
     geo_hints: Option<&GeographicHints>,
     pinned_nodes: &HashSet<NodeIndex>,
-    _edge_weights: Option<&HashMap<EdgeIndex, usize>>,
 ) {
     if graph.graph.node_count() <= 1 {
         return;
@@ -48,7 +48,35 @@ pub fn compute_and_apply_layout(
         }
     }
 
-    // Fallback: BFS-based layout
+    apply_bfs_layout(graph, height, settings, geo_hints, scenario);
+}
+
+/// Like [`compute_and_apply_layout`], always with the BFS layout: the NIMBY
+/// importer's spine layout, which stays fast on large networks whether or
+/// not the MIP solver is built.
+pub fn compute_and_apply_bfs_layout(
+    graph: &mut RailwayGraph,
+    height: f64,
+    settings: &ProjectSettings,
+    geo_hints: Option<&GeographicHints>,
+    pinned_nodes: &HashSet<NodeIndex>,
+    _edge_weights: Option<&HashMap<EdgeIndex, usize>>,
+) {
+    if graph.graph.node_count() <= 1 {
+        return;
+    }
+    let scenario = detect_scenario(graph, geo_hints, pinned_nodes);
+    apply_bfs_layout(graph, height, settings, geo_hints, scenario);
+}
+
+/// Place nodes breadth-first from the scenario's starting positions.
+fn apply_bfs_layout(
+    graph: &mut RailwayGraph,
+    height: f64,
+    settings: &ProjectSettings,
+    geo_hints: Option<&GeographicHints>,
+    scenario: super::types::LayoutScenario,
+) {
     #[allow(clippy::cast_precision_loss)]
     let node_count_f = graph.graph.node_count() as f64;
     let spacing = (settings.default_node_distance_grid_squares * GRID_SIZE)

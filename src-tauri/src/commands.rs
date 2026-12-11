@@ -1,179 +1,130 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 
-use railgraph_core::auto_layout;
-use railgraph_core::models::{Project, ProjectMetadata};
-use railgraph_core::ops::{Op, ProjectField, Source};
-use tauri::ipc::{InvokeBody, Request, Response};
-use tauri::Manager;
+use railgraph_core::import::csv::{analyze_csv, CsvImportConfig};
+use railgraph_core::import::nimby::{parse_nimby_json, NimbyImportData};
+use railgraph_core::models::ProjectMetadata;
+use railgraph_core::ops::{FileSource, Op, Source};
+use tauri::ipc::Response;
+use tauri_plugin_dialog::DialogExt;
 
 use crate::conflicts::{self, ConflictInput};
+use crate::file_access::FileAccess;
+use crate::library::TrashEntry;
 use crate::project_state::CommitResult;
 
-/// Get the projects directory, creating it if needed.
-fn projects_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Failed to get app data dir: {e}"))?;
-    let dir = data_dir.join("projects");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("Failed to create projects dir: {e}"))?;
-    Ok(dir)
-}
-
-/// Path of a project file. The id must be a UUID, so it cannot leave the
-/// projects directory.
-fn project_path(app: &tauri::AppHandle, id: &str) -> Result<PathBuf, String> {
-    let id = uuid::Uuid::parse_str(id).map_err(|_| format!("Invalid project id: {id}"))?;
-    Ok(projects_dir(app)?.join(format!("{id}.rgproject")))
-}
-
-fn config_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Failed to get app data dir: {e}"))?;
-    std::fs::create_dir_all(&data_dir)
-        .map_err(|e| format!("Failed to create data dir: {e}"))?;
-    Ok(data_dir.join("config.json"))
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Default)]
-struct AppConfig {
-    current_project_id: Option<String>,
-}
-
-fn load_config(app: &tauri::AppHandle) -> AppConfig {
-    let Ok(path) = config_path(app) else {
-        return AppConfig::default();
-    };
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-fn save_config(app: &tauri::AppHandle, config: &AppConfig) -> Result<(), String> {
-    let path = config_path(app)?;
-    let json = serde_json::to_string_pretty(config)
-        .map_err(|e| format!("Failed to serialize config: {e}"))?;
-    std::fs::write(path, json).map_err(|e| format!("Failed to write config: {e}"))
-}
-
 // --- Storage Commands ---
-
-/// Save project bytes to filesystem.
-/// Expects raw msgpack bytes in the request body with project ID in the `id` header.
-#[allow(clippy::needless_pass_by_value)]
-#[tauri::command]
-pub fn save_project(app: tauri::AppHandle, request: Request<'_>) -> Result<(), String> {
-    let InvokeBody::Raw(bytes) = request.body() else {
-        return Err("Expected raw binary body".into());
-    };
-    let id = request
-        .headers()
-        .get("id")
-        .and_then(|v| v.to_str().ok())
-        .ok_or("Missing project ID header")?;
-
-    let path = project_path(&app, id)?;
-    std::fs::write(path, bytes).map_err(|e| format!("Failed to write project: {e}"))
-}
-
-/// Load project bytes from filesystem. Returns raw msgpack bytes.
-#[allow(clippy::needless_pass_by_value)]
-#[tauri::command]
-pub fn load_project(app: tauri::AppHandle, id: String) -> Result<Response, String> {
-    let path = project_path(&app, &id)?;
-    let bytes = std::fs::read(path).map_err(|e| format!("Failed to read project: {e}"))?;
-    Ok(Response::new(bytes))
-}
-
-/// Delete a project from filesystem.
-#[allow(clippy::needless_pass_by_value)]
-#[tauri::command]
-pub fn delete_project(app: tauri::AppHandle, id: String) -> Result<(), String> {
-    let path = project_path(&app, &id)?;
-    if path.exists() {
-        std::fs::remove_file(path).map_err(|e| format!("Failed to delete project: {e}"))?;
-    }
-    Ok(())
-}
 
 /// List all saved projects.
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
-pub fn list_projects(app: tauri::AppHandle) -> Result<Vec<ProjectMetadata>, String> {
-    let dir = projects_dir(&app)?;
-    let mut projects = Vec::new();
-
-    let entries =
-        std::fs::read_dir(&dir).map_err(|e| format!("Failed to read projects dir: {e}"))?;
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "rgproject") {
-            continue;
-        }
-        let Some(metadata) = read_project_metadata(&path) else {
-            continue;
-        };
-        projects.push(metadata);
-    }
-
-    Ok(projects)
+pub fn list_projects(state: tauri::State<'_, crate::AppState>) -> Result<Vec<ProjectMetadata>, String> {
+    state.project.library().map_err(|e| e.to_string())?.list()
 }
 
-fn read_project_metadata(path: &std::path::Path) -> Option<ProjectMetadata> {
-    let bytes = std::fs::read(path).ok()?;
-    let project = Project::from_bytes(&bytes).ok()?;
-    let id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown")
-        .to_string();
-    let updated_at = std::fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .map(|t| {
-            let datetime: chrono::DateTime<chrono::Utc> = t.into();
-            datetime.to_rfc3339()
-        })
-        .unwrap_or_default();
-
-    Some(ProjectMetadata {
-        id,
-        name: project.metadata.name,
-        created_at: updated_at.clone(),
-        updated_at,
-    })
+/// Projects in the trash, newest first.
+#[allow(clippy::needless_pass_by_value)]
+#[tauri::command]
+pub fn list_trash(state: tauri::State<'_, crate::AppState>) -> Result<Vec<TrashEntry>, String> {
+    state.project.library().map_err(|e| e.to_string())?.list_trash()
 }
 
 /// Get the current project ID.
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
-pub fn get_current_project_id(app: tauri::AppHandle) -> Option<String> {
-    load_config(&app).current_project_id
+pub fn get_current_project_id(state: tauri::State<'_, crate::AppState>) -> Option<String> {
+    state.project.library().ok()?.current_id()
 }
 
 /// Set the current project ID.
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
-pub fn set_current_project_id(app: tauri::AppHandle, id: String) -> Result<(), String> {
-    let mut config = load_config(&app);
-    config.current_project_id = Some(id);
-    save_config(&app, &config)
+pub fn set_current_project_id(state: tauri::State<'_, crate::AppState>, id: String) -> Result<(), String> {
+    state.project.library().map_err(|e| e.to_string())?.set_current_id(&id)
 }
 
-// --- Helpers exposed for main.rs startup ---
+// --- Import files (the owner picks them in a dialog) ---
 
-pub fn projects_dir_internal(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    projects_dir(app)
+/// File name without its extension.
+fn file_stem(path: &str) -> Option<String> {
+    std::path::Path::new(path)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::to_string)
 }
 
-pub fn get_current_project_id_internal(app: &tauri::AppHandle) -> Option<String> {
-    load_config(app).current_project_id
+fn read_owner_text(path: &str) -> Result<String, String> {
+    let bytes = FileAccess::Owner.read(path).map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Let the owner pick a file to open. `extensions` filter the dialog;
+/// returns `None` when the dialog is cancelled.
+#[tauri::command]
+pub async fn pick_open_file(
+    app: tauri::AppHandle,
+    title: String,
+    extensions: Vec<String>,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let extensions: Vec<&str> = extensions.iter().map(String::as_str).collect();
+        let picked = app
+            .dialog()
+            .file()
+            .set_title(title)
+            .add_filter("Supported files", &extensions)
+            .blocking_pick_file();
+        picked
+            .map(|path| path.into_path().map(|path| path.to_string_lossy().into_owned()))
+            .transpose()
+            .map_err(|e| format!("Unsupported file: {e}"))
+    })
+    .await
+    .map_err(|e| format!("File picker failed: {e}"))?
+}
+
+/// Let the owner pick where to save a file; returns `None` when cancelled.
+#[tauri::command]
+pub async fn pick_save_file(
+    app: tauri::AppHandle,
+    title: String,
+    file_name: String,
+    extensions: Vec<String>,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let extensions: Vec<&str> = extensions.iter().map(String::as_str).collect();
+        let picked = app
+            .dialog()
+            .file()
+            .set_title(title)
+            .set_file_name(file_name)
+            .add_filter("Supported files", &extensions)
+            .blocking_save_file();
+        picked
+            .map(|path| path.into_path().map(|path| path.to_string_lossy().into_owned()))
+            .transpose()
+            .map_err(|e| format!("Unsupported file: {e}"))
+    })
+    .await
+    .map_err(|e| format!("File picker failed: {e}"))?
+}
+
+/// The stations, lines and schedules of a NIMBY Rails export the owner
+/// picked, for the import window.
+#[tauri::command]
+pub async fn read_nimby_file(path: String) -> Result<NimbyImportData, String> {
+    tauri::async_runtime::spawn_blocking(move || parse_nimby_json(&read_owner_text(&path)?))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+/// The suggested column mapping of a CSV file the owner picked.
+#[tauri::command]
+pub async fn analyze_csv_file(path: String) -> Result<CsvImportConfig, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        analyze_csv(&read_owner_text(&path)?, file_stem(&path)).ok_or_else(|| format!("{path} is not a CSV timetable"))
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
 }
 
 // --- Compute Commands ---
@@ -213,89 +164,7 @@ pub async fn detect_conflicts(
     Ok(Response::new(result))
 }
 
-/// Compute auto-layout positions for the graph.
-/// Expects raw msgpack bytes of `LayoutRequest`.
-/// Returns raw msgpack `HashMap<usize, (f64, f64)>` of node positions.
-#[tauri::command]
-pub async fn compute_auto_layout(request: Request<'_>) -> Result<Response, String> {
-    let InvokeBody::Raw(bytes) = request.body() else {
-        return Err("Expected raw binary body".into());
-    };
-    let bytes = bytes.clone();
-
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        #[derive(serde::Deserialize)]
-        struct LayoutRequest {
-            graph: railgraph_core::models::RailwayGraph,
-            geo_hints: Option<auto_layout::GeographicHints>,
-            settings: railgraph_core::models::ProjectSettings,
-            height: f64,
-        }
-
-        let req: LayoutRequest = rmp_serde::from_slice(&bytes)
-            .map_err(|e| format!("Failed to deserialize layout request: {e}"))?;
-
-        // The only caller is the post-import layout, which keeps stations the
-        // user has already arranged.
-        let mut graph = req.graph;
-        auto_layout::apply_layout(
-            &mut graph,
-            req.height,
-            &req.settings,
-            req.geo_hints.as_ref(),
-            auto_layout::LayoutPinning::PreservePositioned,
-        );
-
-        let positions: HashMap<usize, (f64, f64)> = graph
-            .graph
-            .node_indices()
-            .filter_map(|idx| {
-                let (x, y) = graph.graph.node_weight(idx)?.position()?;
-                Some((idx.index(), (x, y)))
-            })
-            .collect();
-
-        rmp_serde::to_vec(&positions)
-            .map_err(|e| format!("Failed to serialize positions: {e}"))
-    })
-    .await
-    .map_err(|e| format!("Task join error: {e}"))??;
-
-    Ok(Response::new(result))
-}
-
 // --- Backend-Managed Project State ---
-
-fn source_header(request: &Request<'_>) -> Source {
-    let label = request
-        .headers()
-        .get("source")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("unknown");
-    Source::parse(label)
-}
-
-/// Legacy whole-field write from a window (kind `field-write`).
-#[allow(clippy::needless_pass_by_value)]
-#[tauri::command]
-pub fn update_field(
-    state: tauri::State<'_, crate::AppState>,
-    request: Request<'_>,
-) -> Result<(), String> {
-    let InvokeBody::Raw(bytes) = request.body() else {
-        return Err("Expected raw binary body".into());
-    };
-    let field = request
-        .headers()
-        .get("field")
-        .and_then(|v| v.to_str().ok())
-        .ok_or("Missing field header")?;
-    let field = ProjectField::from_name(field).ok_or_else(|| format!("Unknown field: {field}"))?;
-    state
-        .project
-        .write_field(&source_header(&request), field, bytes)
-        .map(|_| ())
-}
 
 /// The full project state for window start-up: the current rev as 8
 /// little-endian bytes, the length of the id generations as 8 little-endian
@@ -318,65 +187,10 @@ pub fn load_project_state(state: tauri::State<'_, crate::AppState>) -> Result<Re
     Ok(Response::new(bytes))
 }
 
-/// Replace the canonical project and make it the current project.
-fn replace_and_select(
-    app: &tauri::AppHandle,
-    state: &crate::AppState,
-    source: &Source,
-    project: Project,
-) -> Result<(), String> {
-    let id = project.metadata.id.clone();
-    state.project.replace(source, project)?;
-    let mut config = load_config(app);
-    config.current_project_id = Some(id);
-    save_config(app, &config)
-}
-
-/// Replace the entire project (for project load/import).
-#[allow(clippy::needless_pass_by_value)]
-#[tauri::command]
-pub fn replace_project(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, crate::AppState>,
-    request: Request<'_>,
-) -> Result<(), String> {
-    let InvokeBody::Raw(bytes) = request.body() else {
-        return Err("Expected raw binary body".into());
-    };
-    let project = Project::from_bytes(bytes).map_err(|e| format!("Deserialize: {e}"))?;
-    replace_and_select(&app, &state, &source_header(&request), project)
-}
-
-/// Save a copy of the canonical project under a new name and id, then switch
-/// to it. Returns the new project id.
-#[allow(clippy::needless_pass_by_value)]
-#[tauri::command]
-pub fn save_project_as(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, crate::AppState>,
-    name: String,
-) -> Result<String, String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("Project name cannot be empty".to_string());
-    }
-    let mut project = state.project.read(|view| view.project.clone());
-    project.metadata.name = name.to_string();
-    project.metadata.id = uuid::Uuid::new_v4().to_string();
-    project.metadata.created_at = chrono::Utc::now().to_rfc3339();
-    project.metadata.updated_at.clone_from(&project.metadata.created_at);
-    let id = project.metadata.id.clone();
-    let bytes = project.serialize_to_bytes()?;
-    std::fs::write(project_path(&app, &id)?, bytes)
-        .map_err(|e| format!("Failed to write project: {e}"))?;
-    replace_and_select(&app, &state, &Source::parse(window.label()), project)?;
-    Ok(id)
-}
-
 /// Apply a batch of ops atomically as one undo step labelled `label`, with
 /// the calling window as the source. Heavy ops run on a clone in a blocking
-/// task, outside the project lock.
+/// task, outside the project lock. Paths in the ops come from the owner's
+/// file dialogs, so any file may be read or written.
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 pub async fn apply_ops(
@@ -387,7 +201,7 @@ pub async fn apply_ops(
 ) -> Result<CommitResult, String> {
     let source = Source::parse(window.label());
     std::sync::Arc::clone(&state.project)
-        .commit_ops(source, label, ops)
+        .commit_ops(source, label, ops, FileAccess::Owner)
         .await
         .map_err(|e| e.to_string())
 }

@@ -24,16 +24,16 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub use data::{FieldSet, ProjectData, ProjectField};
-pub use folder::FolderOp;
+pub use folder::{FolderOp, Placement};
 pub use generations::{GenerationsDelta, IdGenerations};
-pub use hooks::{run_commit_hooks, Topology};
+pub use hooks::{run_commit_hooks, HookBaseline};
 pub use id::{ObjectId, ObjectIdParseError};
-pub use import::ImportOp;
+pub use import::{ImportOp, NimbyImportOptions};
 pub use infra::{BatchStation, DistanceChange, EdgeEnd, InfraOp, RoutingRuleSpec, StationField};
 pub use layout::{LayoutOp, LayoutScope, NodePosition, LAYOUT_CANVAS_HEIGHT};
 pub use legend::LegendOp;
 pub use line::{LineField, LineOp, PlatformEnd, RouteDirection, RouteEnd};
-pub use project::ProjectOp;
+pub use project::{imported, new_project, saved_as, with_default_view, ProjectOp};
 pub use schedule::{day_names, parse_days, AutoScheduleField, ManualDepartureField, ScheduleOp};
 pub use settings::{SettingsOp, MAX_NODE_DISTANCE_GRID_SQUARES, MIN_NODE_DISTANCE_GRID_SQUARES};
 pub use view::ViewOp;
@@ -156,6 +156,9 @@ pub struct OpOutcome {
     /// Stations renamed by the op, with their new names. A rename keeps the
     /// station's id.
     pub renamed: Vec<(petgraph::stable_graph::NodeIndex, String)>,
+    /// The op laid the graph out itself, so the topology hook leaves the
+    /// positions alone.
+    pub laid_out: bool,
 }
 
 impl OpOutcome {
@@ -179,14 +182,13 @@ impl OpOutcome {
             self.coalesce_key = None;
         }
         self.renamed.extend(other.renamed);
+        self.laid_out |= other.laid_out;
     }
 }
 
 /// Why an op failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpError {
-    /// The op exists in the catalogue but has no implementation yet.
-    NotYetImplemented(String),
     /// The id names an older generation of a graph index.
     StaleId(String),
     NotFound(String),
@@ -200,7 +202,6 @@ pub enum OpError {
 impl fmt::Display for OpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotYetImplemented(op) => write!(f, "{op} is not implemented yet"),
             Self::StaleId(id) => {
                 write!(f, "{id} is stale: the object changed, read the current id")
             }
@@ -214,10 +215,22 @@ impl fmt::Display for OpError {
 
 impl std::error::Error for OpError {}
 
-/// Read-only context for ops that name graph objects: it resolves node and
-/// edge ids against the current generations.
+/// Reads the files that import ops name. The backend checks each path
+/// against what the op's source may read.
+pub trait FileSource {
+    /// The file's bytes.
+    ///
+    /// # Errors
+    /// When the path is refused or the file cannot be read.
+    fn read(&self, path: &str) -> Result<Vec<u8>, OpError>;
+}
+
+/// Read-only context for ops: it resolves node and edge ids against the
+/// current generations, and reads import files when the commit allows it.
 pub struct ApplyCtx<'a> {
     pub generations: &'a IdGenerations,
+    /// `None` where no file may be read; import ops then fail.
+    pub files: Option<&'a dyn FileSource>,
 }
 
 impl ApplyCtx<'_> {
@@ -255,9 +268,13 @@ pub fn apply(project: &mut Project, op: &Op, ctx: &ApplyCtx) -> Result<OpOutcome
         Op::Schedule(op) => schedule::apply(project, op, ctx),
         Op::Infra(op) => infra::apply(project, op, ctx),
         Op::Layout(op) => layout::apply(project, op, ctx),
-        Op::Folder(_) | Op::View(_) | Op::Project(_) | Op::Import(_) => {
-            Err(OpError::NotYetImplemented(op.path()))
-        }
+        Op::Folder(op) => folder::apply(project, op),
+        Op::View(op) => view::apply(project, op, ctx),
+        Op::Import(op) => import::apply(project, op, ctx),
+        Op::Project(_) => Err(OpError::InvalidArgument(format!(
+            "{} works on project files: send it on its own",
+            op.path()
+        ))),
     }
 }
 
@@ -279,24 +296,21 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_ops_report_their_path() {
+    fn project_ops_do_not_apply_to_a_project() {
         let mut project = Project::empty();
-        let op = Op::Folder(FolderOp::DeleteFolder {
-            folder: ObjectId::Folder(uuid::Uuid::nil()),
+        let op = Op::Project(ProjectOp::Load {
+            id: uuid::Uuid::nil().to_string(),
         });
         let generations = IdGenerations::default();
-        assert_eq!(
-            apply(
-                &mut project,
-                &op,
-                &ApplyCtx {
-                    generations: &generations
-                }
-            ),
-            Err(OpError::NotYetImplemented(
-                "FolderOp::DeleteFolder".to_string()
-            ))
+        let result = apply(
+            &mut project,
+            &op,
+            &ApplyCtx {
+                generations: &generations,
+                files: None,
+            },
         );
+        assert!(matches!(result, Err(OpError::InvalidArgument(message)) if message.contains("ProjectOp::Load")));
     }
 
     #[test]

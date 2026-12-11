@@ -38,7 +38,7 @@ impl ColumnType {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColumnMapping {
     pub column_index: usize,
     pub column_type: ColumnType,
@@ -49,7 +49,7 @@ pub struct ColumnMapping {
     pub group_index: Option<usize>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImportDefaults {
     pub default_wait_time: Duration,
     pub per_line_wait_times: HashMap<String, Duration>,
@@ -64,7 +64,7 @@ impl Default for ImportDefaults {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CsvImportConfig {
     pub columns: Vec<ColumnMapping>,
     pub has_headers: bool,

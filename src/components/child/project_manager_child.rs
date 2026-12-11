@@ -1,15 +1,18 @@
 use crate::components::confirmation_dialog::ConfirmationDialog;
 use crate::components::text_input_dialog::TextInputDialog;
-use crate::models::{Project, ProjectMetadata};
+use crate::models::ProjectMetadata;
+use crate::tauri_bridge::TrashEntry;
 use crate::{storage, storage::format_bytes, tauri_bridge};
 use crate::window_protocol::{ProjectManagerInit, ProjectManagerResult};
 use leptos::{
-    component, create_effect, create_node_ref, create_signal, view, wasm_bindgen, IntoView,
-    Signal, SignalGet, SignalSet,
+    component, create_effect, create_signal, view, IntoView, Signal, SignalGet, SignalSet,
+    WriteSignal,
 };
+use railgraph_core::ops::{Op, ProjectOp};
 use std::rc::Rc;
-use wasm_bindgen::prelude::*;
-use wasm_bindgen::JsCast;
+
+/// File type of saved projects.
+const PROJECT_EXTENSION: &str = "rgproject";
 
 fn emit_result(session: &str, result: &ProjectManagerResult) {
     let json = serde_json::to_string(result).unwrap_or_default();
@@ -19,6 +22,93 @@ fn emit_result(session: &str, result: &ProjectManagerResult) {
     });
 }
 
+/// Run a project op; on success call `on_done`, on failure show `failure`
+/// and the error.
+fn run_project_op(
+    op: ProjectOp,
+    failure: &'static str,
+    set_error: WriteSignal<Option<String>>,
+    on_done: impl FnOnce() + 'static,
+) {
+    crate::state_sync::dispatch_with(vec![Op::Project(op)], failure, move |result| match result {
+        Ok(_) => on_done(),
+        Err(e) => set_error.set(Some(format!("{failure}: {e}"))),
+    });
+}
+
+/// Ask where to save the project, then write it there.
+async fn export_project(id: String, name: String, set_error: WriteSignal<Option<String>>) {
+    let file_name = storage::create_export_filename(&name);
+    let path = match tauri_bridge::pick_save_file("Export project", &file_name, &[PROJECT_EXTENSION]).await {
+        Ok(Some(path)) => path,
+        Ok(None) => return,
+        Err(e) => {
+            set_error.set(Some(format!("Failed to export project: {e}")));
+            return;
+        }
+    };
+    run_project_op(ProjectOp::ExportProjectFile { id, path }, "Failed to export project", set_error, || {});
+}
+
+/// Ask for a `.rgproject` file and add it to the saved projects.
+async fn import_project(set_error: WriteSignal<Option<String>>, on_done: impl FnOnce() + 'static) {
+    let path = match tauri_bridge::pick_open_file("Import project", &[PROJECT_EXTENSION]).await {
+        Ok(Some(path)) => path,
+        Ok(None) => return,
+        Err(e) => {
+            set_error.set(Some(format!("Failed to import project: {e}")));
+            return;
+        }
+    };
+    run_project_op(ProjectOp::ImportProjectFile { path }, "Failed to import project", set_error, on_done);
+}
+
+/// Deleted projects with a Restore button each.
+#[component]
+fn TrashList(
+    trash: Signal<Vec<TrashEntry>>,
+    on_restore: impl Fn(String) + Copy + 'static,
+) -> impl IntoView {
+    view! {
+        <section class="project-list">
+            <header class="project-list-header">
+                <div class="project-list-col-name">"Trash"</div>
+                <div class="project-list-col-date">"Deleted"</div>
+                <div class="project-list-col-actions">"Actions"</div>
+            </header>
+            {move || {
+                let entries = trash.get();
+                if entries.is_empty() {
+                    return view! {
+                        <div class="project-list-empty">"The trash is empty. Deleted projects stay here for 30 days."</div>
+                    }.into_view();
+                }
+                entries.into_iter().map(|entry| {
+                    let date = crate::time_ext::format_rfc3339_local(&entry.deleted_at);
+                    let restore_entry = entry.entry.clone();
+                    view! {
+                        <div class="project-list-row">
+                            <div class="project-list-col-name">
+                                <span class="project-name">{entry.name}</span>
+                            </div>
+                            <div class="project-list-col-date">{date}</div>
+                            <div class="project-list-col-actions">
+                                <button
+                                    class="action-button"
+                                    on:click=move |_| on_restore(restore_entry.clone())
+                                    title="Restore project"
+                                >
+                                    <i class="fa-solid fa-trash-arrow-up"></i>
+                                </button>
+                            </div>
+                        </div>
+                    }
+                }).collect::<Vec<_>>().into_view()
+            }}
+        </section>
+    }
+}
+
 #[component]
 #[allow(clippy::too_many_lines)]
 #[must_use]
@@ -26,6 +116,7 @@ pub fn ProjectManagerChild(init: ProjectManagerInit, session: String) -> impl In
     let current_project_id = init.current_project_id;
 
     let (projects, set_projects) = create_signal(Vec::<ProjectMetadata>::new());
+    let (trash, set_trash) = create_signal(Vec::<TrashEntry>::new());
     let (error_message, set_error_message) = create_signal(None::<String>);
     let (storage_warning, set_storage_warning) = create_signal(None::<String>);
     let (storage_quota, set_storage_quota) = create_signal(None::<(u64, u64)>);
@@ -43,15 +134,16 @@ pub fn ProjectManagerChild(init: ProjectManagerInit, session: String) -> impl In
     let (show_new_project_dialog, set_show_new_project_dialog) = create_signal(false);
     let (new_project_name, set_new_project_name) = create_signal(String::new());
 
-    // Import file input
-    let import_file_input_ref = create_node_ref::<leptos::html::Input>();
-
-    // Load projects
+    // Load the saved projects and the trash
     let load_projects = move || {
         leptos::spawn_local(async move {
             match tauri_bridge::list_projects().await {
                 Ok(loaded) => set_projects.set(loaded),
                 Err(e) => set_error_message.set(Some(format!("Failed to load projects: {e}"))),
+            }
+            match tauri_bridge::list_trash().await {
+                Ok(entries) => set_trash.set(entries),
+                Err(e) => set_error_message.set(Some(format!("Failed to load the trash: {e}"))),
             }
         });
     };
@@ -66,97 +158,34 @@ pub fn ProjectManagerChild(init: ProjectManagerInit, session: String) -> impl In
         true
     });
 
+    // Opening a project closes the Project Manager.
+    let session_for_open = session.clone();
+    let opened = move || emit_result(&session_for_open, &ProjectManagerResult::Opened);
+
     // Load project action
-    let session_for_load = session.clone();
+    let open_for_load = opened.clone();
     let load_project_action = Rc::new(move |project_id: String| {
-        let session = session_for_load.clone();
-        leptos::spawn_local(async move {
-            match tauri_bridge::load_project(&project_id).await {
-                Ok(bytes) => {
-                    emit_result(&session, &ProjectManagerResult::LoadProject(bytes));
-                }
-                Err(e) => set_error_message.set(Some(format!("Failed to load project: {e}"))),
-            }
-        });
+        let open = open_for_load.clone();
+        run_project_op(ProjectOp::Load { id: project_id }, "Failed to load project", set_error_message, open);
     });
 
     // Duplicate project action
-    let duplicate_project_action = move |project_id: String| {
-        leptos::spawn_local(async move {
-            match tauri_bridge::load_project(&project_id)
-                .await
-                .and_then(|bytes| Project::from_bytes(&bytes))
-            {
-                Ok(project) => {
-                    let new_name = format!("{} (Copy)", project.metadata.name);
-                    let duplicated = project.duplicate_with_name(new_name);
-                    match duplicated
-                        .serialize_to_bytes()
-                        .map(|bytes| (bytes, duplicated.metadata.id.clone()))
-                    {
-                        Ok((bytes, id)) => match tauri_bridge::save_project(&bytes, &id).await {
-                            Ok(()) => load_projects(),
-                            Err(e) => {
-                                set_error_message
-                                    .set(Some(format!("Failed to duplicate project: {e}")));
-                            }
-                        },
-                        Err(e) => {
-                            set_error_message
-                                .set(Some(format!("Failed to serialize project: {e}")));
-                        }
-                    }
-                }
-                Err(e) => {
-                    set_error_message
-                        .set(Some(format!("Failed to load project for duplication: {e}")));
-                }
-            }
-        });
+    let duplicate_project_action = move |project_id: String, project_name: String| {
+        let op = ProjectOp::Duplicate { id: project_id, name: format!("{project_name} (Copy)") };
+        run_project_op(op, "Failed to duplicate project", set_error_message, load_projects);
     };
 
     // Export project action
     let export_project_action = move |project_id: String, project_name: String| {
-        leptos::spawn_local(async move {
-            let project = match tauri_bridge::load_project(&project_id)
-                .await
-                .and_then(|bytes| Project::from_bytes(&bytes))
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    set_error_message.set(Some(format!("Failed to load project for export: {e}")));
-                    return;
-                }
-            };
-
-            let bytes = match storage::serialize_project_to_bytes(&project) {
-                Ok(b) => b,
-                Err(e) => {
-                    set_error_message.set(Some(e));
-                    return;
-                }
-            };
-
-            let filename = storage::create_export_filename(&project_name);
-            if let Err(e) = storage::trigger_download(&bytes, &filename) {
-                set_error_message.set(Some(e));
-            }
-        });
+        leptos::spawn_local(export_project(project_id, project_name, set_error_message));
     };
 
-    // Confirm delete
+    // Confirm delete: the project moves to the trash
     let confirm_delete = Rc::new(move || {
         if let Some(id) = delete_target_id.get() {
-            leptos::spawn_local(async move {
-                match tauri_bridge::delete_project(&id).await {
-                    Ok(()) => {
-                        set_show_delete_confirm.set(false);
-                        load_projects();
-                    }
-                    Err(e) => {
-                        set_error_message.set(Some(format!("Failed to delete project: {e}")));
-                    }
-                }
+            run_project_op(ProjectOp::DeleteProject { id }, "Failed to delete project", set_error_message, move || {
+                set_show_delete_confirm.set(false);
+                load_projects();
             });
         }
     });
@@ -166,27 +195,19 @@ pub fn ProjectManagerChild(init: ProjectManagerInit, session: String) -> impl In
         set_delete_target_id.set(None);
     });
 
+    let restore_action = move |entry: String| {
+        run_project_op(ProjectOp::RestoreFromTrash { entry }, "Failed to restore project", set_error_message, load_projects);
+    };
+
     // New project
-    let session_for_new = session.clone();
+    let open_for_new = opened.clone();
     let handle_new_project = Rc::new(move || {
         let name = new_project_name.get().trim().to_string();
         if name.is_empty() {
             set_error_message.set(Some("Project name cannot be empty".to_string()));
             return;
         }
-
-        let project = Project::new_with_name(name);
-        match project.serialize_to_bytes() {
-            Ok(bytes) => {
-                emit_result(
-                    &session_for_new,
-                    &ProjectManagerResult::CreateProject(bytes),
-                );
-            }
-            Err(e) => {
-                set_error_message.set(Some(format!("Failed to serialize new project: {e}")));
-            }
-        }
+        run_project_op(ProjectOp::New { name }, "Failed to create project", set_error_message, open_for_new.clone());
         set_show_new_project_dialog.set(false);
         set_new_project_name.set(String::new());
     });
@@ -197,20 +218,14 @@ pub fn ProjectManagerChild(init: ProjectManagerInit, session: String) -> impl In
     });
 
     // Save As: the backend copies its project under the new name and switches to it
-    let session_for_save_as = session.clone();
+    let open_for_save_as = opened;
     let handle_save_as = Rc::new(move || {
         let name = save_as_name.get().trim().to_string();
         if name.is_empty() {
             set_error_message.set(Some("Project name cannot be empty".to_string()));
             return;
         }
-        let session = session_for_save_as.clone();
-        leptos::spawn_local(async move {
-            match tauri_bridge::save_project_as(&name).await {
-                Ok(_) => emit_result(&session, &ProjectManagerResult::SavedAs),
-                Err(e) => set_error_message.set(Some(format!("Failed to save project: {e}"))),
-            }
-        });
+        run_project_op(ProjectOp::SaveAs { name }, "Failed to save project", set_error_message, open_for_save_as.clone());
         set_show_save_as_dialog.set(false);
         set_save_as_name.set(String::new());
     });
@@ -219,92 +234,6 @@ pub fn ProjectManagerChild(init: ProjectManagerInit, session: String) -> impl In
         set_show_save_as_dialog.set(false);
         set_save_as_name.set(String::new());
     });
-
-    // Process imported project file
-    let process_import = move |bytes: Vec<u8>, filename: Option<String>| {
-        let project = match storage::deserialize_project_from_bytes(&bytes) {
-            Ok(p) => p,
-            Err(e) => {
-                set_error_message.set(Some(e));
-                return;
-            }
-        };
-
-        let project = storage::regenerate_project_ids(project, filename);
-
-        let save_bytes = match project.serialize_to_bytes() {
-            Ok(b) => b,
-            Err(e) => {
-                set_error_message.set(Some(format!(
-                    "Failed to serialize imported project: {e}"
-                )));
-                return;
-            }
-        };
-        let project_id = project.metadata.id.clone();
-
-        leptos::spawn_local(async move {
-            if let Err(e) = tauri_bridge::save_project(&save_bytes, &project_id).await {
-                set_error_message.set(Some(format!("Failed to save imported project: {e}")));
-                return;
-            }
-
-            load_projects();
-            if let Some(input) = import_file_input_ref.get() {
-                input.set_value("");
-            }
-        });
-    };
-
-    // Import project
-    let handle_import_file = move |_| {
-        let Some(input_elem) = import_file_input_ref.get() else {
-            return;
-        };
-        let input: &web_sys::HtmlInputElement = &input_elem;
-        let Some(files) = input.files() else {
-            return;
-        };
-        let Some(file) = files.get(0) else {
-            return;
-        };
-
-        let filename_without_ext = std::path::Path::new(&file.name())
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(String::from);
-
-        leptos::spawn_local(async move {
-            let Ok(reader) = web_sys::FileReader::new() else {
-                set_error_message.set(Some("Failed to create FileReader".to_string()));
-                return;
-            };
-            let reader_clone = reader.clone();
-            let filename_clone = filename_without_ext.clone();
-
-            let onload = Closure::wrap(Box::new(move |_: web_sys::Event| {
-                let Ok(result) = reader_clone.result() else {
-                    set_error_message.set(Some("Failed to read file".to_string()));
-                    return;
-                };
-
-                let Ok(array_buffer) = result.dyn_into::<js_sys::ArrayBuffer>() else {
-                    set_error_message.set(Some("Invalid file format".to_string()));
-                    return;
-                };
-
-                let uint8_array = js_sys::Uint8Array::new(&array_buffer);
-                let bytes = uint8_array.to_vec();
-
-                process_import(bytes, filename_clone.clone());
-            }) as Box<dyn FnMut(_)>);
-
-            reader.set_onload(Some(onload.as_ref().unchecked_ref()));
-            onload.forget();
-
-            let _ = reader.read_as_array_buffer(&file);
-        });
-    };
 
     let current_project_id_for_rows = current_project_id.clone();
     let load_project_for_rows = load_project_action.clone();
@@ -347,13 +276,6 @@ pub fn ProjectManagerChild(init: ProjectManagerInit, session: String) -> impl In
                     <i class="fa-solid fa-file"></i>
                     " New Project"
                 </button>
-                <input
-                    type="file"
-                    accept=".rgproject"
-                    node_ref=import_file_input_ref
-                    on:change=handle_import_file
-                    style="display: none;"
-                />
                 <button
                     on:click=move |_| set_show_save_as_dialog.set(true)
                 >
@@ -361,11 +283,7 @@ pub fn ProjectManagerChild(init: ProjectManagerInit, session: String) -> impl In
                     " Save As"
                 </button>
                 <button
-                    on:click=move |_| {
-                        if let Some(input) = import_file_input_ref.get() {
-                            input.click();
-                        }
-                    }
+                    on:click=move |_| leptos::spawn_local(import_project(set_error_message, load_projects))
                 >
                     <i class="fa-solid fa-upload"></i>
                     " Import Project"
@@ -405,6 +323,7 @@ pub fn ProjectManagerChild(init: ProjectManagerInit, session: String) -> impl In
                             let project_id_for_load = Rc::clone(&project_id);
                             let load_action_for_row = load_action.clone();
                             let project_id_for_dup = Rc::clone(&project_id);
+                            let project_name_for_dup = Rc::clone(&project_name);
                             let project_id_for_export = Rc::clone(&project_id);
                             let project_name_for_export = Rc::clone(&project_name);
                             let project_id_for_delete = Rc::clone(&project_id);
@@ -432,7 +351,10 @@ pub fn ProjectManagerChild(init: ProjectManagerInit, session: String) -> impl In
                                         <button
                                             class="action-button"
                                             on:click=move |_| {
-                                                duplicate_project_action((*project_id_for_dup).clone());
+                                                duplicate_project_action(
+                                                    (*project_id_for_dup).clone(),
+                                                    (*project_name_for_dup).clone(),
+                                                );
                                             }
                                             title="Duplicate project"
                                         >
@@ -469,6 +391,8 @@ pub fn ProjectManagerChild(init: ProjectManagerInit, session: String) -> impl In
                     }
                 }}
             </div>
+
+            <TrashList trash=trash.into() on_restore=restore_action />
 
             {move || storage_quota.get().map(|(used, total)| {
                 #[allow(clippy::cast_precision_loss)]
@@ -526,7 +450,7 @@ pub fn ProjectManagerChild(init: ProjectManagerInit, session: String) -> impl In
         <ConfirmationDialog
             is_open=show_delete_confirm.into()
             title=Signal::derive(|| "Delete Project".to_string())
-            message=Signal::derive(move || format!("Are you sure you want to delete '{}'? This action cannot be undone.", delete_target_name.get()))
+            message=Signal::derive(move || format!("Delete '{}'? It stays in the trash for 30 days, where you can restore it.", delete_target_name.get()))
             on_confirm=confirm_delete
             on_cancel=cancel_delete
             confirm_text="Delete".to_string()

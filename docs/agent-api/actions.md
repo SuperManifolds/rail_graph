@@ -9,7 +9,7 @@ Target forms:
 - `tool:<name>`: a read-only or history tool with no op of its own.
 - `limit: <reason>`: not exposed to the agent, with the reason.
 
-Op variants that are not built yet return `OpError::NotYetImplemented`. The parity test rejects any that remain.
+Every op variant is implemented. A `ProjectOp` runs on its own, never in a batch with other ops.
 
 Ops with no UI action of their own (agent-only):
 - `LineOp::ShiftLine`: moves a line's auto-schedule departures by a number of seconds, one direction or both; both directions also move its manual departures.
@@ -20,7 +20,23 @@ Infrastructure and layout notes:
 - Renaming a station (`EditStation` with a name) keeps its id.
 - Station drags (L2, L3) show a local preview and commit one `SetPositions` on release.
 - `auto_layout_enabled` (L1) is a project setting (`ProjectSettings.auto_layout_enabled`, default on).
-- The hooks `topology_relayout` (L10) and `view_regeneration` (V25) run inside the commit that changes the node or edge count, so they share its rev and undo step. They also run on the legacy graph writes the importer still makes.
+- The hooks `topology_relayout` (L10) and `view_regeneration` (V25) run inside the commit that changes the node or edge count, so they share its rev and undo step. Imports are such commits; a NIMBY import that builds infrastructure keeps its coordinate layout (the relayout skips commits whose ops laid the graph out), and views still follow the new graph.
+
+Folder, view and settings notes:
+- `FolderOp::ReorderItem {item, target, placement}` places a line or folder before or after `target`, in `target`'s folder, at the midpoint of the sort indices on either side. It switches the line list to manual order when it isn't (S13).
+- Starting a drag in the line list (S15) is `SettingsOp::StartManualSort`, which is not undoable. `SettingsOp::SetLineSortMode` from the sort buttons (S11) is undoable.
+- The hook `sort_index_init` (S16) runs inside the commit that switches the line sort mode to manual: every line and folder without a sort index gets its position in the manual-order tree. It runs inside the same undo step, or none for the drag-start switch.
+- Folder collapse (S10) and display options (P8-P10) are not undoable.
+- Creating a view (V10, V11) returns the new `view:<uuid>`; the window that asked opens it as a tab once the change reaches it.
+- Settings changes from one window to one field within 300 ms are one undo step (coalesce key `settings:<field>`). `auto_layout_enabled` is `LayoutOp::SetAutoLayoutEnabled`.
+
+Project, trash and import notes:
+- `ProjectOp::New`, `Load` and `SaveAs` replace the open project: one `project-changed` event of kind `replace` that every window applies, the one that asked included, and the undo history is cleared.
+- `Duplicate`, `ImportProjectFile`, `ExportProjectFile`, `DeleteProject` and `RestoreFromTrash` work on saved files and leave the open project and its undo history alone. Their result names the project as `project:<uuid>`.
+- `DeleteProject` moves the file to `<app data>/trash/<id>.<unix seconds>.rgproject`; entries older than 30 days are purged when the app starts. The open project can't be deleted. An agent's delete needs no confirmation; the Project Manager asks before it deletes. The Project Manager lists the trash with a Restore button per project (PM9, PM10).
+- File paths: the owner picks them in a file dialog, and any file is allowed. An agent's paths must sit under a folder listed in Settings > Application (P20; none by default, so file tools are refused); they are canonicalized first, must name regular files, and imports read at most 256 MiB (`IMPORT_MAX_BYTES`).
+- `ImportOp::ImportNimby {path, options}` builds stations and tracks from the selected lines and lays them out from the stations' coordinates, then adds the lines with their schedules, in one undo step. `options` picks the lines and either pass; the import window runs one pass per import, as its two modes did (M4, M5). The coordinate layout keeps positioned stations; the importer's own spine layout is the BFS layout, never the MIP solver, so large networks import in about a second.
+- `ImportOp::ImportCsv {path, config}` takes the mapping `analyze_csv` returns (M11-M16 are its fields).
 
 | id | action | kind | target |
 |---|---|---|---|
@@ -31,8 +47,10 @@ Infrastructure and layout notes:
 | PM5 | Save As (copy current project under new name + new id, then switch to it) | data-changing | ProjectOp::SaveAs |
 | PM6 | Duplicate a saved project | app/window (file-level, current project untouched) | ProjectOp::Duplicate |
 | PM7 | Import `.rgproject` file into library | app/window (file-level) | ProjectOp::ImportProjectFile |
-| PM8 | Delete project (confirm dialog; disabled for active) | destructive, app/window (file) | ProjectOp::DeleteProject |
-| EX1 | Export a saved project as `.rgproject` download | app/window (no state change) | ProjectOp::ExportProjectFile |
+| PM8 | Delete project (confirm dialog; disabled for active; moves the file to the trash for 30 days) | destructive, app/window (file) | ProjectOp::DeleteProject |
+| PM9 | List deleted projects (Trash section of the Project Manager) | view-only (read) | tool:list_trash |
+| PM10 | Restore a deleted project (Trash section, Restore) | app/window (file-level) | ProjectOp::RestoreFromTrash |
+| EX1 | Export a saved project to a `.rgproject` file (save dialog) | app/window (no state change) | ProjectOp::ExportProjectFile |
 | I1 | Open Add Station window (toolbar / `add_station` Cmd/Ctrl+Shift+S) | view-only | UiAction::OpenAddStation |
 | I2 | While Add Station open: click canvas/track to set placement point/segment | view-only | UiAction::SetStationPlacement |
 | I3 | Right-click placement preview to clear it | view-only | UiAction::ClearStationPlacement |
@@ -79,12 +97,12 @@ Infrastructure and layout notes:
 | S7 | Create folder (name + colour; Enter or Create) | data-changing (folders) | FolderOp::CreateFolder |
 | S8 | Edit folder (name, colour) | data-changing (folders) | FolderOp::EditFolder |
 | S9 | Delete folder (confirm; child lines and subfolders move to parent) | destructive (folders + lines) | FolderOp::DeleteFolder |
-| S10 | Collapse/expand folder (persisted in `LineFolder.collapsed`) | data-changing (folders) | FolderOp::SetFolderCollapsed |
+| S10 | Collapse/expand folder (persisted in `LineFolder.collapsed`) | data-changing (folders, not undoable) | FolderOp::SetFolderCollapsed |
 | S11 | Set line sort mode: Added Order / Alphabetical / Manual | data-changing (settings) | SettingsOp::SetLineSortMode |
 | S12 | Drag line/folder onto a folder header (move into folder) | data-changing (lines or folders) | FolderOp::MoveItem |
 | S13 | Drag line/folder before/after an item (reorder) | data-changing (lines/folders + settings) | FolderOp::ReorderItem |
 | S14 | Drag line/folder to the empty list area (move to root) | data-changing | FolderOp::MoveItem |
-| S15 | Start dragging a line/folder (switches sort mode to Manual even if the drop is cancelled) | data-changing (settings) | SettingsOp::SetLineSortMode |
+| S15 | Start dragging a line/folder (switches sort mode to Manual even if the drop is cancelled) | data-changing (settings, not undoable) | SettingsOp::StartManualSort |
 | S16 | (automatic) Assign `sort_index` to every unsorted item when mode becomes Manual | data-changing (lines, folders) | hook:sort_index_init |
 | S17 | Rename line | data-changing (lines) | LineOp::SetLineField |
 | S18 | Set line code | data-changing | LineOp::SetLineField |

@@ -6,6 +6,7 @@
 
 mod auth;
 mod dto;
+mod project_tools;
 mod read_tools;
 pub mod server;
 mod write_tools;
@@ -20,6 +21,7 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_store::StoreExt;
 
 use crate::crash_reporting::SETTINGS_STORE;
+use crate::file_access::SharedRoots;
 use crate::project_state::ProjectState;
 
 /// Port used until the owner picks another.
@@ -32,11 +34,13 @@ const FILE_ROOTS_KEY: &str = "agent_file_roots";
 /// Server name in the suggested `claude mcp add` command.
 const MCP_SERVER_NAME: &str = "railgraph";
 
-/// Start/stop control of the server, plus the menu item that mirrors it.
+/// Start/stop control of the server, plus the menu item that mirrors it and
+/// the folders the agent may use for files.
 #[derive(Default)]
 pub struct AgentApi {
     running: Mutex<Option<server::ServerHandle>>,
     menu_item: Mutex<Option<CheckMenuItem<Wry>>>,
+    file_roots: SharedRoots,
 }
 
 /// What Settings shows about the agent API.
@@ -97,6 +101,19 @@ fn stored_file_roots(app: &AppHandle) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Store the agent's file folders and hand them to the running server.
+fn save_file_roots(app: &AppHandle, roots: &[String]) -> Result<(), String> {
+    save_store_value(app, FILE_ROOTS_KEY, serde_json::Value::from(roots.to_vec()))?;
+    load_file_roots(app);
+    Ok(())
+}
+
+/// Give the agent the file folders the owner listed in Settings.
+pub fn load_file_roots(app: &AppHandle) {
+    let roots = stored_file_roots(app).into_iter().map(PathBuf::from).collect();
+    app.state::<crate::AppState>().agent_api.file_roots.set(roots);
+}
+
 fn endpoint_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}{}", server::MCP_PATH)
 }
@@ -134,7 +151,13 @@ impl AgentApi {
     async fn start(&self, app: &AppHandle) -> Result<(), String> {
         self.stop();
         let token = stored_token(app)?;
-        let handle = server::start(project_state(app), stored_port(app), &token).await?;
+        let handle = server::start(
+            project_state(app),
+            self.file_roots.clone(),
+            stored_port(app),
+            &token,
+        )
+        .await?;
         *lock(&self.running) = Some(handle);
         Ok(())
     }
@@ -280,7 +303,7 @@ pub async fn agent_file_roots_add(app: AppHandle) -> Result<Vec<String>, String>
     let mut roots = stored_file_roots(&app);
     if !roots.contains(&path) {
         roots.push(path);
-        save_store_value(&app, FILE_ROOTS_KEY, serde_json::Value::from(roots.clone()))?;
+        save_file_roots(&app, &roots)?;
     }
     Ok(roots)
 }
@@ -290,7 +313,7 @@ pub async fn agent_file_roots_add(app: AppHandle) -> Result<Vec<String>, String>
 pub fn agent_file_roots_remove(app: AppHandle, path: String) -> Result<Vec<String>, String> {
     let mut roots = stored_file_roots(&app);
     roots.retain(|root| *root != path);
-    save_store_value(&app, FILE_ROOTS_KEY, serde_json::Value::from(roots.clone()))?;
+    save_file_roots(&app, &roots)?;
     Ok(roots)
 }
 

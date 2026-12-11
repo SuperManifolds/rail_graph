@@ -1,10 +1,9 @@
-use crate::state_sync::LegacyWrite;
 use leptos::{component, view, IntoView, ReadSignal, WriteSignal, create_signal, create_effect, SignalGet, SignalGetUntracked, SignalSet, Callable, Fragment};
 use crate::components::line_controls::LineControls;
 use crate::components::button::Button;
 use crate::components::importer::Importer;
 use crate::components::settings::Settings;
-use crate::models::{RailwayGraph, Line, LineFolder, ProjectSettings, GraphView};
+use crate::models::{Line, LineFolder, ProjectSettings};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use web_sys::MouseEvent;
@@ -35,14 +34,9 @@ fn create_line(set_editor_request: WriteSignal<Option<(uuid::Uuid, String)>>) {
 #[allow(clippy::too_many_lines)]
 pub fn Sidebar(
     lines: ReadSignal<Vec<Line>>,
-    set_lines: LegacyWrite<Vec<Line>>,
     folders: ReadSignal<Vec<LineFolder>>,
-    set_folders: LegacyWrite<Vec<LineFolder>>,
-    graph: ReadSignal<RailwayGraph>,
-    set_graph: LegacyWrite<RailwayGraph>,
     settings: ReadSignal<ProjectSettings>,
-    set_settings: LegacyWrite<ProjectSettings>,
-    on_create_view: leptos::Callback<GraphView>,
+    on_create_view: leptos::Callback<railgraph_core::ops::ViewOp>,
     on_line_editor_opened: leptos::Callback<uuid::Uuid>,
     on_line_editor_closed: leptos::Callback<uuid::Uuid>,
     sidebar_width: ReadSignal<f64>,
@@ -172,13 +166,9 @@ pub fn Sidebar(
             </div>
             <LineControls
                 lines=lines
-                set_lines=set_lines
                 folders=folders
-                set_folders=set_folders
-                graph=graph
                 on_create_view=on_create_view
                 settings=settings
-                set_settings=set_settings
                 on_line_editor_opened=on_line_editor_opened
                 on_line_editor_closed=on_line_editor_closed
                 open_editor_request=Some(editor_request)
@@ -204,11 +194,9 @@ pub fn Sidebar(
                 >
                     <i class="fa-solid fa-plus"></i>
                 </Button>
-                <Importer lines=lines set_lines=set_lines graph=graph set_graph=set_graph settings=settings />
+                <Importer settings=settings />
                 {footer_children.as_ref().map(|f| f())}
                 <Settings
-                    settings=leptos::Signal::derive(move || settings.get())
-                    set_settings=move |s| set_settings.legacy_set_settings(s)
                     on_open_changelog=move || {
                         if let Some(callback) = on_open_changelog {
                             callback.call(());

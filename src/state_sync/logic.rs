@@ -16,7 +16,6 @@ const REPLACE_FIELD: &str = "project";
 #[serde(rename_all = "kebab-case")]
 pub enum ChangeKind {
     Op,
-    FieldWrite,
     Replace,
 }
 
@@ -57,9 +56,6 @@ impl ProjectChangedEvent {
 pub enum Step {
     /// Apply the event's fields.
     Apply(ProjectChangedEvent),
-    /// The window's own legacy write: its signals already hold the value, so
-    /// only the rev advances.
-    Advance(ProjectChangedEvent),
     /// An event was missed: reload the whole project, then call
     /// [`RevTracker::on_loaded`].
     Resync,
@@ -72,22 +68,18 @@ impl PartialEq for ProjectChangedEvent {
 }
 
 /// Orders events by rev for one window. Events that arrive before the window
-/// has loaded the project are queued until [`Self::on_loaded`].
-#[derive(Debug)]
+/// has loaded the project are queued until [`Self::on_loaded`]. Every event
+/// applies, the window's own included.
+#[derive(Debug, Default)]
 pub struct RevTracker {
-    window_label: String,
     last_rev: Option<u64>,
     queued: Vec<ProjectChangedEvent>,
 }
 
 impl RevTracker {
     #[must_use]
-    pub fn new(window_label: String) -> Self {
-        Self {
-            window_label,
-            last_rev: None,
-            queued: Vec::new(),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// The last rev this window has applied, once loaded.
@@ -133,13 +125,7 @@ impl RevTracker {
             return Some(Step::Resync);
         }
         self.last_rev = Some(event.rev);
-        let own_field_write =
-            event.kind == ChangeKind::FieldWrite && event.source == self.window_label;
-        Some(if own_field_write {
-            Step::Advance(event)
-        } else {
-            Step::Apply(event)
-        })
+        Some(Step::Apply(event))
     }
 }
 
@@ -240,7 +226,7 @@ mod tests {
     }
 
     fn loaded_at(rev: u64) -> RevTracker {
-        let mut tracker = RevTracker::new(WINDOW.to_string());
+        let mut tracker = RevTracker::new();
         assert!(tracker.on_loaded(rev).is_empty());
         tracker
     }
@@ -258,29 +244,35 @@ mod tests {
     }
 
     #[test]
-    fn own_field_writes_only_advance_but_own_ops_and_replaces_apply() {
+    fn own_and_other_ops_and_replaces_all_apply() {
         let mut tracker = loaded_at(0);
         assert_eq!(
-            tracker.on_event(event(1, ChangeKind::FieldWrite, WINDOW)),
-            vec![Step::Advance(event(1, ChangeKind::FieldWrite, WINDOW))]
+            tracker.on_event(event(1, ChangeKind::Op, WINDOW)),
+            vec![Step::Apply(event(1, ChangeKind::Op, WINDOW))]
         );
         assert_eq!(
-            tracker.on_event(event(2, ChangeKind::FieldWrite, "main-2")),
-            vec![Step::Apply(event(2, ChangeKind::FieldWrite, "main-2"))]
+            tracker.on_event(event(2, ChangeKind::Op, "main-2")),
+            vec![Step::Apply(event(2, ChangeKind::Op, "main-2"))]
         );
         assert_eq!(
-            tracker.on_event(event(3, ChangeKind::Op, WINDOW)),
-            vec![Step::Apply(event(3, ChangeKind::Op, WINDOW))]
+            tracker.on_event(event(3, ChangeKind::Replace, WINDOW)),
+            vec![Step::Apply(event(3, ChangeKind::Replace, WINDOW))]
         );
         assert_eq!(
-            tracker.on_event(event(4, ChangeKind::Replace, WINDOW)),
-            vec![Step::Apply(event(4, ChangeKind::Replace, WINDOW))]
+            tracker.on_event(event(4, ChangeKind::Replace, "agent:claude")),
+            vec![Step::Apply(event(4, ChangeKind::Replace, "agent:claude"))]
         );
     }
 
     #[test]
+    fn field_write_events_are_not_a_kind() {
+        let json = r#"{"rev":9,"kind":"field-write","source":"main"}"#;
+        assert!(serde_json::from_str::<ProjectChangedEvent>(json).is_err());
+    }
+
+    #[test]
     fn events_before_load_wait_and_older_ones_are_dropped() {
-        let mut tracker = RevTracker::new(WINDOW.to_string());
+        let mut tracker = RevTracker::new();
         assert!(tracker.on_event(event(7, ChangeKind::Op, "x")).is_empty());
         assert!(tracker.on_event(event(6, ChangeKind::Op, "x")).is_empty());
         assert!(tracker.on_event(event(5, ChangeKind::Op, "x")).is_empty());
@@ -312,7 +304,7 @@ mod tests {
 
     #[test]
     fn conflict_inputs_are_graph_lines_settings_or_replace() {
-        let mut lines = event(1, ChangeKind::FieldWrite, WINDOW);
+        let mut lines = event(1, ChangeKind::Op, WINDOW);
         lines.fields.insert("lines".to_string(), String::new());
         assert!(lines.touches_conflict_inputs());
         let mut legend = event(2, ChangeKind::Op, WINDOW);
@@ -366,10 +358,10 @@ mod tests {
 
     #[test]
     fn parses_the_backend_payload() {
-        let json = r#"{"rev":9,"kind":"field-write","source":"main","label":"Edit lines","fields":{"lines":"kA=="},"generations_delta":{"nodes":[],"edges":[]},"touched":[]}"#;
+        let json = r#"{"rev":9,"kind":"op","source":"main","label":"Move line","fields":{"lines":"kA=="},"generations_delta":{"nodes":[],"edges":[]},"touched":[]}"#;
         let parsed: ProjectChangedEvent = serde_json::from_str(json).expect("parse");
         assert_eq!(parsed.rev, 9);
-        assert_eq!(parsed.kind, ChangeKind::FieldWrite);
+        assert_eq!(parsed.kind, ChangeKind::Op);
         match decode_field("lines", &parsed.fields["lines"]).expect("decode") {
             FieldUpdate::Lines(lines) => assert!(lines.is_empty()),
             other => panic!("unexpected {other:?}"),

@@ -15,10 +15,11 @@ use crate::user_settings_ext::UserSettingsStorage;
 use crate::sync::{self, SyncEnvelope, SyncKind};
 use crate::train_journey::TrainJourney;
 use crate::tauri_bridge::ConflictDetector;
+use railgraph_core::ops::{ObjectId, Op, ViewOp};
 use leptos::{
     component, create_effect, create_signal, event_target_value, provide_context, spawn_local,
     store_value, view, Callback, IntoView, Show, Signal, SignalGet, SignalGetUntracked, SignalSet,
-    SignalUpdate, SignalWith, WriteSignal,
+    SignalUpdate, SignalWith, SignalWithUntracked, WriteSignal,
 };
 use wasm_bindgen::JsCast;
 use leptos_meta::{provide_meta_context, Title};
@@ -32,6 +33,41 @@ type ConflictDetectArgs = (Vec<Uuid>, Option<chrono::Weekday>, Option<Vec<usize>
 pub enum AppTab {
     Infrastructure,
     GraphView(Uuid),
+}
+
+/// Signals that show a view as a tab of this window.
+#[derive(Clone, Copy)]
+struct ViewTabs {
+    views: leptos::ReadSignal<Vec<GraphView>>,
+    set_window_tabs: WriteSignal<Vec<String>>,
+    set_viewport_states: WriteSignal<HashMap<Uuid, ViewportState>>,
+    set_active_tab: WriteSignal<AppTab>,
+}
+
+/// Open a tab for the view in `pending` once the backend's change that
+/// created it has reached this window.
+fn open_created_view_tabs(
+    pending: leptos::ReadSignal<Option<Uuid>>,
+    set_pending: WriteSignal<Option<Uuid>>,
+    tabs: ViewTabs,
+) {
+    create_effect(move |_| {
+        let Some(view_id) = pending.get() else { return };
+        let Some(view) = tabs.views.with(|views| views.iter().find(|v| v.id == view_id).cloned()) else {
+            return;
+        };
+        set_pending.set(None);
+        tabs.set_viewport_states.update(|states| {
+            states.insert(view_id, view.viewport_state);
+        });
+        let tab_id = view_id.to_string();
+        tabs.set_window_tabs.update(|window_tabs| {
+            if !window_tabs.contains(&tab_id) {
+                window_tabs.push(tab_id);
+            }
+        });
+        tabs.set_active_tab.set(AppTab::GraphView(view_id));
+    });
 }
 
 /// Restore the active tab from saved state
@@ -292,26 +328,10 @@ pub fn App(
 
         set_initial_load_complete.set(true);
     };
-    let project_signals = state_sync::create(&window_label, on_full_load);
+    let project_signals = state_sync::create(on_full_load);
     let state_sync::ProjectSignals {
-        graph, set_graph, lines, set_lines, views, set_views, folders, set_folders,
-        settings, set_settings, legend, set_legend, conflict_inputs_rev, generations,
+        graph, lines, views, folders, settings, legend, conflict_inputs_rev, generations,
     } = project_signals;
-
-    // A project without views gets a generated main line view; store it so
-    // saved tab layouts keep pointing at it. Deferred so it runs after the
-    // load's backend scope ends.
-    create_effect(move |stored: Option<bool>| {
-        if stored == Some(true) || !initial_load_complete.get() {
-            return stored.unwrap_or(false);
-        }
-        if current_project.get_untracked().views.is_empty() {
-            spawn_local(async move {
-                set_views.legacy_set_views(views.get_untracked());
-            });
-        }
-        true
-    });
 
     let remote_layouts = store_value(HashMap::<String, crate::models::WindowLayout>::new());
 
@@ -448,20 +468,23 @@ pub fn App(
 
     let raw_conflicts: Signal<Vec<Conflict>> = conflicts.into();
 
-    let on_create_view = Callback::new(move |new_view: GraphView| {
-        let view_id = new_view.id;
-        let viewport = new_view.viewport_state.clone();
-        set_viewport_states.update(|vs| {
-            vs.insert(view_id, viewport);
-        });
-        set_views.legacy_set_views_with(|v| v.push(new_view));
-        let tab_id = view_id.to_string();
-        set_window_tabs.update(|tabs| {
-            if !tabs.contains(&tab_id) {
-                tabs.push(tab_id);
+    let (pending_view_tab, set_pending_view_tab) = create_signal(None::<Uuid>);
+    open_created_view_tabs(
+        pending_view_tab,
+        set_pending_view_tab,
+        ViewTabs {
+            views,
+            set_window_tabs,
+            set_viewport_states,
+            set_active_tab,
+        },
+    );
+    let on_create_view = Callback::new(move |op: ViewOp| {
+        state_sync::dispatch_with(vec![Op::View(op)], "Create view", move |result| {
+            if let Some(ObjectId::View(view_id)) = result.ok().and_then(|r| r.created.first().copied()) {
+                set_pending_view_tab.set(Some(view_id));
             }
         });
-        set_active_tab.set(AppTab::GraphView(view_id));
     });
 
     let on_close_tab = move |tab_id: String| {
@@ -492,12 +515,10 @@ pub fn App(
     let (drag_was_dropped, set_drag_was_dropped) = create_signal(false);
 
     let on_rename_view = move |view_id: Uuid, new_name: String| {
-        if !new_name.trim().is_empty() {
-            set_views.legacy_set_views_with(|v| {
-                if let Some(view) = v.iter_mut().find(|view| view.id == view_id) {
-                    view.set_name(new_name.trim().to_string());
-                }
-            });
+        let unchanged = views.with_untracked(|v| v.iter().any(|view| view.id == view_id && view.name == new_name.trim()));
+        if !new_name.trim().is_empty() && !unchanged {
+            let op = ViewOp::RenameView { view: ObjectId::View(view_id), name: new_name };
+            state_sync::dispatch(vec![Op::View(op)], "Rename view");
         }
         set_editing_view_id.set(None);
     };
@@ -507,23 +528,6 @@ pub fn App(
             vs.insert(view_id, viewport_state);
         });
     };
-
-    let replace_label = window_label.clone();
-    let on_load_project = Callback::new(move |project: Project| {
-        let bytes = match project.serialize_to_bytes() {
-            Ok(b) => b,
-            Err(e) => {
-                leptos::logging::error!("Serialize failed: {e}");
-                return;
-            }
-        };
-        let source = replace_label.clone();
-        spawn_local(async move {
-            if let Err(e) = crate::tauri_bridge::replace_project(&bytes, &source).await {
-                leptos::logging::error!("Replace project failed: {e}");
-            }
-        });
-    });
 
     provide_context((user_settings, set_user_settings));
     provide_context((is_capturing_shortcut, set_is_capturing_shortcut));
@@ -913,14 +917,10 @@ pub fn App(
                         <InfrastructureView
                             graph=graph
                             generations=generations
-                            set_graph=set_graph
                             lines=lines
-                            set_lines=set_lines
                             folders=folders
-                            set_folders=set_folders
                             on_create_view=on_create_view
                             settings=settings
-                            set_settings=set_settings
                             initial_viewport=infrastructure_viewport.get_untracked()
                             on_viewport_change=Callback::new(move |viewport_state: ViewportState| {
                                 set_infrastructure_viewport.set(viewport_state);
@@ -936,15 +936,10 @@ pub fn App(
                             view! {
                                 <TimeGraph
                                     lines=lines
-                                    set_lines=set_lines
                                     folders=folders
-                                    set_folders=set_folders
                                     graph=graph
-                                    set_graph=set_graph
                                     legend=legend
-                                    set_legend=set_legend
                                     settings=settings
-                                    set_settings=set_settings
                                     view=view
                                     train_journeys=train_journeys
                                     selected_day=selected_day
@@ -977,7 +972,6 @@ pub fn App(
             <ProjectManager
                 is_open=show_project_manager.into()
                 on_close=move || set_show_project_manager.set(false)
-                on_load_project=on_load_project
                 current_project=current_project.into()
             />
 

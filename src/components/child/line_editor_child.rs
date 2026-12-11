@@ -18,8 +18,7 @@ use railgraph_core::ops::ObjectId;
 pub fn LineEditorChild(init: LineEditorInit) -> impl IntoView {
     let initial_tab = init.initial_tab.unwrap_or_else(|| "general".to_string());
     let line_id = init.line_id;
-    let window_label = crate::tauri_bridge::get_current_window_label().unwrap_or_default();
-    let project = crate::state_sync::mirror(&window_label);
+    let project = crate::state_sync::mirror();
     let edited_line: Signal<Option<Line>> = create_memo(move |_| {
         project
             .lines
