@@ -1003,6 +1003,76 @@ fn junction_sides_follow_the_track_direction_on_curved_branches() {
     assert_eq!(opposing_on_a_fork(curved_fork(None), false, right), 0);
 }
 
+/// Voss -> Myrdal with a junction 5 km out to Flåm, read from a sidecar,
+/// with the track bearings at the junction when `bearings` holds them, and
+/// double track on both branches.
+fn sidecar_fork(bearings: &str) -> Fork {
+    use crate::import::nimby_sidecar::{apply_sections, parse_sidecar, SidecarReport};
+    let mut project = crate::models::Project::empty();
+    let graph = &mut project.graph;
+    let mut nimby_station = |name: &str, id: &str| {
+        let node = station(graph, name, false, &[None, None]);
+        if let Some(station) = graph.graph[node].as_station_mut() {
+            station.external_id = Some(id.to_string());
+        }
+        node
+    };
+    let trunk_station = nimby_station("Voss", "0x4");
+    let a = nimby_station("Myrdal", "0x5");
+    let b = nimby_station("Flåm", "0x6");
+    graph.add_track(trunk_station, a, double(), Some(10.0));
+    graph.add_track(trunk_station, b, double(), Some(10.0));
+    let double_track = r#"[{"direction": "forward"}, {"direction": "backward"}]"#;
+    let sidecar = format!(
+        r#"{{"schema": "nimby-railgraph-sidecar", "version": 1, "sections": [
+            {{"from": "0x4", "to": "0x5", "length_km": 10.0, "tracks": {double_track},
+              "junctions": [{{"km": 5.0, "to_station": "0x6"{bearings}}}]}},
+            {{"from": "0x4", "to": "0x6", "length_km": 10.0, "tracks": {double_track}}}
+        ]}}"#
+    );
+    let mut report = SidecarReport::default();
+    apply_sections(
+        &mut project,
+        &parse_sidecar(&sidecar).expect("sidecar"),
+        &mut report,
+    );
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let graph = project.graph;
+    let junction = graph
+        .graph
+        .node_indices()
+        .find(|&node| graph.is_junction(node))
+        .expect("junction");
+    let edge = |to: NodeIndex| graph.graph.find_edge(junction, to).expect("branch");
+    let (trunk, to_a, to_b) = (
+        graph.graph.find_edge(trunk_station, junction).expect("trunk"),
+        edge(a),
+        edge(b),
+    );
+    Fork {
+        graph,
+        junction,
+        trunk_station,
+        a,
+        b,
+        trunk,
+        to_a,
+        to_b,
+    }
+}
+
+#[test]
+fn a_sidecar_with_bearings_gives_the_junction_sides_of_the_track() {
+    let right = TrackHandedness::RightHand;
+    // The sidecar reads the line to Myrdal leaving the junction south-east
+    // and the one to Flåm north-east, against the straight lines.
+    let bearings = r#", "along_bearing_deg": 120.0, "branch_bearing_deg": 60.0"#;
+    assert_eq!(opposing_on_a_fork(sidecar_fork(bearings), true, right), 0);
+    assert_eq!(opposing_on_a_fork(sidecar_fork(bearings), false, right), 1);
+    assert_eq!(opposing_on_a_fork(sidecar_fork(""), true, right), 1);
+    assert_eq!(opposing_on_a_fork(sidecar_fork(""), false, right), 0);
+}
+
 #[test]
 fn grade_separated_junctions_are_skipped() {
     let net = fork(true);

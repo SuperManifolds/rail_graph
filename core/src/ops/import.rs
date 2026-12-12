@@ -237,6 +237,7 @@ fn import_nimby(
     }
     outcome.laid_out = laid_out;
     outcome.warnings = report.warnings;
+    outcome.removed = report.removed;
     Ok(outcome)
 }
 
@@ -251,6 +252,7 @@ fn apply_sidecar(project: &mut Project, sidecar: &Sidecar) -> OpOutcome {
     OpOutcome {
         laid_out: true,
         warnings: report.warnings,
+        removed: report.removed,
         ..OpOutcome::changed(FieldSet::GRAPH | FieldSet::LINES)
     }
 }
@@ -281,22 +283,29 @@ impl GraphSlots {
         }
     }
 
-    /// Slots that are gone or hold a different node or edge now.
-    fn removed(&self, graph: &RailwayGraph) -> RemovedSlots {
+    /// Slots that are gone or hold a different node or edge now, and the
+    /// slots in `known` (removed by the import itself) that held something
+    /// before it.
+    fn removed(&self, graph: &RailwayGraph, known: &RemovedSlots) -> RemovedSlots {
         let after = Self::capture(graph);
         RemovedSlots {
-            nodes: changed_slots(&self.nodes, &after.nodes),
-            edges: changed_slots(&self.edges, &after.edges),
+            nodes: changed_slots(&self.nodes, &after.nodes, &known.nodes),
+            edges: changed_slots(&self.edges, &after.edges, &known.edges),
         }
     }
 }
 
-fn changed_slots<T: PartialEq>(before: &[(usize, T)], after: &[(usize, T)]) -> Vec<usize> {
+fn changed_slots<T: PartialEq>(
+    before: &[(usize, T)],
+    after: &[(usize, T)],
+    known: &[usize],
+) -> Vec<usize> {
     let now: std::collections::HashMap<usize, &T> =
         after.iter().map(|(slot, held)| (*slot, held)).collect();
+    let known: std::collections::HashSet<usize> = known.iter().copied().collect();
     before
         .iter()
-        .filter(|(slot, held)| now.get(slot) != Some(&held))
+        .filter(|(slot, held)| now.get(slot) != Some(&held) || known.contains(slot))
         .map(|(slot, _)| *slot)
         .collect()
 }
@@ -353,7 +362,7 @@ pub(super) fn apply(
             let text = read_text(ctx, path)?;
             let slots = GraphSlots::capture(&project.graph);
             let mut outcome = import_nimby(project, &text, sidecar.as_ref(), options)?;
-            outcome.removed.extend(slots.removed(&project.graph));
+            outcome.removed = slots.removed(&project.graph, &outcome.removed);
             Ok(outcome)
         }
         ImportOp::ImportCsv { path, config } => import_csv(project, &read_text(ctx, path)?, config),
@@ -363,7 +372,7 @@ pub(super) fn apply(
                 parse_sidecar(&read_text(ctx, path)?).map_err(OpError::InvalidArgument)?;
             let slots = GraphSlots::capture(&project.graph);
             let mut outcome = apply_sidecar(project, &sidecar);
-            outcome.removed.extend(slots.removed(&project.graph));
+            outcome.removed = slots.removed(&project.graph, &outcome.removed);
             Ok(outcome)
         }
     }
@@ -377,7 +386,9 @@ mod tests {
 
     use super::*;
     use crate::import::csv::analyze_csv;
-    use crate::models::{ExternalRunRef, RailwayGraph, RouteSegment, Stations, TrackDirection};
+    use crate::models::{
+        ExternalRunRef, Node, RailwayGraph, RouteSegment, Stations, TrackDirection,
+    };
     use crate::ops::{FileSource, IdGenerations};
 
     const NIMBY_FIXTURE: &str = r#"[
@@ -922,6 +933,100 @@ mod tests {
         for slot in &gone {
             assert!(outcome.removed.edges.contains(slot), "edge slot {slot} not reported");
         }
+    }
+
+    /// VT6 Trollhättan - Uddevalla and VT7 Öxnered - Uddevalla, each over a
+    /// waypoint the importer makes a loop of, and VT8 Öxnered - Vänersborg.
+    const UDDEVALLA_EXPORT: &str = r#"[
+        {"class": "Station", "id": "0x30", "name": "Trollhättan", "lonlat": [12.29, 58.28]},
+        {"class": "Station", "id": "0x31", "name": "Öxnered", "lonlat": [12.27, 58.37]},
+        {"class": "Station", "id": "0x32", "name": "Uddevalla", "lonlat": [11.94, 58.35]},
+        {"class": "Station", "id": "0x33", "name": "Vänersborg", "lonlat": [12.32, 58.38]},
+        {"class": "Line", "id": "0x500", "name": "VT6", "code": "VT6", "color": "0xff112233", "stops": [
+            {"idx": 0, "leg_distance": 0, "station_id": "0x30", "arrival": 0, "departure": 60},
+            {"idx": 1, "leg_distance": 21100, "station_id": "0x0", "arrival": 1320, "departure": 1320},
+            {"idx": 2, "leg_distance": 9000, "station_id": "0x32", "arrival": 1860, "departure": 1980},
+            {"idx": 3, "leg_distance": 9000, "station_id": "0x0", "arrival": 2520, "departure": 2520},
+            {"idx": 4, "leg_distance": 21100, "station_id": "0x30", "arrival": 3780, "departure": 3840}
+        ]},
+        {"class": "Line", "id": "0x501", "name": "VT7", "code": "VT7", "color": "0xff332211", "stops": [
+            {"idx": 0, "leg_distance": 0, "station_id": "0x31", "arrival": 0, "departure": 60},
+            {"idx": 1, "leg_distance": 13900, "station_id": "0x0", "arrival": 900, "departure": 900},
+            {"idx": 2, "leg_distance": 8700, "station_id": "0x32", "arrival": 1380, "departure": 1500},
+            {"idx": 3, "leg_distance": 8700, "station_id": "0x0", "arrival": 1980, "departure": 1980},
+            {"idx": 4, "leg_distance": 13900, "station_id": "0x31", "arrival": 2820, "departure": 2880}
+        ]},
+        {"class": "Line", "id": "0x502", "name": "VT8", "code": "VT8", "color": "0xff223311", "stops": [
+            {"idx": 0, "leg_distance": 0, "station_id": "0x31", "arrival": 0, "departure": 60},
+            {"idx": 1, "leg_distance": 3600, "station_id": "0x33", "arrival": 300, "departure": 360},
+            {"idx": 2, "leg_distance": 3600, "station_id": "0x31", "arrival": 600, "departure": 660}
+        ]}
+    ]"#;
+
+    /// A junction to Öxnered 21.2 km from Uddevalla, then a new loop on
+    /// Öxnered - Vänersborg.
+    const UDDEVALLA_SIDECAR: &str = r#"{
+        "schema": "nimby-railgraph-sidecar",
+        "version": 1,
+        "sections": [
+            {"from": "0x30", "to": "0x32", "length_km": 30.1,
+             "junctions": [{"km": 8.9, "to_station": "0x31"}]},
+            {"from": "0x31", "to": "0x33", "length_km": 3.6,
+             "loops": [{"km": 1.8, "stops": false}]}
+        ]
+    }"#;
+
+    #[test]
+    fn apply_sidecar_reports_the_branch_path_it_removed() {
+        let files = MemoryFiles(HashMap::from([
+            ("export.json".to_string(), UDDEVALLA_EXPORT.to_string()),
+            ("sidecar.json".to_string(), UDDEVALLA_SIDECAR.to_string()),
+        ]));
+        let mut project = Project::empty();
+        let import = ImportOp::ImportNimby {
+            path: "export.json".to_string(),
+            options: NimbyImportOptions::default(),
+            sidecar_path: None,
+        };
+        run(&mut project, &import, &files).expect("import");
+        let (oxnered, uddevalla) = (station(&project, "0x31"), station(&project, "0x32"));
+        let graph = &project.graph.graph;
+        let vt7_loop = graph
+            .neighbors_undirected(oxnered)
+            .find(|&n| graph[n].as_station().is_some_and(|s| s.passing_loop))
+            .expect("the importer's VT7 loop");
+        let vt7_edges: Vec<usize> = [oxnered, uddevalla]
+            .iter()
+            .map(|&end| {
+                let edge = graph
+                    .find_edge(end, vt7_loop)
+                    .or_else(|| graph.find_edge(vt7_loop, end));
+                edge.expect("VT7 edge").index()
+            })
+            .collect();
+
+        let apply = ImportOp::ApplySidecar {
+            path: "sidecar.json".to_string(),
+        };
+        let outcome = run(&mut project, &apply, &files).expect("apply sidecar");
+        let graph = &project.graph;
+        assert_eq!(
+            graph.graph.node_weight(vt7_loop).map(Node::display_name),
+            Some("Passing Loop".to_string()),
+            "the new Öxnered - Vänersborg loop refills the removed loop's slot"
+        );
+        assert!(outcome.removed.nodes.contains(&vt7_loop.index()));
+        for slot in &vt7_edges {
+            assert!(outcome.removed.edges.contains(slot), "edge slot {slot}");
+        }
+        let junction = graph
+            .graph
+            .node_indices()
+            .find(|&n| graph.graph[n].is_junction())
+            .expect("junction");
+        let vt7 = route_nodes(&line(&project, "0x501").forward_route, graph, oxnered);
+        assert_eq!(vt7.as_ref().map(|nodes| nodes[1]), Some(junction));
+        assert_eq!(vt7.as_ref().and_then(|nodes| nodes.last().copied()), Some(uddevalla));
     }
 
     #[test]

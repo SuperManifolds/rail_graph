@@ -18,7 +18,7 @@ use crate::models::{
     BlockBoundary, BlockDirection, Junction, Junctions, Line, Node, Platform, Project,
     RailwayGraph, RouteSegment, StationNode, Track, TrackDirection, Tracks,
 };
-use crate::ops::split_edge_with_node;
+use crate::ops::{split_edge_with_node, RemovedSlots};
 
 /// The only `schema` value this reader accepts.
 pub const SIDECAR_SCHEMA: &str = "nimby-railgraph-sidecar";
@@ -33,6 +33,10 @@ const DEFAULT_LOOP_TRACKS: usize = 2;
 const DEFAULT_LOOP_NAME: &str = "Passing Loop";
 /// How many ids a summary warning lists before it only counts.
 const MAX_LISTED_IDS: usize = 5;
+/// Degrees between a bearing and its reverse.
+const HALF_TURN_DEG: f64 = 180.0;
+/// Degrees in a full compass turn.
+const FULL_TURN_DEG: f64 = 360.0;
 
 #[derive(Debug, Deserialize)]
 struct Header {
@@ -135,6 +139,14 @@ pub struct SidecarJunction {
     /// The diverging route crosses an opposing track at grade. Default true.
     #[serde(default)]
     pub flat: Option<bool>,
+    /// Direction of the section's track at the junction toward `to`, in
+    /// degrees clockwise from north.
+    #[serde(default)]
+    pub along_bearing_deg: Option<f64>,
+    /// Direction of the branch where it leaves the junction, in degrees
+    /// clockwise from north.
+    #[serde(default)]
+    pub branch_bearing_deg: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -180,9 +192,12 @@ pub struct SidecarReport {
     pub edges_retracked: usize,
     pub platforms_matched: usize,
     pub lines_matched: usize,
-    /// Direct edges from a section end to a branch station removed once
-    /// their lines run through the junction.
+    /// Edges of the importer's path from a section end to a branch station
+    /// removed once their lines run through the junction.
     pub direct_edges_removed: usize,
+    /// Node and edge slots removed, for their generations: a removed slot
+    /// can be refilled by a node of the same name before the import ends.
+    pub removed: RemovedSlots,
 }
 
 impl SidecarReport {
@@ -190,13 +205,14 @@ impl SidecarReport {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "sections={} loops_replaced={} loops_inserted={} junctions_inserted={} branches={} direct_edges_removed={} blocks={} edges_retracked={} platforms={} lines={} warnings={}",
+            "sections={} loops_replaced={} loops_inserted={} junctions_inserted={} branches={} direct_edges_removed={} direct_nodes_removed={} blocks={} edges_retracked={} platforms={} lines={} warnings={}",
             self.sections_applied,
             self.loops_replaced,
             self.loops_inserted,
             self.junctions_inserted,
             self.branches_connected,
             self.direct_edges_removed,
+            self.removed.nodes.len(),
             self.blocks,
             self.edges_retracked,
             self.platforms_matched,
@@ -807,7 +823,8 @@ fn insert_junctions(
             continue;
         };
         if let Some(junction) = junction {
-            connect_branch(project, node, at, chain, junction, context, report);
+            let branch_edge = connect_branch(project, node, at, chain, junction, context, report);
+            set_junction_bearings(&mut project.graph, chain, node, junction, branch_edge);
         }
     }
 }
@@ -837,9 +854,10 @@ fn split_with_junction(
 }
 
 /// Mark the junction's grade separation and join it to the branch station
-/// when the importer built that station. When the importer built a direct
-/// edge from a section end to the branch station, its lines run through the
-/// junction instead.
+/// when the importer built that station. When the importer built a path
+/// from a section end to the branch station beside the section, its lines
+/// run through the junction instead. Returns the edge that leaves the
+/// junction toward the branch station.
 fn connect_branch(
     project: &mut Project,
     node: NodeIndex,
@@ -848,7 +866,7 @@ fn connect_branch(
     junction: &SidecarJunction,
     context: &SectionContext,
     report: &mut SidecarReport,
-) {
+) -> Option<EdgeIndex> {
     let graph = &mut project.graph;
     let Some(existing) = graph.get_junction_mut(node) else {
         report.warn(format!(
@@ -856,67 +874,111 @@ fn connect_branch(
             context.name(),
             junction.km
         ));
-        return;
+        return None;
     };
     existing.grade_separated = !junction.flat.unwrap_or(true);
-    let Some(branch) = junction
+    let branch = junction
         .to_station
         .as_ref()
-        .and_then(|id| context.stations.get(id).copied())
-    else {
-        return;
-    };
+        .and_then(|id| context.stations.get(id).copied())?;
     let (from, to) = context.ends;
-    let joined = graph.graph.find_edge(node, branch).is_some()
-        || graph.graph.find_edge(branch, node).is_some();
-    if branch == from || branch == to || joined {
-        return;
+    if branch == from || branch == to {
+        return None;
     }
-    let direct = direct_branch(graph, from, branch, at)
+    if let Some(joined) = branch_path(graph, chain, node, node, branch) {
+        return joined.first().map(|&(edge, _)| edge);
+    }
+    let direct = direct_branch(graph, chain, node, from, branch, at)
         .map(|direct| (direct, true))
-        .or_else(|| direct_branch(graph, to, branch, chain.total - at).map(|d| (d, false)));
+        .or_else(|| {
+            direct_branch(graph, chain, node, to, branch, chain.total - at).map(|d| (d, false))
+        });
     let tracks = super::shared::create_tracks_with_count(1, project.settings.track_handedness);
-    let length = direct.as_ref().map(|(direct, _)| direct.length);
-    let branch_edge = project.graph.add_track(node, branch, tracks, length);
+    let (branch_end, length) = direct
+        .as_ref()
+        .map_or((branch, None), |(direct, _)| (direct.branch_end, Some(direct.length)));
+    let branch_edge = project.graph.add_track(node, branch_end, tracks, length);
     report.branches_connected += 1;
     if let Some((direct, from_start)) = direct {
-        let Some(mut path) = chain_path(&project.graph, chain, direct.end, from_start, node) else {
-            return;
-        };
-        path.push(branch_edge);
-        reroute_direct_branch(project, &path, &direct, report);
+        if let Some(mut path) = chain_path(&project.graph, chain, direct.end, from_start, node) {
+            path.push(branch_edge);
+            reroute_direct_branch(project, &path, &direct, report);
+        }
     }
+    Some(branch_edge)
 }
 
-/// A direct edge the importer built from a section end to a branch station.
-struct DirectBranch {
-    edge: EdgeIndex,
-    end: NodeIndex,
+/// The edges from `start` to the branch station through passing loops and
+/// junctions (`find_chain`), when they share no edge with the section and,
+/// from a section end, do not pass the junction.
+fn branch_path(
+    graph: &RailwayGraph,
+    chain: &SectionChain,
+    junction: NodeIndex,
+    start: NodeIndex,
     branch: NodeIndex,
-    /// The branch length from a junction on the section.
+) -> Option<Vec<(EdgeIndex, bool)>> {
+    let path = find_chain(graph, start, branch)?;
+    let beside = path.iter().all(|&(edge, _)| {
+        let on_section = chain.edges.iter().any(|chain_edge| chain_edge.edge == edge);
+        let passes_junction = start != junction
+            && graph
+                .graph
+                .edge_endpoints(edge)
+                .is_some_and(|(source, target)| source == junction || target == junction);
+        !on_section && !passes_junction
+    });
+    beside.then_some(path)
+}
+
+/// The importer's path from a section end to a branch station, the part of
+/// it that runs beside the section up to the junction.
+struct DirectBranch {
+    /// The path's edges from `end` up to and including the one that reaches
+    /// past the junction's distance from `end`.
+    shared: Vec<EdgeIndex>,
+    /// The nodes between the shared edges.
+    inner: Vec<NodeIndex>,
+    end: NodeIndex,
+    /// Where the last shared edge ends: the branch station, or the first
+    /// node of the path past the junction.
+    branch_end: NodeIndex,
+    /// The branch length from the junction to `branch_end`.
     length: f64,
 }
 
-/// The direct edge from `end` to the branch station, when the importer built
-/// one longer than `along`, the junction's distance from `end`.
+/// The importer's path from `end` to the branch station, when it runs beside
+/// the section and is longer than `along`, the junction's distance from
+/// `end`.
 fn direct_branch(
     graph: &RailwayGraph,
+    chain: &SectionChain,
+    junction: NodeIndex,
     end: NodeIndex,
     branch: NodeIndex,
     along: f64,
 ) -> Option<DirectBranch> {
-    let edge = graph
-        .graph
-        .find_edge(end, branch)
-        .or_else(|| graph.graph.find_edge(branch, end))?;
-    let direct = graph.graph.edge_weight(edge)?.distance?;
-    let length = Some(direct - along).filter(|km| *km > 0.0)?;
-    Some(DirectBranch {
-        edge,
-        end,
-        branch,
-        length,
-    })
+    let path = branch_path(graph, chain, junction, end, branch)?;
+    let mut reached = 0.0;
+    let mut shared = Vec::new();
+    let mut inner = Vec::new();
+    for (edge, forward) in path {
+        let (source, target) = graph.graph.edge_endpoints(edge)?;
+        reached += graph.graph.edge_weight(edge)?.distance?;
+        let at = if forward { target } else { source };
+        shared.push(edge);
+        if reached > along {
+            return Some(DirectBranch {
+                shared,
+                inner,
+                end,
+                branch_end: at,
+                length: reached - along,
+            });
+        }
+        inner.push(at);
+    }
+    None
 }
 
 /// The chain's edges from section end `end` to `node`, in order from `end`:
@@ -945,10 +1007,11 @@ fn chain_path(
     (at == node).then_some(path)
 }
 
-/// Run every line on the direct edge over `path` instead: along the chain
-/// from the section end to the junction, then the branch edge. Each leg
-/// keeps its run time, spread over the new edges by distance, its wait and
-/// its stop. The direct edge goes when no line uses it any more.
+/// Run every line on the shared edges over `path` instead: along the chain
+/// from the section end to the junction, then the branch edge. Each run
+/// over the shared edges keeps its run time, spread over the new edges by
+/// distance, its wait and its stop. Shared edges no line uses any more go,
+/// and so do the loops and junctions between them left with no edges.
 fn reroute_direct_branch(
     project: &mut Project,
     path: &[EdgeIndex],
@@ -960,19 +1023,29 @@ fn reroute_direct_branch(
         reroute_route(&mut line.forward_route, graph, direct, path, false);
         reroute_route(&mut line.return_route, graph, direct, path, true);
     }
-    if project
-        .lines
-        .iter()
-        .any(|line| line.uses_edge(direct.edge.index()))
-    {
-        return;
+    for &edge in &direct.shared {
+        if project
+            .lines
+            .iter()
+            .any(|line| line.uses_edge(edge.index()))
+        {
+            continue;
+        }
+        project.graph.graph.remove_edge(edge);
+        report.direct_edges_removed += 1;
+        report.removed.edges.push(edge.index());
     }
-    project.graph.graph.remove_edge(direct.edge);
-    report.direct_edges_removed += 1;
+    for &node in &direct.inner {
+        let graph = &mut project.graph.graph;
+        if graph.neighbors_undirected(node).next().is_none() {
+            graph.remove_node(node);
+            report.removed.nodes.push(node.index());
+        }
+    }
 }
 
-/// Replace each use of the direct edge in `route` by `path` (section end to
-/// branch station) in travel order. The neighbouring segments tell the
+/// Replace each run over the shared edges in `route` by `path` (section
+/// end to `branch_end`) in travel order. The neighbouring segments tell the
 /// order; a route of one segment runs the edge source to target, or the
 /// other way when `against_by_default`.
 fn reroute_route(
@@ -982,43 +1055,123 @@ fn reroute_route(
     path: &[EdgeIndex],
     against_by_default: bool,
 ) {
-    let direct_index = direct.edge.index();
+    let shared: Vec<usize> = direct.shared.iter().map(|edge| edge.index()).collect();
     if !route
         .iter()
-        .any(|segment| segment.edge_index == direct_index)
+        .any(|segment| shared.contains(&segment.edge_index))
     {
         return;
     }
     let arrives_at = segment_destinations(route, graph);
     let single = route.len() == 1;
     let mut rerouted = Vec::with_capacity(route.len() + path.len());
-    for (segment, destination) in route.iter().zip(arrives_at) {
-        if segment.edge_index != direct_index {
-            rerouted.push(segment.clone());
+    let mut index = 0;
+    while index < route.len() {
+        if !starts_with_run(&route[index..], &shared) {
+            rerouted.push(route[index].clone());
+            index += 1;
             continue;
         }
+        let last = index + shared.len() - 1;
         let toward_branch = if single {
-            let (source, target) = graph.graph.edge_endpoints(direct.edge).unwrap_or_default();
+            let (source, target) = graph
+                .graph
+                .edge_endpoints(direct.shared[0])
+                .unwrap_or_default();
             (if against_by_default { target } else { source }) == direct.end
         } else {
-            destination != Some(direct.end)
+            arrives_at[last] != Some(direct.end)
         };
-        let (from, edges) = if toward_branch {
-            (direct.end, path.to_vec())
-        } else {
-            (direct.branch, path.iter().rev().copied().collect())
-        };
-        let leg = Leg {
-            from,
-            origin_platform: segment.origin_platform,
-            destination_platform: segment.destination_platform,
-            travel: segment.duration,
-            wait: segment.wait_time,
-            stop: segment.external_stop_idx,
-        };
-        rerouted.extend(leg_segments(graph, &edges, &leg));
+        let run = &route[index..=last];
+        rerouted.extend(rerouted_run(graph, run, toward_branch, direct, path));
+        index = last + 1;
     }
     *route = rerouted;
+}
+
+/// Whether `route` starts with every shared edge, in either order.
+fn starts_with_run(route: &[RouteSegment], shared: &[usize]) -> bool {
+    let Some(run) = route.get(..shared.len()) else {
+        return false;
+    };
+    let edges = run.iter().map(|segment| segment.edge_index);
+    edges.clone().eq(shared.iter().copied()) || edges.eq(shared.iter().rev().copied())
+}
+
+/// The segments of `path` for one run over the shared edges: the run's
+/// total time (when every segment has one), its first origin platform, and
+/// the destination platform, wait and stop of its last segment.
+fn rerouted_run(
+    graph: &RailwayGraph,
+    run: &[RouteSegment],
+    toward_branch: bool,
+    direct: &DirectBranch,
+    path: &[EdgeIndex],
+) -> Vec<RouteSegment> {
+    let (Some(first), Some(last)) = (run.first(), run.last()) else {
+        return Vec::new();
+    };
+    let (from, edges) = if toward_branch {
+        (direct.end, path.to_vec())
+    } else {
+        (direct.branch_end, path.iter().rev().copied().collect())
+    };
+    let leg = Leg {
+        from,
+        origin_platform: first.origin_platform,
+        destination_platform: last.destination_platform,
+        travel: run.iter().map(|segment| segment.duration).sum(),
+        wait: last.wait_time,
+        stop: last.external_stop_idx,
+    };
+    leg_segments(graph, &edges, &leg)
+}
+
+/// Give the edges at a sidecar junction the track bearings the sidecar
+/// read there: the section's half toward `to` the along bearing, the half
+/// toward `from` its reverse, and the branch edge the branch bearing.
+fn set_junction_bearings(
+    graph: &mut RailwayGraph,
+    chain: &SectionChain,
+    node: NodeIndex,
+    junction: &SidecarJunction,
+    branch_edge: Option<EdgeIndex>,
+) {
+    if !graph.graph[node].is_junction() {
+        return;
+    }
+    let along = junction.along_bearing_deg;
+    let halves = chain
+        .edges
+        .windows(2)
+        .find(|pair| shared_node(graph, pair[0].edge, pair[1].edge) == Some(node))
+        .map(|pair| (pair[0].edge, pair[1].edge));
+    if let Some((toward_from, toward_to)) = halves {
+        set_bearing(graph, toward_from, node, along.map(|b| b + HALF_TURN_DEG));
+        set_bearing(graph, toward_to, node, along);
+    }
+    if let Some(edge) = branch_edge {
+        set_bearing(graph, edge, node, junction.branch_bearing_deg);
+    }
+}
+
+/// Set `edge`'s bearing where it leaves `node`, within 0 to 360 degrees.
+fn set_bearing(graph: &mut RailwayGraph, edge: EdgeIndex, node: NodeIndex, bearing: Option<f64>) {
+    let Some(bearing) = bearing.filter(|bearing| bearing.is_finite()) else {
+        return;
+    };
+    let Some((source, _)) = graph.graph.edge_endpoints(edge) else {
+        return;
+    };
+    let Some(segment) = graph.graph.edge_weight_mut(edge) else {
+        return;
+    };
+    let bearing = Some(bearing.rem_euclid(FULL_TURN_DEG));
+    if source == node {
+        segment.source_bearing_deg = bearing;
+    } else {
+        segment.target_bearing_deg = bearing;
+    }
 }
 
 fn track_direction(direction: SidecarTrackDirection, along: bool) -> TrackDirection {
@@ -1524,18 +1677,25 @@ mod tests {
         (project, [sarpsborg, halden, oxnered, mellerud])
     }
 
-    /// Each station a reference journey stops at, with its times.
+    /// Each station a reference journey of line `line` stops at (no loops
+    /// or junctions), with its times.
     fn station_times(
         project: &Project,
+        line: usize,
     ) -> Vec<Vec<(NodeIndex, chrono::NaiveDateTime, chrono::NaiveDateTime)>> {
-        crate::train_journey::TrainJourney::reference_journeys(&project.lines[0], &project.graph)
+        let graph = &project.graph;
+        crate::train_journey::TrainJourney::reference_journeys(&project.lines[line], graph)
             .into_iter()
             .flatten()
             .map(|journey| {
                 journey
                     .station_times
                     .into_iter()
-                    .filter(|&(node, _, _)| !project.graph.graph[node].is_junction())
+                    .filter(|&(node, _, _)| {
+                        graph.graph[node]
+                            .as_station()
+                            .is_some_and(|station| !station.passing_loop)
+                    })
                     .collect()
             })
             .collect()
@@ -1544,7 +1704,7 @@ mod tests {
     #[test]
     fn lines_on_a_direct_branch_edge_run_through_the_junction() {
         let (mut project, [sarpsborg, halden, oxnered, _]) = halden();
-        let before = station_times(&project);
+        let before = station_times(&project, 0);
         let sidecar = parse_sidecar(HALDEN_JUNCTION_SIDECAR).expect("parse");
         let mut report = SidecarReport::default();
         apply_sections(&mut project, &sidecar, &mut report);
@@ -1600,7 +1760,7 @@ mod tests {
             vec![(900, 0, None), (2700, 60, Some(4)), (1200, 0, Some(5))]
         );
         assert_eq!(
-            station_times(&project),
+            station_times(&project, 0),
             before,
             "the stops keep their times"
         );
@@ -1663,5 +1823,300 @@ mod tests {
             walk(&f2.forward_route, graph, sarpsborg),
             vec![sarpsborg, halden, junction, oxnered]
         );
+    }
+
+    /// Trollhättan -> Uddevalla with a junction to Öxnered 21.2 km from
+    /// Uddevalla, and a crossing loop on the shared part.
+    const UDDEVALLA_JUNCTION_SIDECAR: &str = r#"{
+        "schema": "nimby-railgraph-sidecar",
+        "version": 1,
+        "sections": [
+            {"from": "0x30", "to": "0x32", "length_km": 30.1,
+             "loops": [{"km": 21.1, "name": "Grohed kryssingsspor", "stops": false}],
+             "junctions": [{"km": 8.9, "to_station": "0x31"}]}
+        ]
+    }"#;
+
+    fn passing_loop(project: &mut Project, x: f64) -> NodeIndex {
+        project.graph.graph.add_node(Node::Station(StationNode {
+            name: DEFAULT_LOOP_NAME.to_string(),
+            position: Some((x, 0.0)),
+            passing_loop: true,
+            platforms: loop_platforms(&[], 2, None),
+            label_position: None,
+            external_id: None,
+        }))
+    }
+
+    /// Trollhättan - Uddevalla (VT6) and Öxnered - Uddevalla (VT7), each two
+    /// edges joined by a loop the importer made from a waypoint. In the game
+    /// both run the same 21.2 km into Uddevalla.
+    fn uddevalla() -> (Project, [NodeIndex; 5]) {
+        let mut project = Project::empty();
+        let trollhattan = add_station(&mut project, "Trollhättan", "0x30", 0.0);
+        let oxnered = add_station(&mut project, "Öxnered", "0x31", 50.0);
+        let uddevalla = add_station(&mut project, "Uddevalla", "0x32", 600.0);
+        let vt6_loop = passing_loop(&mut project, 420.0);
+        let vt7_loop = passing_loop(&mut project, 430.0);
+        let single = || create_tracks_with_count(1, TrackHandedness::RightHand);
+        let mut track = |a, b, km| project.graph.add_track(a, b, single(), Some(km));
+        let trollhattan_loop = track(trollhattan, vt6_loop, 21.1);
+        let vt6_loop_uddevalla = track(vt6_loop, uddevalla, 9.0);
+        let oxnered_loop = track(oxnered, vt7_loop, 13.9);
+        let vt7_loop_uddevalla = track(vt7_loop, uddevalla, 8.7);
+        let timed = |edge: EdgeIndex, seconds: i64, wait_s: i64, stop: Option<usize>| RouteSegment {
+            duration: Some(Duration::seconds(seconds)),
+            ..segment(edge, wait_s, stop)
+        };
+        let line = |code: &str, forward, return_route| {
+            let mut line = Line::create_from_ids(&[code.to_string()], 0).remove(0);
+            line.forward_route = forward;
+            line.return_route = return_route;
+            line
+        };
+        project.lines.push(line(
+            "VT7",
+            vec![
+                timed(oxnered_loop, 840, 0, None),
+                timed(vt7_loop_uddevalla, 480, 120, Some(1)),
+            ],
+            vec![
+                timed(vt7_loop_uddevalla, 480, 0, None),
+                timed(oxnered_loop, 840, 0, Some(3)),
+            ],
+        ));
+        project.lines.push(line(
+            "VT6",
+            vec![
+                timed(trollhattan_loop, 1260, 0, None),
+                timed(vt6_loop_uddevalla, 540, 60, Some(1)),
+            ],
+            vec![
+                timed(vt6_loop_uddevalla, 540, 0, None),
+                timed(trollhattan_loop, 1260, 0, Some(3)),
+            ],
+        ));
+        (
+            project,
+            [trollhattan, oxnered, uddevalla, vt6_loop, vt7_loop],
+        )
+    }
+
+    #[test]
+    fn lines_beside_a_branch_through_a_loop_run_through_the_junction() {
+        let (mut project, [trollhattan, oxnered, uddevalla, vt6_loop, vt7_loop]) = uddevalla();
+        let before = [station_times(&project, 0), station_times(&project, 1)];
+        let sidecar = parse_sidecar(UDDEVALLA_JUNCTION_SIDECAR).expect("parse");
+        let mut report = SidecarReport::default();
+        apply_sections(&mut project, &sidecar, &mut report);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(
+            (report.branches_connected, report.direct_edges_removed),
+            (1, 2)
+        );
+        assert_eq!(report.removed.nodes, vec![vt7_loop.index()]);
+
+        let graph = &project.graph;
+        assert!(
+            graph.graph.node_weight(vt7_loop).is_none(),
+            "the loop on the shared part goes with its edges"
+        );
+        let junction = graph
+            .graph
+            .node_indices()
+            .find(|&n| graph.graph[n].is_junction())
+            .expect("junction");
+        let branch_km = graph.graph[edge(graph, junction, oxnered)]
+            .distance
+            .expect("branch length");
+        assert!((branch_km - 1.4).abs() < 1e-9, "{branch_km}");
+        let vt7 = &project.lines[0];
+        assert_eq!(
+            walk(&vt7.forward_route, graph, oxnered),
+            vec![oxnered, junction, vt6_loop, uddevalla]
+        );
+        assert_eq!(
+            walk(&vt7.return_route, graph, uddevalla),
+            vec![uddevalla, vt6_loop, junction, oxnered]
+        );
+        assert_eq!(
+            walk(&project.lines[1].forward_route, graph, trollhattan),
+            vec![trollhattan, junction, vt6_loop, uddevalla]
+        );
+        let ends = |route: &[RouteSegment]| -> (i64, Vec<(i64, Option<usize>)>) {
+            let total = route
+                .iter()
+                .filter_map(|s| s.duration)
+                .map(|d| d.num_seconds())
+                .sum();
+            let stops = route
+                .iter()
+                .map(|s| (s.wait_time.num_seconds(), s.external_stop_idx))
+                .collect();
+            (total, stops)
+        };
+        assert_eq!(
+            ends(&vt7.forward_route),
+            (1320, vec![(0, None), (0, None), (120, Some(1))])
+        );
+        assert_eq!(
+            ends(&vt7.return_route),
+            (1320, vec![(0, None), (0, None), (0, Some(3))])
+        );
+        assert_eq!(
+            [station_times(&project, 0), station_times(&project, 1)],
+            before,
+            "the stops keep their times"
+        );
+
+        let edges = project.graph.graph.edge_count();
+        let mut again = SidecarReport::default();
+        apply_sections(&mut project, &sidecar, &mut again);
+        assert_eq!(
+            (again.branches_connected, project.graph.graph.edge_count()),
+            (0, edges),
+            "a second application finds the branch already joined"
+        );
+    }
+
+    #[test]
+    fn a_branch_path_past_the_junction_keeps_its_far_part() {
+        let (mut project, [_, oxnered, uddevalla, vt6_loop, vt7_loop]) = uddevalla();
+        // A second loop 0.8 km out of Öxnered, past the junction's 21.2 km
+        // from Uddevalla.
+        let far_loop = passing_loop(&mut project, 60.0);
+        let oxnered_loop = edge(&project.graph, oxnered, vt7_loop);
+        split_edge_with_node(&mut project, oxnered_loop, far_loop, 0.8 / 13.9, false);
+        let run_time = |line: &Line| -> i64 {
+            line.forward_route
+                .iter()
+                .filter_map(|s| s.duration)
+                .map(|d| d.num_seconds())
+                .sum()
+        };
+        let before = run_time(&project.lines[0]);
+        let sidecar = parse_sidecar(UDDEVALLA_JUNCTION_SIDECAR).expect("parse");
+        let mut report = SidecarReport::default();
+        apply_sections(&mut project, &sidecar, &mut report);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(report.direct_edges_removed, 2);
+        assert_eq!(report.removed.nodes, vec![vt7_loop.index()]);
+
+        let graph = &project.graph;
+        let junction = graph
+            .graph
+            .node_indices()
+            .find(|&n| graph.graph[n].is_junction())
+            .expect("junction");
+        let branch_km = graph.graph[edge(graph, junction, far_loop)]
+            .distance
+            .expect("branch length");
+        assert!((branch_km - 0.6).abs() < 1e-9, "{branch_km}");
+        let vt7 = &project.lines[0];
+        assert_eq!(
+            walk(&vt7.forward_route, graph, oxnered),
+            vec![oxnered, far_loop, junction, vt6_loop, uddevalla]
+        );
+        assert_eq!(run_time(vt7), before);
+
+        let edges = project.graph.graph.edge_count();
+        let mut again = SidecarReport::default();
+        apply_sections(&mut project, &sidecar, &mut again);
+        assert_eq!(
+            (again.branches_connected, project.graph.graph.edge_count()),
+            (0, edges),
+            "the junction already reaches Öxnered through the far loop"
+        );
+    }
+
+    #[test]
+    fn two_junctions_to_one_station_each_get_their_own_branch() {
+        let (mut project, [trollhattan, oxnered, uddevalla, vt6_loop, _]) = uddevalla();
+        // F2 runs the importer's direct Trollhättan - Öxnered edge, which
+        // the game joins to the section 7.5 km out.
+        let direct = project.graph.add_track(
+            trollhattan,
+            oxnered,
+            create_tracks_with_count(1, TrackHandedness::RightHand),
+            Some(8.86),
+        );
+        let mut f2 = Line::create_from_ids(&["F2".to_string()], 0).remove(0);
+        f2.forward_route = vec![segment(direct, 60, Some(1))];
+        project.lines.push(f2);
+        let sidecar = UDDEVALLA_JUNCTION_SIDECAR.replace(
+            r#""junctions": [{"km": 8.9, "to_station": "0x31"}]"#,
+            r#""junctions": [{"km": 7.5, "to_station": "0x31"}, {"km": 8.9, "to_station": "0x31"}]"#,
+        );
+        let sidecar = parse_sidecar(&sidecar).expect("parse");
+        let mut report = SidecarReport::default();
+        apply_sections(&mut project, &sidecar, &mut report);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(report.branches_connected, 2);
+
+        let graph = &project.graph;
+        let junction_after = |from: NodeIndex| {
+            graph
+                .graph
+                .neighbors_undirected(from)
+                .find(|&n| graph.graph[n].is_junction())
+                .expect("junction")
+        };
+        let first = junction_after(trollhattan);
+        let second = junction_after(vt6_loop);
+        assert_ne!(first, second);
+        assert_eq!(
+            walk(&project.lines[2].forward_route, graph, trollhattan),
+            vec![trollhattan, first, oxnered]
+        );
+        assert_eq!(
+            walk(&project.lines[0].forward_route, graph, oxnered),
+            vec![oxnered, second, vt6_loop, uddevalla]
+        );
+    }
+
+    /// Voss -> Myrdal with a junction to Flåm, and the track bearings there.
+    const BEARING_SIDECAR: &str = r#"{
+        "schema": "nimby-railgraph-sidecar",
+        "version": 1,
+        "sections": [
+            {"from": "0x4", "to": "0x5", "length_km": 10.0,
+             "junctions": [{"km": 4.0, "to_station": "0x6",
+                            "along_bearing_deg": 200.0, "branch_bearing_deg": 75.0}]}
+        ]
+    }"#;
+
+    #[test]
+    fn junction_bearings_go_on_the_edges_at_the_junction() {
+        let mut project = Project::empty();
+        let voss = add_station(&mut project, "Voss", "0x4", 0.0);
+        let myrdal = add_station(&mut project, "Myrdal", "0x5", 200.0);
+        let flam = add_station(&mut project, "Flåm", "0x6", 200.0);
+        let single = || create_tracks_with_count(1, TrackHandedness::RightHand);
+        // Stored against the section, with bearings at both stations.
+        let host = project
+            .graph
+            .add_track(myrdal, voss, single(), Some(10.0));
+        let segment = &mut project.graph.graph[host];
+        segment.source_bearing_deg = Some(10.0);
+        segment.target_bearing_deg = Some(95.0);
+        project.graph.add_track(voss, flam, single(), Some(10.0));
+        let sidecar = parse_sidecar(BEARING_SIDECAR).expect("parse");
+        let mut report = SidecarReport::default();
+        apply_sections(&mut project, &sidecar, &mut report);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+        let graph = &project.graph;
+        let junction = graph
+            .graph
+            .node_indices()
+            .find(|&n| graph.graph[n].is_junction())
+            .expect("junction");
+        let bearings = |from, to| {
+            let segment = &graph.graph[edge(graph, from, to)];
+            (segment.source_bearing_deg, segment.target_bearing_deg)
+        };
+        assert_eq!(bearings(myrdal, junction), (Some(10.0), Some(200.0)));
+        assert_eq!(bearings(junction, voss), (Some(20.0), Some(95.0)));
+        assert_eq!(bearings(junction, flam), (Some(75.0), None));
     }
 }

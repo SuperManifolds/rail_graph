@@ -96,7 +96,9 @@ sidecar was read alongside. The importer warns when they differ.
       "km": 1.4,
       "lonlat": [11.99, 60.19],
       "to_station": "0x5e6f",
-      "flat": true
+      "flat": true,
+      "along_bearing_deg": 84.5,
+      "branch_bearing_deg": 131.0
     }
   ]
 }
@@ -123,8 +125,18 @@ sidecar was read alongside. The importer warns when they differ.
   station that is not `to`). `to_station` names the station the branch leads to; `flat: true`
   when the diverging route crosses an opposing track at grade (a conflict point), `false` for a
   flying or burrowing junction. Rail Graph splits the edge here with a junction node and adds the
-  branch edge if the importer built one from another line's stops. Optional in v1: the hook needs
-  a corridor walk to find these reliably, so the first sidecars may leave the list empty.
+  branch edge if the importer built one from another line's stops. When the importer built a path
+  from one of the section's stations to `to_station` through passing loops and junctions (a direct
+  edge, or edges joined by waypoint loops), the lines on it run along the section to the junction
+  and then over the branch. Loops on that path between the section's station and `km` leave the
+  lines' routes, edges no line uses any more are removed, and the path past the junction stays.
+  `along_bearing_deg` (optional) is the direction of the section's track at the junction toward
+  `to`, and `branch_bearing_deg` (optional) the direction of the branch where it leaves the
+  junction, both in degrees clockwise from north. They become the junction ends' `TrackSegment`
+  bearings: the half toward `to` gets `along_bearing_deg`, the half toward `from` the reverse
+  (+180), the branch edge `branch_bearing_deg`. The checker takes a junction's sides from bearings
+  only when every edge there has one. Optional in v1: the hook needs a corridor walk to find
+  these reliably, so the first sidecars may leave the list empty.
 
 ## lines[]
 
