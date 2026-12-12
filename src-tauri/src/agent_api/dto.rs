@@ -658,7 +658,7 @@ pub struct ConflictGroupDto {
 
 impl ConflictGroupDto {
     pub fn new(ids: &Ids, station_nodes: &[NodeIndex], group: &ConflictGroup) -> Self {
-        let mut conflict = ConflictDto::new(ids, station_nodes, group.first);
+        let mut conflict = ConflictDto::new(ids, station_nodes, &group.first);
         conflict.overlap_s = group.max_overlap_s;
         Self {
             conflict,
@@ -747,19 +747,23 @@ pub struct Page<T> {
 
 #[derive(Debug, Serialize)]
 pub struct ConflictPage<T> {
-    /// Matching conflicts (groups when grouped) across all pages.
+    /// Matching conflicts (groups when grouped) over the whole requested
+    /// period, listed or not.
     pub total: usize,
-    /// True when the cap was reached, so more conflicts (or groups) exist.
+    /// True when the list stops at the cap, before `total`.
     pub truncated: bool,
-    /// Matching conflicts (groups when grouped) by type, across all pages.
+    /// Matching conflicts (groups when grouped) by type, listed or not.
     pub counts_by_type: std::collections::BTreeMap<&'static str, usize>,
-    /// Matching conflicts in all groups; grouped pages only.
+    /// Every matching conflict; grouped pages only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conflicts: Option<usize>,
     pub items: Vec<T>,
     pub next_cursor: Option<String>,
     /// The rev the conflicts were detected at.
     pub rev: u64,
+    /// Conflicts (groups when grouped) in the paged list across all pages:
+    /// `total` up to the cap.
+    pub listed: usize,
 }
 
 /// A read result and the rev it was read at, under the same lock. Pass the

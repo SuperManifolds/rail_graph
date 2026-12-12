@@ -1,12 +1,15 @@
 //! Presence: what the windows show, which window an agent's view actions go
-//! to, and the log of what agents did.
+//! to, the answers windows and the owner give, and the log of what agents
+//! did.
 //!
 //! Windows report their UI state here. Agent commits, file-level project
 //! changes, view actions and status messages become activity entries, which
 //! every window shows in its sidebar and uses for highlights.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use railgraph_core::ops::Source;
 use railgraph_core::ui_actions::{
@@ -15,11 +18,20 @@ use railgraph_core::ui_actions::{
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 /// Label of the first main window.
 const FIRST_MAIN_WINDOW: &str = "main";
 /// Prefix of the labels of further main windows.
 const MAIN_WINDOW_PREFIX: &str = "main-";
+/// Longest wait for a window to answer a view action.
+const UI_ACTION_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longest wait for the owner to answer an agent's request.
+const OWNER_ANSWER_TIMEOUT: Duration = Duration::from_mins(2);
+/// Title and buttons of the dialog that asks the owner.
+const OWNER_DIALOG_TITLE: &str = "Agent request";
+const OWNER_DIALOG_ALLOW: &str = "Allow";
+const OWNER_DIALOG_REFUSE: &str = "Keep my project";
 
 /// Whether `label` names a main window (not a child editor window).
 #[must_use]
@@ -38,13 +50,17 @@ pub struct WindowInfo {
 pub trait UiHost: Send + Sync {
     /// The open main windows.
     fn main_windows(&self) -> Vec<WindowInfo>;
-    /// Deliver a view or app action to its window.
+    /// Deliver a view or app action to its window. The window answers
+    /// through [`Presence::answer_action`].
     ///
     /// # Errors
     /// When the event cannot be sent.
     fn send_ui_action(&self, envelope: &UiActionEnvelope) -> Result<(), String>;
     /// Tell every window about a new activity entry.
     fn broadcast_activity(&self, entry: &ActivityEntry);
+    /// Ask the owner to allow what `message` describes; `answer` gets true
+    /// when they do.
+    fn ask_owner(&self, message: &str, answer: Box<dyn FnOnce(bool) + Send>);
 }
 
 /// [`UiHost`] over the running Tauri app. Every window gets every event and
@@ -78,6 +94,64 @@ impl UiHost for TauriHost {
             log::warn!("Could not send agent activity: {e}");
         }
     }
+
+    fn ask_owner(&self, message: &str, answer: Box<dyn FnOnce(bool) + Send>) {
+        self.0
+            .dialog()
+            .message(message)
+            .title(OWNER_DIALOG_TITLE)
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                OWNER_DIALOG_ALLOW.to_string(),
+                OWNER_DIALOG_REFUSE.to_string(),
+            ))
+            .show(answer);
+    }
+}
+
+/// A view action waiting for its window's answer.
+struct PendingAction {
+    window: String,
+    answer: mpsc::Sender<Result<(), String>>,
+}
+
+/// The answers windows give to view actions, by action seq.
+#[derive(Default)]
+pub struct ActionReplies {
+    pending: Mutex<HashMap<u64, PendingAction>>,
+}
+
+impl ActionReplies {
+    fn lock(&self) -> MutexGuard<'_, HashMap<u64, PendingAction>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Wait for `window`'s answer to the action `seq`.
+    fn expect(&self, seq: u64, window: &str) -> mpsc::Receiver<Result<(), String>> {
+        let (answer, receiver) = mpsc::channel();
+        let window = window.to_string();
+        self.lock().insert(seq, PendingAction { window, answer });
+        receiver
+    }
+
+    /// Pass `window`'s answer on to whoever waits for the action `seq`. An
+    /// answer from another window, or to an action nobody waits for any
+    /// more, is dropped.
+    pub fn answer(&self, window: &str, seq: u64, result: Result<(), String>) {
+        let mut pending = self.lock();
+        if pending.get(&seq).is_none_or(|action| action.window != window) {
+            return;
+        }
+        if let Some(action) = pending.remove(&seq) {
+            let _ = action.answer.send(result);
+        }
+    }
+
+    fn forget(&self, seq: u64) {
+        self.lock().remove(&seq);
+    }
 }
 
 /// A main window as `get_ui_state` lists it.
@@ -96,12 +170,16 @@ struct Inner {
     last_focused: Option<String>,
     log: Vec<ActivityEntry>,
     next_seq: u64,
+    /// The seq of the last view action sent.
+    last_action_seq: u64,
 }
 
-/// UI states of the main windows and the agent activity log.
+/// UI states of the main windows, the answers to view actions and the agent
+/// activity log.
 pub struct Presence {
     host: Box<dyn UiHost>,
     inner: Mutex<Inner>,
+    replies: Arc<ActionReplies>,
 }
 
 fn unix_ms() -> u64 {
@@ -117,6 +195,44 @@ impl Presence {
         Self {
             host: Box::new(host),
             inner: Mutex::new(Inner::default()),
+            replies: Arc::default(),
+        }
+    }
+
+    /// Where windows' answers to view actions go.
+    #[cfg(test)]
+    pub fn replies(&self) -> Arc<ActionReplies> {
+        Arc::clone(&self.replies)
+    }
+
+    /// `window`'s answer to the view action `seq`.
+    pub fn answer_action(&self, window: &str, seq: u64, result: Result<(), String>) {
+        self.replies.answer(window, seq, result);
+    }
+
+    /// Ask the owner to allow what `message` describes and wait for the
+    /// answer, at most `OWNER_ANSWER_TIMEOUT`. Call it from a blocking task.
+    ///
+    /// # Errors
+    /// When the owner refuses or does not answer in time.
+    pub fn ask_owner(&self, message: &str) -> Result<(), String> {
+        let (sender, receiver) = mpsc::channel();
+        self.host.ask_owner(
+            message,
+            Box::new(move |allowed| {
+                let _ = sender.send(allowed);
+            }),
+        );
+        match receiver.recv_timeout(OWNER_ANSWER_TIMEOUT) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("the owner refused".to_string()),
+            Err(RecvTimeoutError::Timeout) => Err(format!(
+                "the owner did not answer within {} s",
+                OWNER_ANSWER_TIMEOUT.as_secs()
+            )),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err("the question to the owner closed without an answer".to_string())
+            }
         }
     }
 
@@ -199,12 +315,14 @@ impl Presence {
         self.lock().states.get(window).cloned()
     }
 
-    /// Send `action` to a window (see [`Self::resolve_window`]) and log it.
-    /// Returns the window's label.
+    /// Send `action` to a window (see [`Self::resolve_window`]), wait for the
+    /// window's answer (at most `UI_ACTION_REPLY_TIMEOUT`) and log it. Returns
+    /// the window's label. Call it from a blocking task.
     ///
     /// # Errors
     /// When the action's arguments are invalid, the window does not exist,
-    /// or the event cannot be sent.
+    /// the event cannot be sent, or the window reports an error or does not
+    /// answer in time.
     pub fn send_action(
         &self,
         source: &Source,
@@ -221,11 +339,32 @@ impl Presence {
             self.resolve_window(Some(target))?;
         }
         let name = action.name();
+        let seq = {
+            let mut inner = self.lock();
+            inner.last_action_seq += 1;
+            inner.last_action_seq
+        };
         let envelope = UiActionEnvelope {
             window: window.clone(),
             action,
+            seq,
         };
-        self.host.send_ui_action(&envelope)?;
+        let answer = self.replies.expect(seq, &window);
+        if let Err(e) = self.host.send_ui_action(&envelope) {
+            self.replies.forget(seq);
+            return Err(e);
+        }
+        match answer.recv_timeout(UI_ACTION_REPLY_TIMEOUT) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(format!("{window} could not run {name}: {e}")),
+            Err(_) => {
+                self.replies.forget(seq);
+                return Err(format!(
+                    "{window} did not confirm {name} within {} s; it may still be loading",
+                    UI_ACTION_REPLY_TIMEOUT.as_secs()
+                ));
+            }
+        }
         self.record(
             source,
             ActivityKind::UiAction,
@@ -273,21 +412,31 @@ impl Presence {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::sync::Arc;
 
     use railgraph_core::ui_actions::ACTIVITY_LOG_LIMIT;
 
-    /// Main windows, sent actions and broadcast entries of a fake app.
+    /// Main windows, sent actions, broadcast entries and questions to the
+    /// owner of a fake app. Windows answer actions with `action_answer` and
+    /// the owner answers with `owner_answer`; `None` never answers.
     #[derive(Default)]
     pub struct FakeHost {
         pub windows: Mutex<Vec<WindowInfo>>,
         pub sent: Mutex<Vec<UiActionEnvelope>>,
         pub broadcast: Mutex<Vec<ActivityEntry>>,
+        pub action_answer: Mutex<Option<Result<(), String>>>,
+        pub owner_answer: Mutex<Option<bool>>,
+        pub asked: Mutex<Vec<String>>,
+        replies: Mutex<Option<Arc<ActionReplies>>>,
     }
 
     impl FakeHost {
+        /// Windows that run every action, and an owner who allows.
         pub fn with_windows(labels: &[(&str, bool)]) -> Arc<Self> {
-            let host = Self::default();
+            let host = Self {
+                action_answer: Mutex::new(Some(Ok(()))),
+                owner_answer: Mutex::new(Some(true)),
+                ..Self::default()
+            };
             *host.windows.lock().expect("windows") = labels
                 .iter()
                 .map(|(label, focused)| WindowInfo {
@@ -296,6 +445,13 @@ pub mod tests {
                 })
                 .collect();
             Arc::new(host)
+        }
+
+        /// Presence over this app, whose windows answer to it.
+        pub fn presence(self: &Arc<Self>) -> Arc<Presence> {
+            let presence = Arc::new(Presence::new(Arc::clone(self)));
+            *self.replies.lock().expect("replies") = Some(presence.replies());
+            presence
         }
     }
 
@@ -306,6 +462,11 @@ pub mod tests {
 
         fn send_ui_action(&self, envelope: &UiActionEnvelope) -> Result<(), String> {
             self.sent.lock().expect("sent").push(envelope.clone());
+            let answer = self.action_answer.lock().expect("answer").clone();
+            let replies = self.replies.lock().expect("replies").clone();
+            if let (Some(answer), Some(replies)) = (answer, replies) {
+                replies.answer(&envelope.window, envelope.seq, answer);
+            }
             Ok(())
         }
 
@@ -314,6 +475,13 @@ pub mod tests {
                 .lock()
                 .expect("broadcast")
                 .push(entry.clone());
+        }
+
+        fn ask_owner(&self, message: &str, answer: Box<dyn FnOnce(bool) + Send>) {
+            self.asked.lock().expect("asked").push(message.to_string());
+            if let Some(allowed) = *self.owner_answer.lock().expect("owner") {
+                answer(allowed);
+            }
         }
     }
 
@@ -324,7 +492,7 @@ pub mod tests {
     #[test]
     fn actions_go_to_the_focused_window_then_the_last_focused_one() {
         let host = FakeHost::with_windows(&[("main", false), ("main-2", true)]);
-        let presence = Presence::new(Arc::clone(&host));
+        let presence = host.presence();
         assert_eq!(presence.resolve_window(None), Ok("main-2".to_string()));
 
         host.windows.lock().expect("windows")[1].focused = false;
@@ -350,7 +518,7 @@ pub mod tests {
     #[test]
     fn sending_an_action_validates_it_and_logs_it() {
         let host = FakeHost::with_windows(&[("main", true)]);
-        let presence = Presence::new(Arc::clone(&host));
+        let presence = host.presence();
         let sent = presence.send_action(&agent(), None, UiAction::OpenProjectManager);
         assert_eq!(sent, Ok("main".to_string()));
         assert_eq!(host.sent.lock().expect("sent").len(), 1);
@@ -374,9 +542,60 @@ pub mod tests {
     }
 
     #[test]
+    fn a_window_error_or_silence_fails_the_action_and_logs_nothing() {
+        let host = FakeHost::with_windows(&[("main", true)]);
+        let presence = host.presence();
+        *host.action_answer.lock().expect("answer") =
+            Some(Err("no conflict at Mon 08:15:30".to_string()));
+        let failed = presence
+            .send_action(&agent(), None, UiAction::OpenConflictList)
+            .expect_err("the window's error");
+        assert!(failed.contains("no conflict at Mon 08:15:30"), "{failed}");
+
+        *host.action_answer.lock().expect("answer") = None;
+        let silent = presence
+            .send_action(&agent(), None, UiAction::ResetView)
+            .expect_err("no answer");
+        assert!(silent.contains("did not confirm ResetView"), "{silent}");
+        assert!(presence.activity().is_empty(), "failed actions are not logged");
+
+        let sent = host.sent.lock().expect("sent").clone();
+        assert_eq!(sent.len(), 2);
+        assert_ne!(sent[0].seq, sent[1].seq, "each action has its own seq");
+        // A late answer, or one from another window, reaches nobody.
+        presence.answer_action("main", sent[1].seq, Ok(()));
+        presence.answer_action("main-2", sent[1].seq + 1, Ok(()));
+        *host.action_answer.lock().expect("answer") = Some(Ok(()));
+        assert_eq!(
+            presence.send_action(&agent(), None, UiAction::ResetView),
+            Ok("main".to_string())
+        );
+    }
+
+    #[test]
+    fn only_the_window_an_action_went_to_answers_it() {
+        let replies = ActionReplies::default();
+        let answer = replies.expect(7, "main");
+        replies.answer("main-2", 7, Err("not mine".to_string()));
+        assert!(answer.try_recv().is_err(), "another window's answer is dropped");
+        replies.answer("main", 7, Ok(()));
+        assert_eq!(answer.try_recv(), Ok(Ok(())));
+    }
+
+    #[test]
+    fn the_owner_allows_or_refuses() {
+        let host = FakeHost::with_windows(&[("main", true)]);
+        let presence = host.presence();
+        assert_eq!(presence.ask_owner("Open Bybanen?"), Ok(()));
+        *host.owner_answer.lock().expect("owner") = Some(false);
+        assert!(presence.ask_owner("Open Bybanen?").is_err());
+        assert_eq!(host.asked.lock().expect("asked").len(), 2);
+    }
+
+    #[test]
     fn child_windows_do_not_report_and_closed_windows_are_forgotten() {
         let host = FakeHost::with_windows(&[("main", true)]);
-        let presence = Presence::new(Arc::clone(&host));
+        let presence = host.presence();
         presence.report("line-editor-1", UiState::default());
         assert!(presence.ui_state("line-editor-1").is_none());
         presence.report("main", UiState::default());
@@ -388,7 +607,7 @@ pub mod tests {
     #[test]
     fn the_log_keeps_the_newest_entries_and_broadcasts_each() {
         let host = FakeHost::with_windows(&[]);
-        let presence = Presence::new(Arc::clone(&host));
+        let presence = host.presence();
         for step in 0..=ACTIVITY_LOG_LIMIT {
             presence.record(
                 &agent(),

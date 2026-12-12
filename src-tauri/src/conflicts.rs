@@ -7,7 +7,8 @@ use std::collections::HashSet;
 
 use petgraph::stable_graph::{EdgeIndex, NodeIndex};
 use railgraph_core::conflict::{
-    detect_line_conflicts, Conflict, SerializableConflictContext, StationCrossing,
+    detect_line_conflicts, detect_line_conflicts_into, Conflict, SerializableConflictContext,
+    StationCrossing,
 };
 use railgraph_core::models::{Line, Project, ProjectSettings, RailwayGraph};
 use railgraph_core::train_journey::TrainJourney;
@@ -109,6 +110,48 @@ pub enum JourneyOrder {
     Stable,
 }
 
+/// The nodes in the order the detector numbers stations: `station_nodes[i]`
+/// is the node the detector calls station `i`.
+#[must_use]
+pub fn station_nodes(graph: &RailwayGraph) -> Vec<NodeIndex> {
+    graph.graph.node_indices().collect()
+}
+
+/// The journeys of the lines in `line_ids` (narrowed to `view_edges`) on
+/// `day`, in `order`, and the detector context for them with the project's
+/// conflict settings and the lines' train lengths.
+fn prepare(
+    input: &ConflictInput,
+    line_ids: &HashSet<uuid::Uuid>,
+    day: Option<chrono::Weekday>,
+    view_edges: Option<&[usize]>,
+    order: JourneyOrder,
+) -> (Vec<TrainJourney>, SerializableConflictContext) {
+    let lines = select_lines(input, line_ids, view_edges);
+    let mut journeys = journeys(&input.graph, &lines, day);
+    if order == JourneyOrder::Stable {
+        journeys.sort_by(|a, b| {
+            (a.departure_time, &a.train_number, a.id).cmp(&(b.departure_time, &b.train_number, b.id))
+        });
+    }
+    let station_indices = station_nodes(&input.graph)
+        .into_iter()
+        .enumerate()
+        .map(|(position, node)| (node, position))
+        .collect();
+    let context = SerializableConflictContext::from_graph(
+        &input.graph,
+        station_indices,
+        input.settings.station_margin,
+        input.settings.minimum_separation,
+        input.settings.ignore_same_direction_platform_conflicts,
+    )
+    .with_spacing(input.settings.minimum_headway, input.settings.junction_clearance)
+    .with_handedness(input.settings.track_handedness)
+    .with_lines(&lines);
+    (journeys, context)
+}
+
 /// Detect conflicts between the lines in `line_ids`, using the project's
 /// conflict settings and the lines' train lengths. Detection stops after
 /// `cap` conflicts.
@@ -121,34 +164,26 @@ pub fn detect(
     order: JourneyOrder,
     cap: usize,
 ) -> ConflictReport {
-    let lines = select_lines(input, line_ids, view_edges);
-    let mut journeys = journeys(&input.graph, &lines, day);
-    if order == JourneyOrder::Stable {
-        journeys.sort_by(|a, b| {
-            (a.departure_time, &a.train_number, a.id).cmp(&(b.departure_time, &b.train_number, b.id))
-        });
-    }
-    let station_nodes: Vec<NodeIndex> = input.graph.graph.node_indices().collect();
-    let station_indices = station_nodes
-        .iter()
-        .enumerate()
-        .map(|(position, &node)| (node, position))
-        .collect();
-    let context = SerializableConflictContext::from_graph(
-        &input.graph,
-        station_indices,
-        input.settings.station_margin,
-        input.settings.minimum_separation,
-        input.settings.ignore_same_direction_platform_conflicts,
-    )
-    .with_spacing(input.settings.minimum_headway, input.settings.junction_clearance)
-    .with_handedness(input.settings.track_handedness)
-    .with_lines(&lines)
-    .with_max_conflicts(cap);
-    let (conflicts, crossings) = detect_line_conflicts(&journeys, &context);
+    let (journeys, context) = prepare(input, line_ids, day, view_edges, order);
+    let (conflicts, crossings) =
+        detect_line_conflicts(&journeys, &context.with_max_conflicts(cap));
     ConflictReport {
         conflicts,
         crossings,
-        station_nodes,
+        station_nodes: station_nodes(&input.graph),
     }
+}
+
+/// Like [`detect`], with no cap: every conflict goes to `sink` as it is
+/// found and none is kept. Stations are numbered as [`station_nodes`] does.
+pub fn detect_into(
+    input: &ConflictInput,
+    line_ids: &HashSet<uuid::Uuid>,
+    day: Option<chrono::Weekday>,
+    view_edges: Option<&[usize]>,
+    order: JourneyOrder,
+    sink: impl FnMut(Conflict),
+) {
+    let (journeys, context) = prepare(input, line_ids, day, view_edges, order);
+    detect_line_conflicts_into(&journeys, &context, sink);
 }

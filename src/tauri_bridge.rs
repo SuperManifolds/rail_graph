@@ -827,6 +827,15 @@ pub async fn agent_api_mcp_command() -> Result<String, String> {
         .ok_or_else(|| "No command returned".to_string())
 }
 
+/// Replace the agent API token; the old one stops working at once.
+///
+/// # Errors
+/// Returns an error if the Tauri command fails.
+pub async fn agent_api_regenerate_token() -> Result<(), String> {
+    invoke_json("agent_api_regenerate_token", &JsValue::UNDEFINED).await?;
+    Ok(())
+}
+
 /// # Errors
 /// Returns an error if the Tauri command fails.
 pub async fn agent_file_roots() -> Result<Vec<String>, String> {
@@ -897,6 +906,17 @@ pub async fn listen_agent_ui_actions(
         }
     })
     .await
+}
+
+/// Tell the backend whether this window ran the agent's action `seq`:
+/// `error` is `None` when it did.
+///
+/// # Errors
+/// Returns an error if the Tauri command fails.
+pub async fn answer_ui_action(seq: u64, error: Option<String>) -> Result<(), String> {
+    let args = js_args(&serde_json::json!({ "seq": seq, "error": error }))?;
+    invoke_json("answer_ui_action", &args).await?;
+    Ok(())
 }
 
 /// Listen for new agent activity entries.

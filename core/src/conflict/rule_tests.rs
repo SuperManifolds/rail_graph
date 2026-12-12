@@ -923,6 +923,21 @@ fn detection_stops_at_the_cap_given() {
     assert_eq!(capped.len(), 3);
 }
 
+#[test]
+fn a_sink_receives_every_conflict_whatever_the_cap() {
+    let net = fork(false);
+    let journeys: Vec<TrainJourney> = (0..6).flat_map(|i| merging(&net, 5 * i)).collect();
+    let (all, _) = detect_line_conflicts(&journeys, &context(&net.graph));
+    assert!(all.len() > 3);
+    let mut received = Vec::new();
+    detect_line_conflicts_into(
+        &journeys,
+        &context(&net.graph).with_max_conflicts(3),
+        |conflict| received.push(conflict),
+    );
+    assert_eq!(received, all);
+}
+
 fn grouped_conflict(
     time: NaiveDateTime,
     edge: Option<usize>,
@@ -975,7 +990,11 @@ fn conflicts_group_by_type_place_lines_and_directions() {
         conflicts.push(grouped_conflict(at(h, m, 0), Some(14), (r40, r45), 10));
     }
 
-    let groups = group_conflicts(&conflicts);
+    let mut grouping = ConflictGroups::default();
+    for conflict in &conflicts {
+        grouping.add(conflict);
+    }
+    let groups = grouping.into_groups();
     assert_eq!(groups.len(), 4);
     let hourly = groups
         .iter()

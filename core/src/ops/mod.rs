@@ -244,8 +244,6 @@ pub enum OpError {
     StaleId(String),
     NotFound(String),
     InvalidArgument(String),
-    /// A heavy op found the project changed twice while it computed.
-    Busy,
     /// The backend could not finish the commit.
     Internal(String),
     /// The caller expected the project at another rev: it changed since the
@@ -269,7 +267,6 @@ impl fmt::Display for OpError {
             }
             Self::NotFound(id) => write!(f, "{id} not found"),
             Self::InvalidArgument(message) => write!(f, "invalid argument: {message}"),
-            Self::Busy => f.write_str("the project changed while the op ran; retry"),
             Self::Internal(message) => write!(f, "internal error: {message}"),
             Self::StaleRev { expected, current } if !same_session_revs(*expected, *current) => write!(
                 f,

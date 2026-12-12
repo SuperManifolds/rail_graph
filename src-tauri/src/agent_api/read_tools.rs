@@ -1,8 +1,8 @@
 //! Read-only MCP tools over the canonical project.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{NaiveTime, Weekday};
 use petgraph::stable_graph::{EdgeIndex, NodeIndex};
@@ -21,7 +21,7 @@ use super::dto::{
     ProjectSummary, SectionDto, SettingsDto, StationSectionDto, UndoHistoryDto, ViewDto,
 };
 use railgraph_core::import::nimby_sidecar::station_sections;
-use railgraph_core::conflict::{group_conflicts, Conflict, DEFAULT_MAX_CONFLICTS};
+use railgraph_core::conflict::{Conflict, ConflictGroup, ConflictGroups, DEFAULT_MAX_CONFLICTS};
 use crate::conflicts::{self, ConflictInput};
 use super::presence::Presence;
 use crate::file_access::SharedRoots;
@@ -34,9 +34,11 @@ pub const MAX_PAGE_LIMIT: usize = 500;
 const DEFAULT_PAGE_LIMIT: usize = 100;
 /// Accepted formats of `from`/`to` times of day.
 const TIME_FORMATS: [&str; 2] = ["%H:%M:%S", "%H:%M"];
-/// Largest `cap` of `get_conflicts`. Grouped calls detect up to this many
-/// conflicts before grouping them.
+/// Largest `cap` of `get_conflicts`: the most conflicts (or groups) its
+/// list holds. Totals count every conflict whatever the cap.
 pub const MAX_CONFLICT_CAP: usize = 200_000;
+/// `get_conflicts` runs kept for later pages and repeat calls.
+const CONFLICT_RUNS_KEPT: usize = 4;
 
 /// Name the server reports to MCP clients.
 const SERVER_NAME: &str = "railgraph";
@@ -46,18 +48,21 @@ changes when the object at that index changes, so re-read ids after edits. Lines
 line:<uuid>, view:<uuid> and folder:<uuid>. Ids and revs belong to one app session: after the app restarts, \
 read them again. list_nodes, list_sections, list_station_sections, get_journeys, get_conflicts, \
 get_station_crossings and export_nimby_timetable page with limit (at most 500) and cursor and return \
-next_cursor; a cursor holds the rev it was read at and is refused once the project changes, so start again \
-without one, and it only continues the tool and filters (every parameter but limit) that returned it. \
-list_lines, list_views, list_folders, list_projects and list_trash return everything at once. \
-Every read of project data returns rev, the rev it read: pass it as expected_rev to a write tool to apply \
-the write only to the project as read. \
-Write tools (edit_line, edit_schedule, edit_infrastructure, edit_layout, edit_folders, edit_views, \
-edit_settings, edit_legend, import, apply_ops) apply ops atomically as one step on the undo stack the \
-owner shares; an error result means nothing changed. manage_projects opens, creates, copies and deletes \
-project files; deleted projects stay in the trash for 30 days (list_trash, restore_from_trash). File \
-paths must sit in a folder the owner listed in Settings. undo and redo step through the shared history. \
-get_ui_state shows what a window displays, ui_action does view and app actions there (tabs, zoom, editors, \
-selection), and agent_status tells the owner what you are doing; the owner sees each step in an activity log. \
+next_cursor; a cursor is refused once project data changes (display options and folder collapse do not \
+count), so start again without one, and it only continues the tool and filters (every parameter but limit) \
+that returned it. list_lines, list_views, list_folders, list_projects and list_trash return everything at once. \
+Every read of project data returns rev, the rev it read. Write tools (edit_line, edit_schedule, \
+edit_infrastructure, edit_layout, edit_folders, edit_views, edit_settings, edit_legend, import, apply_ops) \
+and undo and redo require expected_rev, the rev of the read the write is based on: a call without it is \
+refused, and at another rev nothing changes. Write tools apply ops atomically as one step on the undo stack \
+the owner shares; an error result means nothing changed. manage_projects opens, creates, copies and deletes \
+project files; New, Load and SaveAs ask the owner first and wait up to 2 minutes for the answer. Deleted \
+projects stay in the trash for 30 days (list_trash, restore_from_trash), and a file an export replaces is \
+kept in the trash as well. File paths must sit in a folder the owner listed in Settings. undo and redo step \
+through the shared history (read get_undo_history for the rev). get_ui_state shows what a window displays, \
+ui_action does view and app actions there (tabs, zoom, editors, selection) and waits up to 2 s for the \
+window to confirm, and agent_status tells the owner what you are doing; the owner sees each step in an \
+activity log. \
 solve_timetable proposes a periodic timetable as ops for apply_ops and applies nothing. \
 export_nimby_timetable returns the timetable keyed by NIMBY ids for writing back into NIMBY Rails.";
 
@@ -71,6 +76,8 @@ pub struct AgentServer {
     /// Window UI states and the activity log.
     pub(super) presence: Arc<Presence>,
     pub(super) tool_router: ToolRouter<Self>,
+    /// Recent `get_conflicts` runs.
+    conflict_runs: Arc<ConflictRuns>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, schemars::JsonSchema)]
@@ -128,8 +135,8 @@ pub struct JourneysParams {
 pub struct ConflictsParams {
     /// Day of the week, for example "monday". Default: the whole week.
     pub day: Option<String>,
-    /// Most conflicts to detect, 1 to 200000; with `group`, most groups to
-    /// return. Default 9999.
+    /// Most conflicts to list, 1 to 200000; with `group`, most groups to
+    /// list. Default 9999. Totals count every match whatever the cap.
     pub cap: Option<usize>,
     /// One row per type, section or node, line pair and directions, with
     /// `count`, `first_time` and `period`. Paging and `cap` apply to groups.
@@ -270,8 +277,8 @@ impl<'a> CursorParts<'a> {
     }
 }
 
-/// Offset and size of one page, the rev of the list the cursor pages, and
-/// the tool and filters it belongs to.
+/// Offset and size of one page, the data rev (`ReadView::data_rev`) of the
+/// list the cursor pages, and the tool and filters it belongs to.
 pub(super) struct PageRequest {
     offset: usize,
     limit: usize,
@@ -336,35 +343,36 @@ impl PageRequest {
         self.cursor_rev.is_none()
     }
 
-    /// Refuse a cursor made at another rev than `rev`, where the list may
-    /// have shifted.
-    pub(super) fn check_rev(&self, rev: u64) -> Result<(), String> {
+    /// Refuse a cursor made at another data rev than `data_rev`, where the
+    /// list may have shifted. Commits that change no project data (display
+    /// options, folder collapse) keep cursors valid.
+    pub(super) fn check_rev(&self, data_rev: u64) -> Result<(), String> {
         match self.cursor_rev {
-            Some(then) if !same_session_revs(then, rev) => Err(format!(
-                "the cursor is from another app session (the project is at rev {rev}): start again without a cursor"
+            Some(then) if !same_session_revs(then, data_rev) => Err(format!(
+                "the cursor is from another app session (the project is at data rev {data_rev}): start again without a cursor"
             )),
-            Some(then) if then != rev => Err(format!(
-                "the project changed since this list was read (rev {then}, now {rev}): start again without a cursor"
+            Some(then) if then != data_rev => Err(format!(
+                "the project data changed since this list was read (data rev {then}, now {data_rev}): start again without a cursor"
             )),
             _ => Ok(()),
         }
     }
 
     /// The cursor of the page starting at `offset` of this tool's list,
-    /// read at `rev`.
-    pub(super) fn cursor(&self, rev: u64, offset: usize) -> String {
+    /// read at `data_rev`.
+    pub(super) fn cursor(&self, data_rev: u64, offset: usize) -> String {
         let PageScope { tool, filters } = self.scope;
         let separator = CURSOR_SEPARATOR;
-        format!("{tool}{separator}{filters:016x}{separator}{rev}{separator}{offset}")
+        format!("{tool}{separator}{filters:016x}{separator}{data_rev}{separator}{offset}")
     }
 
     /// The page's index range within `len` items and the cursor for the
-    /// next page of the list read at `rev`. A cursor whose offset is past
-    /// the list's last item is refused.
+    /// next page of the list read at `data_rev`. A cursor whose offset is
+    /// past the list's last item is refused.
     pub(super) fn bounds(
         &self,
         len: usize,
-        rev: u64,
+        data_rev: u64,
     ) -> Result<(std::ops::Range<usize>, Option<String>), String> {
         if !self.is_first() && self.offset >= len {
             return Err(format!(
@@ -374,25 +382,25 @@ impl PageRequest {
         }
         let start = self.offset.min(len);
         let end = start.saturating_add(self.limit).min(len);
-        let next = (end < len).then(|| self.cursor(rev, end));
+        let next = (end < len).then(|| self.cursor(data_rev, end));
         Ok((start..end, next))
     }
 
     /// The page's slice of `items` and the cursor for the next page.
-    fn slice<'a, T>(&self, items: &'a [T], rev: u64) -> Result<(&'a [T], Option<String>), String> {
-        let (range, next) = self.bounds(items.len(), rev)?;
+    fn slice<'a, T>(&self, items: &'a [T], data_rev: u64) -> Result<(&'a [T], Option<String>), String> {
+        let (range, next) = self.bounds(items.len(), data_rev)?;
         Ok((&items[range], next))
     }
 
-    /// The page of `items` read at `rev`, with their total.
-    fn page<T>(&self, mut items: Vec<T>, rev: u64) -> Result<Page<T>, String> {
+    /// The page of `items` read at `view`'s revs, with their total.
+    fn page<T>(&self, mut items: Vec<T>, view: &ReadView) -> Result<Page<T>, String> {
         let total = items.len();
-        let (range, next_cursor) = self.bounds(total, rev)?;
+        let (range, next_cursor) = self.bounds(total, view.data_rev)?;
         Ok(Page {
             total,
             items: items.drain(range).collect(),
             next_cursor,
-            rev,
+            rev: view.rev,
         })
     }
 }
@@ -487,14 +495,181 @@ impl ConflictQuery {
     }
 }
 
-/// A conflict detection run and what is needed to name its objects.
+/// What a detection run reads under the project lock.
+struct DetectionInput {
+    input: ConflictInput,
+    line_ids: HashSet<uuid::Uuid>,
+    edges: Option<Vec<usize>>,
+    generations: railgraph_core::ops::IdGenerations,
+    /// The revs of the project the run read.
+    rev: u64,
+    data_rev: u64,
+}
+
+/// A capped conflict detection run and what is needed to name its objects.
 struct Detection {
     report: conflicts::ConflictReport,
     generations: railgraph_core::ops::IdGenerations,
     graph: railgraph_core::models::RailwayGraph,
-    edges: Option<Vec<usize>>,
-    /// The rev of the project the run read.
     rev: u64,
+    data_rev: u64,
+}
+
+/// The conflicts a `get_conflicts` call asks for: in its time window, of its
+/// types, on its sections or at their end nodes.
+struct ConflictFilter<'a> {
+    query: &'a ConflictQuery,
+    station_nodes: &'a [NodeIndex],
+    edges: Option<HashSet<usize>>,
+    edge_nodes: HashSet<NodeIndex>,
+}
+
+impl<'a> ConflictFilter<'a> {
+    fn new(
+        query: &'a ConflictQuery,
+        graph: &railgraph_core::models::RailwayGraph,
+        edges: Option<&[usize]>,
+        station_nodes: &'a [NodeIndex],
+    ) -> Self {
+        let edge_nodes = edges
+            .iter()
+            .copied()
+            .flatten()
+            .filter_map(|&e| graph.graph.edge_endpoints(EdgeIndex::new(e)))
+            .flat_map(|(a, b)| [a, b])
+            .collect();
+        Self {
+            query,
+            station_nodes,
+            edges: edges.map(|e| e.iter().copied().collect()),
+            edge_nodes,
+        }
+    }
+
+    fn on_edges(&self, conflict: &Conflict) -> bool {
+        let Some(edges) = &self.edges else { return true };
+        if let Some(edge) = conflict.edge_index {
+            return edges.contains(&edge);
+        }
+        self.station_nodes
+            .get(conflict.station1_idx)
+            .is_some_and(|n| self.edge_nodes.contains(n))
+    }
+
+    fn matches(&self, conflict: &Conflict) -> bool {
+        self.query.window.contains(conflict.time.time())
+            && self
+                .query
+                .types
+                .as_ref()
+                .is_none_or(|t| t.contains(dto::conflict_type_name(conflict.conflict_type)))
+            && self.on_edges(conflict)
+    }
+}
+
+/// Every matching conflict of a run, counted (and grouped when asked)
+/// without keeping it; the list keeps the first `cap`.
+struct ConflictTally {
+    total: usize,
+    counts_by_type: BTreeMap<&'static str, usize>,
+    /// The first `cap` matching conflicts in detection order; empty when
+    /// grouping.
+    listed: Vec<Conflict>,
+    groups: Option<ConflictGroups>,
+    cap: usize,
+}
+
+impl ConflictTally {
+    fn new(cap: usize, grouped: bool) -> Self {
+        Self {
+            total: 0,
+            counts_by_type: BTreeMap::new(),
+            listed: Vec::new(),
+            groups: grouped.then(ConflictGroups::default),
+            cap,
+        }
+    }
+
+    fn add(&mut self, conflict: Conflict) {
+        self.total += 1;
+        *self
+            .counts_by_type
+            .entry(dto::conflict_type_name(conflict.conflict_type))
+            .or_insert(0) += 1;
+        if let Some(groups) = &mut self.groups {
+            groups.add(&conflict);
+        } else if self.listed.len() < self.cap {
+            self.listed.push(conflict);
+        }
+    }
+}
+
+/// A whole-period `get_conflicts` run, ready to page, and what is needed to
+/// name its objects.
+struct ConflictRun {
+    /// Every matching conflict.
+    total: usize,
+    counts_by_type: BTreeMap<&'static str, usize>,
+    /// Flat runs: the first `cap` matching conflicts, sorted by time.
+    listed: Vec<Conflict>,
+    /// Grouped runs: every group, ordered by its first conflict.
+    groups: Vec<ConflictGroup>,
+    station_nodes: Vec<NodeIndex>,
+    generations: railgraph_core::ops::IdGenerations,
+    graph: railgraph_core::models::RailwayGraph,
+}
+
+/// What a run answers: the data rev it read, the call's filters (period
+/// and cap included) and whether it groups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunKey {
+    data_rev: u64,
+    scope: PageScope,
+    grouped: bool,
+}
+
+/// The last `CONFLICT_RUNS_KEPT` `get_conflicts` runs, so pages and repeat
+/// calls skip detection until project data changes (which moves the data
+/// rev and so misses every kept run). Shared by every request.
+#[derive(Default)]
+pub struct ConflictRuns {
+    /// Oldest first.
+    entries: Mutex<VecDeque<(RunKey, Arc<ConflictRun>)>>,
+    /// How many runs detection has made.
+    #[cfg(test)]
+    detections: std::sync::atomic::AtomicUsize,
+}
+
+impl ConflictRuns {
+    fn lock(&self) -> MutexGuard<'_, VecDeque<(RunKey, Arc<ConflictRun>)>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The run kept for `key`, which becomes the newest.
+    fn get(&self, key: &RunKey) -> Option<Arc<ConflictRun>> {
+        let mut entries = self.lock();
+        let position = entries.iter().position(|(kept, _)| kept == key)?;
+        let entry = entries.remove(position)?;
+        let run = Arc::clone(&entry.1);
+        entries.push_back(entry);
+        Some(run)
+    }
+
+    /// Keep `run` for `key`, dropping the oldest run when full.
+    fn insert(&self, key: RunKey, run: Arc<ConflictRun>) {
+        let mut entries = self.lock();
+        entries.retain(|(kept, _)| *kept != key);
+        if entries.len() == CONFLICT_RUNS_KEPT {
+            entries.pop_front();
+        }
+        entries.push_back((key, run));
+    }
+}
+
+fn time_order(a: &Conflict, b: &Conflict) -> std::cmp::Ordering {
+    (a.time, &a.journey1_id, &a.journey2_id).cmp(&(b.time, &b.journey1_id, &b.journey2_id))
 }
 
 pub(super) async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, ErrorData> {
@@ -515,7 +690,16 @@ impl AgentServer {
                 + Self::ui_tool_router()
                 + Self::solver_tool_router()
                 + Self::export_tool_router(),
+            conflict_runs: Arc::default(),
         }
+    }
+
+    /// Share `runs` with the other servers of the same app, so each request
+    /// reuses earlier `get_conflicts` runs.
+    #[must_use]
+    pub fn with_conflict_runs(mut self, runs: Arc<ConflictRuns>) -> Self {
+        self.conflict_runs = runs;
+        self
     }
 
     fn summary(view: &ReadView) -> ProjectSummary {
@@ -643,14 +827,14 @@ impl AgentServer {
             params.limit,
             params.cursor.as_deref(),
         )?;
-        let (input, line_ids, generations, rev) = self.state.read(|view| {
-            page.check_rev(view.rev)?;
+        let (input, line_ids, generations, (rev, data_rev)) = self.state.read(|view| {
+            page.check_rev(view.data_rev)?;
             let line_ids = parse_line_ids(view, params.line_ids.as_deref())?;
             Ok::<_, String>((
                 ConflictInput::from_project(view.project),
                 line_ids,
                 view.generations.clone(),
-                view.rev,
+                (view.rev, view.data_rev),
             ))
         })?;
         let lines: Vec<_> = input
@@ -670,7 +854,7 @@ impl AgentServer {
             generations: &generations,
             graph: &input.graph,
         };
-        let (items, next_cursor) = page.slice(&journeys, rev)?;
+        let (items, next_cursor) = page.slice(&journeys, data_rev)?;
         Ok(Page {
             total: journeys.len(),
             items: items.iter().map(|j| JourneyDto::new(&ids, j)).collect(),
@@ -679,159 +863,188 @@ impl AgentServer {
         })
     }
 
-    /// Detect conflicts and crossings for the given lines and day.
+    /// Read what a detection run needs under the lock, after checking the
+    /// page's cursor.
+    fn detection_input(
+        &self,
+        (line_ids, edge_ids): (Option<&[String]>, Option<&[String]>),
+        page: &PageRequest,
+    ) -> Result<DetectionInput, String> {
+        self.state.read(|view| {
+            page.check_rev(view.data_rev)?;
+            Ok(DetectionInput {
+                input: ConflictInput::from_project(view.project),
+                line_ids: parse_line_ids(view, line_ids)?,
+                edges: parse_edge_ids(view, edge_ids)?,
+                generations: view.generations.clone(),
+                rev: view.rev,
+                data_rev: view.data_rev,
+            })
+        })
+    }
+
+    /// Detect conflicts and crossings for the given lines and day, up to
+    /// `cap` conflicts.
     fn detect(
         &self,
         day: Option<&str>,
-        (line_ids, edge_ids): (Option<&[String]>, Option<&[String]>),
+        ids: (Option<&[String]>, Option<&[String]>),
         cap: usize,
         page: &PageRequest,
     ) -> Result<Detection, String> {
         let day = parse_day(day)?;
-        let (input, line_ids, edges, generations, rev) = self.state.read(|view| {
-            page.check_rev(view.rev)?;
-            Ok::<_, String>((
-                ConflictInput::from_project(view.project),
-                parse_line_ids(view, line_ids)?,
-                parse_edge_ids(view, edge_ids)?,
-                view.generations.clone(),
-                view.rev,
-            ))
-        })?;
+        let read = self.detection_input(ids, page)?;
         let report = conflicts::detect(
-            &input,
-            &line_ids,
+            &read.input,
+            &read.line_ids,
             day,
-            edges.as_deref(),
+            read.edges.as_deref(),
             conflicts::JourneyOrder::Stable,
             cap,
         );
         Ok(Detection {
             report,
-            generations,
-            graph: input.graph,
-            edges,
-            rev,
+            generations: read.generations,
+            graph: read.input.graph,
+            rev: read.rev,
+            data_rev: read.data_rev,
         })
     }
 
-    /// Conflicts in the query's window, of its types, on its sections,
-    /// sorted by time.
-    fn matching_conflicts<'a>(detection: &'a Detection, query: &ConflictQuery) -> Vec<&'a Conflict> {
-        let graph = &detection.graph;
-        let edge_set: Option<HashSet<usize>> =
-            detection.edges.as_ref().map(|e| e.iter().copied().collect());
-        let edge_nodes: HashSet<NodeIndex> = detection
-            .edges
-            .iter()
-            .flatten()
-            .filter_map(|&e| graph.graph.edge_endpoints(EdgeIndex::new(e)))
-            .flat_map(|(a, b)| [a, b])
-            .collect();
-        let on_edges = |c: &Conflict| {
-            let Some(edge_set) = &edge_set else { return true };
-            if let Some(edge) = c.edge_index {
-                return edge_set.contains(&edge);
-            }
-            detection
-                .report
-                .station_nodes
-                .get(c.station1_idx)
-                .is_some_and(|n| edge_nodes.contains(n))
+    /// The whole-period run of a `get_conflicts` call (grouped when
+    /// `grouped`), kept from an earlier call at the same data rev or made
+    /// now, and the revs read.
+    fn conflict_run(
+        &self,
+        params: &ConflictsParams,
+        query: &ConflictQuery,
+        grouped: bool,
+    ) -> Result<(Arc<ConflictRun>, u64, u64), String> {
+        let (rev, data_rev) = self.state.read(|view| {
+            query.page.check_rev(view.data_rev)?;
+            Ok::<_, String>((view.rev, view.data_rev))
+        })?;
+        let key = |data_rev| RunKey {
+            data_rev,
+            scope: ConflictQuery::scope(params),
+            grouped,
         };
-        let mut matching: Vec<_> = detection
-            .report
-            .conflicts
-            .iter()
-            .filter(|c| query.window.contains(c.time.time()))
-            .filter(|c| {
-                query
-                    .types
-                    .as_ref()
-                    .is_none_or(|t| t.contains(dto::conflict_type_name(c.conflict_type)))
-            })
-            .filter(|c| on_edges(c))
-            .collect();
-        matching.sort_by(|a, b| {
-            (a.time, &a.journey1_id, &a.journey2_id).cmp(&(b.time, &b.journey1_id, &b.journey2_id))
-        });
-        matching
+        if let Some(run) = self.conflict_runs.get(&key(data_rev)) {
+            return Ok((run, rev, data_rev));
+        }
+        let (run, rev, data_rev) = self.detect_run(params, query, grouped)?;
+        let run = Arc::new(run);
+        self.conflict_runs.insert(key(data_rev), Arc::clone(&run));
+        Ok((run, rev, data_rev))
     }
 
-    fn detect_for(&self, params: &ConflictsParams, query: &ConflictQuery, cap: usize) -> Result<Detection, String> {
-        self.detect(
-            params.day.as_deref(),
+    /// Detect every conflict of a `get_conflicts` call over its whole
+    /// period and tally (and group when `grouped`) those it asks for.
+    fn detect_run(
+        &self,
+        params: &ConflictsParams,
+        query: &ConflictQuery,
+        grouped: bool,
+    ) -> Result<(ConflictRun, u64, u64), String> {
+        let day = parse_day(params.day.as_deref())?;
+        let read = self.detection_input(
             (params.line_ids.as_deref(), params.edge_ids.as_deref()),
-            cap,
             &query.page,
-        )
+        )?;
+        #[cfg(test)]
+        self.conflict_runs
+            .detections
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let station_nodes = conflicts::station_nodes(&read.input.graph);
+        let mut tally = ConflictTally::new(query.cap, grouped);
+        {
+            let filter =
+                ConflictFilter::new(query, &read.input.graph, read.edges.as_deref(), &station_nodes);
+            conflicts::detect_into(
+                &read.input,
+                &read.line_ids,
+                day,
+                read.edges.as_deref(),
+                conflicts::JourneyOrder::Stable,
+                |conflict| {
+                    if filter.matches(&conflict) {
+                        tally.add(conflict);
+                    }
+                },
+            );
+        }
+        let mut listed = tally.listed;
+        listed.sort_by(time_order);
+        let run = ConflictRun {
+            total: tally.total,
+            counts_by_type: tally.counts_by_type,
+            listed,
+            groups: tally.groups.map(ConflictGroups::into_groups).unwrap_or_default(),
+            station_nodes,
+            generations: read.generations,
+            graph: read.input.graph,
+        };
+        Ok((run, read.rev, read.data_rev))
     }
 
+    /// Matching conflicts over the whole period: exact `total` and
+    /// `counts_by_type`, and a time-sorted list of the first `cap`, paged.
     fn conflicts_page(&self, params: &ConflictsParams) -> Result<ConflictPage<ConflictDto>, String> {
         let query = ConflictQuery::parse(params)?;
-        let detection = self.detect_for(params, &query, query.cap)?;
-        let truncated = detection.report.conflicts.len() >= query.cap;
-        let matching = Self::matching_conflicts(&detection, &query);
-        let mut counts_by_type = BTreeMap::new();
-        for conflict in &matching {
-            *counts_by_type
-                .entry(dto::conflict_type_name(conflict.conflict_type))
-                .or_insert(0) += 1;
-        }
+        let (run, rev, data_rev) = self.conflict_run(params, &query, false)?;
         let ids = Ids {
-            generations: &detection.generations,
-            graph: &detection.graph,
+            generations: &run.generations,
+            graph: &run.graph,
         };
-        let (items, next_cursor) = query.page.slice(&matching, detection.rev)?;
+        let (items, next_cursor) = query.page.slice(&run.listed, data_rev)?;
         Ok(ConflictPage {
-            total: matching.len(),
-            truncated,
-            counts_by_type,
+            total: run.total,
+            truncated: run.listed.len() < run.total,
+            counts_by_type: run.counts_by_type.clone(),
             conflicts: None,
             items: items
                 .iter()
-                .map(|c| ConflictDto::new(&ids, &detection.report.station_nodes, c))
+                .map(|c| ConflictDto::new(&ids, &run.station_nodes, c))
                 .collect(),
             next_cursor,
-            rev: detection.rev,
+            rev,
+            listed: run.listed.len(),
         })
     }
 
-    /// Matching conflicts grouped by type, place, line pair and directions.
-    /// Detection runs up to `MAX_CONFLICT_CAP`; `cap` limits the groups.
+    /// Matching conflicts over the whole period grouped by type, place,
+    /// line pair and directions; `cap` limits the groups listed.
     fn conflict_groups_page(
         &self,
         params: &ConflictsParams,
     ) -> Result<ConflictPage<ConflictGroupDto>, String> {
         let query = ConflictQuery::parse(params)?;
-        let detection = self.detect_for(params, &query, MAX_CONFLICT_CAP)?;
-        let matching = Self::matching_conflicts(&detection, &query);
-        let mut groups = group_conflicts(matching.iter().copied());
-        let truncated =
-            detection.report.conflicts.len() >= MAX_CONFLICT_CAP || groups.len() > query.cap;
-        groups.truncate(query.cap);
+        let (run, rev, data_rev) = self.conflict_run(params, &query, true)?;
         let mut counts_by_type = BTreeMap::new();
-        for group in &groups {
+        for group in &run.groups {
             *counts_by_type
                 .entry(dto::conflict_type_name(group.first.conflict_type))
                 .or_insert(0) += 1;
         }
+        let total = run.groups.len();
+        let groups = &run.groups[..total.min(query.cap)];
         let ids = Ids {
-            generations: &detection.generations,
-            graph: &detection.graph,
+            generations: &run.generations,
+            graph: &run.graph,
         };
-        let (items, next_cursor) = query.page.slice(&groups, detection.rev)?;
+        let (items, next_cursor) = query.page.slice(groups, data_rev)?;
         Ok(ConflictPage {
-            total: groups.len(),
-            truncated,
+            total,
+            truncated: groups.len() < total,
             counts_by_type,
-            conflicts: Some(groups.iter().map(|g| g.count).sum()),
+            conflicts: Some(run.total),
             items: items
                 .iter()
-                .map(|g| ConflictGroupDto::new(&ids, &detection.report.station_nodes, g))
+                .map(|g| ConflictGroupDto::new(&ids, &run.station_nodes, g))
                 .collect(),
             next_cursor,
-            rev: detection.rev,
+            rev,
+            listed: groups.len(),
         })
     }
 
@@ -848,7 +1061,7 @@ impl AgentServer {
             generations,
             graph,
             rev,
-            ..
+            data_rev,
         } = self.detect(
             params.day.as_deref(),
             (params.line_ids.as_deref(), None),
@@ -867,7 +1080,7 @@ impl AgentServer {
             generations: &generations,
             graph: &graph,
         };
-        let (items, next_cursor) = page.slice(&matching, rev)?;
+        let (items, next_cursor) = page.slice(&matching, data_rev)?;
         Ok(Page {
             total: matching.len(),
             items: items
@@ -896,8 +1109,8 @@ impl AgentServer {
         let scope = PageScope::new("list_nodes", &filters);
         respond(PageRequest::parse(scope, params.limit, params.cursor.as_deref()).and_then(|page| {
             self.state.read(|view| {
-                page.check_rev(view.rev)?;
-                page.page(Self::nodes(view, &params), view.rev)
+                page.check_rev(view.data_rev)?;
+                page.page(Self::nodes(view, &params), view)
             })
         }))
     }
@@ -910,8 +1123,8 @@ impl AgentServer {
         let scope = PageScope::new("list_sections", &());
         respond(PageRequest::parse(scope, params.limit, params.cursor.as_deref()).and_then(|page| {
             self.state.read(|view| {
-                page.check_rev(view.rev)?;
-                page.page(Self::sections(view), view.rev)
+                page.check_rev(view.data_rev)?;
+                page.page(Self::sections(view), view)
             })
         }))
     }
@@ -963,8 +1176,8 @@ impl AgentServer {
         respond(
             run_blocking(move || {
                 state.read(|view| {
-                    page.check_rev(view.rev)?;
-                    page.page(Self::station_sections(view), view.rev)
+                    page.check_rev(view.data_rev)?;
+                    page.page(Self::station_sections(view), view)
                 })
             })
             .await?,
@@ -1012,15 +1225,15 @@ impl AgentServer {
         respond(run_blocking(move || server.journeys_page(&params)).await?)
     }
 
-    #[tool(description = "Scheduling conflicts between lines, sorted by time, with total, truncated (cap reached) and counts_by_type. Paged. \
+    #[tool(description = "Scheduling conflicts between lines, sorted by time. total and counts_by_type count every matching conflict over the whole requested period; the paged list holds up to cap of them (listed), and truncated is true when it holds fewer than total. \
 Types: head_on, overtaking, block_violation (single track; per block when the section has blocks), platform_violation, \
 invalid_meet (a single-track meet at a station with no loop and under two platforms, on one platform, or on a platform shorter than a train), \
 platform_too_short (a stop at a platform shorter than the train), headway (same-direction trains on one track closer than the minimum headway, \
 or in one block), junction (crossing or merging movements through a flat junction within the junction clearance). \
 Each item names line1/line2 (line:<uuid>), direction1/direction2 (forward or return) and overlap_s, the seconds the two occupations overlap. \
-cap (default 9999, at most 200000) stops detection. group: true returns one row per type, section or node, line pair and directions \
-with count, first_time and period (seconds between occurrences, null when irregular), plus conflicts (the total); overlap_s is the group's \
-longest, and cap and paging apply to groups.")]
+cap defaults to 9999, at most 200000. group: true returns one row per type, section or node, line pair and directions \
+with count, first_time and period (seconds between occurrences, null when irregular), plus conflicts (every matching conflict); overlap_s is the group's \
+longest, total and counts_by_type count groups, and cap and paging apply to groups.")]
     async fn get_conflicts(
         &self,
         Parameters(params): Parameters<ConflictsParams>,
@@ -1064,7 +1277,7 @@ pub mod tests {
     const CAP: usize = 100;
 
     fn test_presence() -> Arc<Presence> {
-        Arc::new(Presence::new(FakeHost::with_windows(&[("main", true)])))
+        FakeHost::with_windows(&[("main", true)]).presence()
     }
     const RUN_MINUTES: i64 = 5;
     const HEADWAY_MINUTES: i64 = 1;
@@ -1129,7 +1342,8 @@ pub mod tests {
         };
         let first = server.conflicts_page(&params).expect("first page");
         assert!(first.truncated, "more than the cap must be reported as truncated");
-        assert!(first.total >= DEFAULT_MAX_CONFLICTS);
+        assert!(first.total > DEFAULT_MAX_CONFLICTS);
+        assert_eq!(first.listed, DEFAULT_MAX_CONFLICTS);
         assert_eq!(first.counts_by_type.values().sum::<usize>(), first.total);
         assert_eq!(first.items.len(), PAGE);
 
@@ -1144,8 +1358,8 @@ pub mod tests {
             pages += 1;
             cursor = page.next_cursor;
         }
-        assert_eq!(seen, first.total);
-        assert_eq!(pages, first.total.div_ceil(PAGE));
+        assert_eq!(seen, first.listed);
+        assert_eq!(pages, first.listed.div_ceil(PAGE));
 
         params.cursor = None;
         params.limit = Some(MAX_PAGE_LIMIT + 1);
@@ -1176,7 +1390,7 @@ pub mod tests {
     }
 
     #[test]
-    fn the_cap_stops_detection_and_marks_the_list_truncated() {
+    fn the_cap_limits_the_list_and_marks_it_truncated() {
         let (state, _events) = state_with_events(crowded_single_track(1));
         let server = AgentServer::new(state, SharedRoots::default(), test_presence());
         let mut params = ConflictsParams {
@@ -1187,7 +1401,8 @@ pub mod tests {
         };
         let page = server.conflicts_page(&params).expect("page");
         assert!(page.truncated);
-        assert_eq!(page.total, CAP);
+        assert_eq!((page.listed, page.items.len()), (CAP, CAP));
+        assert!(page.total > CAP);
         assert!(page.conflicts.is_none());
         params.cap = Some(0);
         assert!(server.conflicts_page(&params).is_err());
@@ -1234,8 +1449,130 @@ pub mod tests {
             ..window
         };
         let capped = server.conflict_groups_page(&one).expect("capped");
-        assert_eq!((capped.total, capped.items.len()), (1, 1));
+        assert_eq!((capped.listed, capped.items.len()), (1, 1));
+        assert_eq!(capped.total, grouped.total, "every group counts");
+        assert_eq!(capped.conflicts, grouped.conflicts);
         assert!(capped.truncated);
+    }
+
+    /// Monday's conflicts of `project`'s visible lines, every one detected.
+    fn every_monday_conflict(server: &AgentServer) -> usize {
+        let (input, lines) = server.state.read(|view| {
+            let lines = view.project.lines.iter().map(|line| line.id).collect();
+            (ConflictInput::from_project(view.project), lines)
+        });
+        conflicts::detect(&input, &lines, Some(Weekday::Mon), None, conflicts::JourneyOrder::Stable, usize::MAX)
+            .conflicts
+            .len()
+    }
+
+    #[test]
+    fn totals_and_groups_count_every_conflict_past_the_cap() {
+        let (state, _events) = state_with_events(crowded_single_track(LINE_COUNT));
+        let server = AgentServer::new(state, SharedRoots::default(), test_presence());
+        let every = every_monday_conflict(&server);
+        assert!(every > MAX_CONFLICT_CAP / 10, "the fixture is large: {every}");
+        let params = ConflictsParams {
+            day: Some("monday".to_string()),
+            cap: Some(CAP),
+            limit: Some(PAGE),
+            ..ConflictsParams::default()
+        };
+        let flat = server.conflicts_page(&params).expect("flat");
+        assert_eq!(flat.total, every);
+        assert_eq!(flat.counts_by_type.values().sum::<usize>(), every);
+        assert_eq!(flat.listed, CAP);
+        let grouped = server
+            .conflict_groups_page(&ConflictsParams {
+                group: Some(true),
+                ..params
+            })
+            .expect("grouped");
+        assert_eq!(grouped.conflicts, Some(every));
+        assert!(grouped.total > CAP, "{} groups", grouped.total);
+        assert_eq!(grouped.listed, CAP);
+        assert_eq!(grouped.counts_by_type.values().sum::<usize>(), grouped.total);
+    }
+
+    #[test]
+    fn pages_and_repeat_calls_reuse_a_run_until_project_data_changes() {
+        let (state, _events) = state_with_events(crowded_single_track(1));
+        let server = AgentServer::new(state, SharedRoots::default(), test_presence());
+        let detections = || {
+            server
+                .conflict_runs
+                .detections
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let first = server.conflicts_page(&monday(CAP, None)).expect("first page");
+        assert_eq!(detections(), 1);
+        let cursor = first.next_cursor.clone().expect("more pages");
+        server.conflicts_page(&monday(CAP, Some(&cursor))).expect("second page");
+        let again = server.conflicts_page(&monday(CAP, None)).expect("repeat");
+        assert_eq!((again.total, again.listed), (first.total, first.listed));
+        assert_eq!(detections(), 1, "the second page and the repeat reuse the run");
+        let grouped = ConflictsParams {
+            group: Some(true),
+            ..monday(CAP, None)
+        };
+        server.conflict_groups_page(&grouped).expect("grouped");
+        assert_eq!(detections(), 2, "other filters run detection");
+
+        let window = railgraph_core::ops::Source::Window("main".to_string());
+        let hide_conflicts = railgraph_core::ops::Op::Legend(
+            railgraph_core::ops::LegendOp::SetShowConflicts { show: false },
+        );
+        server.state.commit(&window, "Hide conflicts", &[hide_conflicts]).expect("legend");
+        let after_display = server.conflicts_page(&monday(CAP, None)).expect("after legend");
+        assert_eq!(detections(), 2, "a display change keeps the run");
+        assert_eq!(after_display.rev, rev(1), "the page carries the current rev");
+
+        let margin = railgraph_core::ops::Op::Settings(
+            railgraph_core::ops::SettingsOp::SetStationMargin { seconds: 45 },
+        );
+        server.state.commit(&window, "Margin", &[margin]).expect("margin");
+        server.conflicts_page(&monday(CAP, None)).expect("after a data edit");
+        assert_eq!(detections(), 3, "a data edit runs detection again");
+
+        for day in ["tuesday", "wednesday", "thursday", "friday"] {
+            let other_day = ConflictsParams {
+                day: Some(day.to_string()),
+                ..monday(CAP, None)
+            };
+            server.conflicts_page(&other_day).expect("another day");
+        }
+        server.conflicts_page(&monday(CAP, None)).expect("evicted");
+        assert_eq!(detections(), 8, "four newer runs pushed Monday out");
+    }
+
+    #[test]
+    fn a_display_change_keeps_a_cursor_and_a_data_edit_refuses_it() {
+        let (state, _events) = state_with_events(crowded_single_track(1));
+        let server = AgentServer::new(state, SharedRoots::default(), test_presence());
+        let first = server.conflicts_page(&monday(CAP, None)).expect("first page");
+        let cursor = first.next_cursor.expect("more pages");
+        let window = railgraph_core::ops::Source::Window("main".to_string());
+        let hide_conflicts = railgraph_core::ops::Op::Legend(
+            railgraph_core::ops::LegendOp::SetShowConflicts { show: false },
+        );
+        server
+            .state
+            .commit(&window, "Hide conflicts", &[hide_conflicts])
+            .expect("legend");
+        let next = server
+            .conflicts_page(&monday(CAP, Some(&cursor)))
+            .expect("a display change keeps the cursor");
+        assert_eq!(next.rev, rev(1), "the page carries the new rev");
+        assert_eq!(next.total, first.total);
+
+        let margin = railgraph_core::ops::Op::Settings(
+            railgraph_core::ops::SettingsOp::SetStationMargin { seconds: 45 },
+        );
+        server.state.commit(&window, "Margin", &[margin]).expect("margin");
+        let refused = server
+            .conflicts_page(&monday(CAP, Some(&cursor)))
+            .expect_err("a data edit");
+        assert!(refused.contains("changed since"), "{refused}");
     }
 
     #[test]

@@ -259,7 +259,7 @@ pub async fn undo(
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<Option<String>, String> {
     let source = Source::parse(window.label());
-    in_call_order(&state, move |project| project.undo(&source)).await
+    in_call_order(&state, move |project| project.undo(&source, None)).await
 }
 
 /// Redo the newest undone change, after earlier undo, redo and metadata
@@ -271,7 +271,7 @@ pub async fn redo(
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<Option<String>, String> {
     let source = Source::parse(window.label());
-    in_call_order(&state, move |project| project.redo(&source)).await
+    in_call_order(&state, move |project| project.redo(&source, None)).await
 }
 
 /// Save per-window metadata (viewport states, window layouts) into the
@@ -307,6 +307,21 @@ pub fn report_ui_state(
     ui_state: UiState,
 ) {
     state.presence.report(window.label(), ui_state);
+}
+
+/// The calling window's answer to the view action `seq`: `error` is `None`
+/// when it ran.
+#[allow(clippy::needless_pass_by_value)]
+#[tauri::command]
+pub fn answer_ui_action(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, crate::AppState>,
+    seq: u64,
+    error: Option<String>,
+) {
+    state
+        .presence
+        .answer_action(window.label(), seq, error.map_or(Ok(()), Err));
 }
 
 /// The agent activity log, oldest first.

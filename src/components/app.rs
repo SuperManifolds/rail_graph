@@ -441,13 +441,20 @@ fn listen_for_agent_activity(agent: AgentActivity) {
     });
 }
 
-/// Run the view actions the agent sends to this window.
+/// Run the view actions the agent sends to this window and tell the backend
+/// whether each ran.
 fn listen_for_agent_actions(window_label: String) {
     spawn_local(async move {
         let listening = crate::tauri_bridge::listen_agent_ui_actions(move |envelope| {
-            if envelope.window == window_label {
-                ui_dispatch::run(envelope.action);
+            if envelope.window != window_label {
+                return;
             }
+            let error = ui_dispatch::try_run(envelope.action).err();
+            spawn_local(async move {
+                if let Err(e) = crate::tauri_bridge::answer_ui_action(envelope.seq, error).await {
+                    leptos::logging::error!("Failed to answer the agent's action: {e}");
+                }
+            });
         })
         .await;
         if let Err(e) = listening {

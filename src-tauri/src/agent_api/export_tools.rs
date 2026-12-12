@@ -89,12 +89,12 @@ fn first_page_list<T>(items: Vec<T>, cap: usize, page: &PageRequest) -> (Vec<T>,
     (items.into_iter().take(cap).collect(), total)
 }
 
-/// One page of the export read at `rev`. Lines go in while the whole
-/// result, with the longest cursor it could carry, stays within
+/// One page of the export read at `rev` and `data_rev`. Lines go in while
+/// the whole result, with the longest cursor it could carry, stays within
 /// `MAX_PAGE_BYTES`; the page's first line always goes in.
 fn result(
     export: NimbyExport,
-    (rev, since_rev): (u64, Option<u64>),
+    (rev, data_rev, since_rev): (u64, u64, Option<u64>),
     changed_only: bool,
     page: &PageRequest,
 ) -> Result<ExportResult, String> {
@@ -108,7 +108,7 @@ fn result(
         .filter(|(_, line)| !changed_only || line.changed)
         .collect();
     let total = lines.len();
-    let (range, next_cursor) = page.bounds(total, rev)?;
+    let (range, next_cursor) = page.bounds(total, data_rev)?;
     let (not_exportable, not_exportable_total) =
         first_page_list(not_exportable, MAX_NOT_EXPORTABLE_LISTED, page);
     let (broken_shifts, broken_shifts_total) =
@@ -119,7 +119,7 @@ fn result(
         lines: BTreeMap::new(),
         not_exportable,
         total,
-        next_cursor: Some(page.cursor(rev, total)),
+        next_cursor: Some(page.cursor(data_rev, total)),
         broken_shifts,
         broken_shifts_total,
         not_exportable_total,
@@ -134,7 +134,7 @@ fn result(
     {
         let size = json_bytes(&id) + json_bytes(&line) + MAP_ENTRY_OVERHEAD_BYTES;
         if !out.lines.is_empty() && bytes + size > MAX_PAGE_BYTES {
-            out.next_cursor = Some(page.cursor(rev, index));
+            out.next_cursor = Some(page.cursor(data_rev, index));
             break;
         }
         bytes += size;
@@ -146,7 +146,7 @@ fn result(
 #[tool_router(router = export_tool_router, vis = "pub(super)")]
 impl AgentServer {
     #[tool(
-        description = "Export the timetable for writing back into NIMBY Rails, keyed by NIMBY ids, for lines imported from NIMBY. Per NIMBY line id: template, [arrival, departure] seconds from the run start per NIMBY stop index (the line's stop list, waypoints included), which give the running times and dwells of the game's line stops; runs, by schedule id then shift id, [run index in the shift, departure], the departure being the run's departure from its first stop in local week seconds (Monday 00:00 is 0, the schedule's tz_delta_s already added; subtract it for the save) or null when Rail Graph no longer runs it; changed, template_changed and departures_changed, true when these differ from the import, or from the project at since_rev, so only changed lines need writing. A run covers both directions, so shifting one direction changes the dwell where the line turns. Departures added in Rail Graph, and headway, day and schedule-mode changes, are not exported. A NIMBY shift chains the runs one train makes, often of several lines: broken_shifts (first page, at most 50 of broken_shifts_total) lists runs in a row of a shift where the earlier run now ends after the next starts (gap_s negative, imported_gap_s as imported), so retime those lines together or change the shift in the game. not_exportable (first page, at most 50 of not_exportable_total) lists lines made in Rail Graph, imported before the export existed, or exporting a NIMBY line another line already exports, with names and reasons. rev is the rev read: pass it as since_rev next time. Paged: 10 lines by default and at most 30,000 bytes of JSON per page; next_cursor is valid until the project changes and only for this tool with the same line_ids, since_rev and changed_only. Returns JSON; writes no file."
+        description = "Export the timetable for writing back into NIMBY Rails, keyed by NIMBY ids, for lines imported from NIMBY. Per NIMBY line id: template, [arrival, departure] seconds from the run start per NIMBY stop index (the line's stop list, waypoints included), which give the running times and dwells of the game's line stops; runs, by schedule id then shift id, [run index in the shift, departure], the departure being the run's departure from its first stop in local week seconds (Monday 00:00 is 0, the schedule's tz_delta_s already added; subtract it for the save) or null when Rail Graph no longer runs it; changed, template_changed and departures_changed, true when these differ from the import, or from the project at since_rev, so only changed lines need writing. A run covers both directions, so shifting one direction changes the dwell where the line turns. Departures added in Rail Graph, and headway, day and schedule-mode changes, are not exported. A NIMBY shift chains the runs one train makes, often of several lines: broken_shifts (first page, at most 50 of broken_shifts_total) lists runs in a row of a shift where the earlier run now ends after the next starts (gap_s negative, imported_gap_s as imported), so retime those lines together or change the shift in the game. not_exportable (first page, at most 50 of not_exportable_total) lists lines made in Rail Graph, imported before the export existed, or exporting a NIMBY line another line already exports, with names and reasons. rev is the rev read: pass it as since_rev next time. Paged: 10 lines by default and at most 30,000 bytes of JSON per page; next_cursor is valid until the project data changes and only for this tool with the same line_ids, since_rev and changed_only. Returns JSON; writes no file."
     )]
     async fn export_nimby_timetable(
         &self,
@@ -160,7 +160,7 @@ impl AgentServer {
                 params.cursor.as_deref(),
                 DEFAULT_EXPORT_LIMIT,
             )?;
-            page.check_rev(view.rev)?;
+            page.check_rev(view.data_rev)?;
             let lines: Option<HashSet<uuid::Uuid>> = params
                 .line_ids
                 .as_deref()
@@ -170,9 +170,9 @@ impl AgentServer {
                 .since_rev
                 .map(|rev| view.export_history.at(rev, view.rev))
                 .transpose()?;
-            Ok((view.project.clone(), view.rev, lines, since, page))
+            Ok((view.project.clone(), (view.rev, view.data_rev), lines, since, page))
         });
-        let (project, rev, lines, since, page) = match read {
+        let (project, (rev, data_rev), lines, since, page) = match read {
             Ok(read) => read,
             Err(message) => return respond::<()>(Err(message)),
         };
@@ -180,7 +180,7 @@ impl AgentServer {
         let since_rev = params.since_rev;
         let exported = run_blocking(move || {
             let export = nimby::export(&project, lines.as_ref(), since.as_deref());
-            result(export, (rev, since_rev), changed_only, &page)
+            result(export, (rev, data_rev, since_rev), changed_only, &page)
         })
         .await?;
         respond(exported)
@@ -269,7 +269,7 @@ mod tests {
             )
             .expect("page");
             let first = page.is_first();
-            let result = result(crowded_export(), (REV, None), false, &page).expect("result");
+            let result = result(crowded_export(), (REV, REV, None), false, &page).expect("result");
             let bytes = serde_json::to_vec(&result).expect("json").len();
             assert!(bytes <= MAX_PAGE_BYTES, "page {pages} is {bytes} bytes");
             assert!(!result.lines.is_empty());

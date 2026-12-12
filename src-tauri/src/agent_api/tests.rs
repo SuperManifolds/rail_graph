@@ -70,7 +70,8 @@ fn stop(handle: server::ServerHandle) {
 /// Presence over a fake app with one focused main window, `main`.
 fn presence() -> (Arc<FakeHost>, Arc<Presence>) {
     let host = FakeHost::with_windows(&[("main", true)]);
-    (Arc::clone(&host), Arc::new(Presence::new(host)))
+    let presence = host.presence();
+    (host, presence)
 }
 
 fn fixture() -> Project {
@@ -142,6 +143,13 @@ fn post(addr: SocketAddr, body: &str, extra_headers: &[(&str, &str)]) -> HttpRes
     HttpResponse { status, body }
 }
 
+/// The token test servers require.
+fn token() -> super::auth::SharedToken {
+    let token = super::auth::SharedToken::default();
+    token.set(TOKEN);
+    token
+}
+
 fn authorized() -> (&'static str, String) {
     ("Authorization", format!("Bearer {TOKEN}"))
 }
@@ -156,7 +164,7 @@ fn server_requires_token_rejects_browsers_and_serves_read_tools() {
     let project = fixture();
     let node_count = project.graph.graph.node_count();
     let (state, _events) = state_with_events(project);
-    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, TOKEN)).expect("start");
+    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, token())).expect("start");
     let addr = handle.addr;
     assert!(addr.ip().is_loopback());
     let (auth_name, auth_value) = authorized();
@@ -252,7 +260,7 @@ fn every_project_read_returns_the_rev_it_read() {
     let project = fixture();
     let line_id = format!("line:{}", project.lines[0].id);
     let (state, _events) = state_with_events(project);
-    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, TOKEN)).expect("start");
+    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, token())).expect("start");
     let (auth_name, auth_value) = authorized();
     let auth = [(auth_name, auth_value.as_str())];
     let call = |id, name, arguments: &serde_json::Value| json(&post(handle.addr, &tool_call(id, name, arguments), &auth));
@@ -271,7 +279,7 @@ fn every_project_read_returns_the_rev_it_read() {
     for (name, read) in revs_read(100) {
         assert_eq!(read, rev(0), "{name}");
     }
-    let margin = serde_json::json!({"ops": [{"group": "settings", "op": "SetStationMargin", "seconds": 45}], "label": "Margin"});
+    let margin = serde_json::json!({"ops": [{"group": "settings", "op": "SetStationMargin", "seconds": 45}], "label": "Margin", "expected_rev": rev(0)});
     let applied = call(120, "apply_ops", &margin);
     assert_eq!(applied["result"]["isError"], false, "apply: {applied}");
     for (name, read) in revs_read(130) {
@@ -286,18 +294,32 @@ fn edit_line_commits_one_agent_undo_entry() {
     let project = fixture();
     let line_id = format!("line:{}", project.lines[0].id);
     let (state, _events) = state_with_events(project);
-    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, TOKEN)).expect("start");
+    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, token())).expect("start");
     let (auth_name, auth_value) = authorized();
     let auth = [(auth_name, auth_value.as_str())];
     let call = |id, name, arguments: serde_json::Value| {
         json(&post(handle.addr, &tool_call(id, name, &arguments), &auth))
     };
 
-    let rename = serde_json::json!({
-        "ops": [{"op": "SetLineField", "line": line_id, "field": {"field": "name", "value": "R10"}}],
-        "label": "Rename L1 to R10"
-    });
-    let edited = call(10, "edit_line", rename);
+    let rename = |expected_rev: Option<u64>| {
+        let mut call = serde_json::json!({
+            "ops": [{"op": "SetLineField", "line": line_id, "field": {"field": "name", "value": "R10"}}],
+            "label": "Rename L1 to R10"
+        });
+        if let Some(expected_rev) = expected_rev {
+            call["expected_rev"] = expected_rev.into();
+        }
+        call
+    };
+    let unguarded = call(9, "edit_line", rename(None));
+    assert_eq!(unguarded["result"]["isError"], true, "a write without expected_rev: {unguarded}");
+    let message = unguarded["result"]["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(message.contains("expected_rev is required"), "{message}");
+    let unchanged = call(8, "get_line", serde_json::json!({"line": line_id}));
+    assert_eq!(unchanged["result"]["structuredContent"]["name"], "L1", "nothing changed");
+    assert_eq!(unchanged["result"]["structuredContent"]["rev"], rev(0));
+
+    let edited = call(10, "edit_line", rename(Some(rev(0))));
     assert_eq!(edited["result"]["isError"], false, "edit: {edited}");
     assert_eq!(edited["result"]["structuredContent"]["rev"], rev(1));
 
@@ -318,7 +340,8 @@ fn edit_line_commits_one_agent_undo_entry() {
 
     // An error the agent can act on comes back as a tool error and changes nothing.
     let unknown = serde_json::json!({
-        "ops": [{"op": "DeleteLine", "line": format!("line:{}", uuid::Uuid::nil())}]
+        "ops": [{"op": "DeleteLine", "line": format!("line:{}", uuid::Uuid::nil())}],
+        "expected_rev": rev(1)
     });
     let failed = call(13, "edit_line", unknown);
     assert_eq!(failed["result"]["isError"], true, "failed: {failed}");
@@ -341,7 +364,7 @@ fn edit_infrastructure_round_trips_and_stale_ids_fail() {
         let index = view.project.graph.get_station_index("Arna").expect("arna");
         view.generations.node_id(index).to_string()
     });
-    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, TOKEN)).expect("start");
+    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, token())).expect("start");
     let (auth_name, auth_value) = authorized();
     let auth = [(auth_name, auth_value.as_str())];
     let call = |id, name, arguments: serde_json::Value| {
@@ -350,7 +373,8 @@ fn edit_infrastructure_round_trips_and_stale_ids_fail() {
 
     let rename = serde_json::json!({
         "ops": [{"op": "EditStation", "node": arna, "field": {"field": "name", "value": "Arna stasjon"}}],
-        "label": "Rename Arna"
+        "label": "Rename Arna",
+        "expected_rev": rev(0)
     });
     let edited = call(20, "edit_infrastructure", rename);
     assert_eq!(edited["result"]["isError"], false, "edit: {edited}");
@@ -367,13 +391,13 @@ fn edit_infrastructure_round_trips_and_stale_ids_fail() {
         "the renamed station keeps its id: {nodes}"
     );
 
-    let delete = serde_json::json!({"ops": [{"op": "DeleteStation", "node": arna}]});
-    let deleted = call(22, "edit_infrastructure", delete.clone());
+    let delete = |expected_rev: u64| serde_json::json!({"ops": [{"op": "DeleteStation", "node": arna}], "expected_rev": expected_rev});
+    let deleted = call(22, "edit_infrastructure", delete(rev(1)));
     assert_eq!(deleted["result"]["isError"], false, "delete: {deleted}");
-    let again = call(23, "edit_infrastructure", delete);
+    let again = call(23, "edit_infrastructure", delete(rev(2)));
     assert_eq!(again["result"]["isError"], true, "stale: {again}");
 
-    let layout = serde_json::json!({"ops": [{"op": "AutoLayout", "scope": "all"}]});
+    let layout = serde_json::json!({"ops": [{"op": "AutoLayout", "scope": "all"}], "expected_rev": rev(2)});
     let laid_out = call(24, "edit_layout", layout);
     assert_eq!(laid_out["result"]["isError"], false, "layout: {laid_out}");
 
@@ -396,7 +420,7 @@ fn edit_folders_round_trips_and_file_tools_need_a_root() {
     let line_id = format!("line:{}", project.lines[0].id);
     let (state, _events) = state_with_events(project);
     let roots = SharedRoots::default();
-    let handle = tauri::async_runtime::block_on(server::start(state, roots.clone(), presence().1, 0, TOKEN))
+    let handle = tauri::async_runtime::block_on(server::start(state, roots.clone(), presence().1, 0, token()))
         .expect("start");
     let (auth_name, auth_value) = authorized();
     let auth = [(auth_name, auth_value.as_str())];
@@ -406,7 +430,8 @@ fn edit_folders_round_trips_and_file_tools_need_a_root() {
 
     let create = serde_json::json!({
         "ops": [{"op": "CreateFolder", "name": "Vossebanen", "color": "#cc3300", "parent": null}],
-        "label": "Add Vossebanen folder"
+        "label": "Add Vossebanen folder",
+        "expected_rev": rev(0)
     });
     let created = call(30, "edit_folders", create);
     assert_eq!(created["result"]["isError"], false, "create: {created}");
@@ -417,7 +442,8 @@ fn edit_folders_round_trips_and_file_tools_need_a_root() {
     assert!(folder_id.starts_with("folder:"), "{folder_id}");
 
     let move_line = serde_json::json!({
-        "ops": [{"op": "MoveItem", "item": line_id, "into": folder_id}]
+        "ops": [{"op": "MoveItem", "item": line_id, "into": folder_id}],
+        "expected_rev": rev(1)
     });
     let moved = call(31, "edit_folders", move_line);
     assert_eq!(moved["result"]["isError"], false, "move: {moved}");
@@ -432,7 +458,7 @@ fn edit_folders_round_trips_and_file_tools_need_a_root() {
         "folders: {folders}"
     );
 
-    let settings = serde_json::json!({"ops": [{"op": "SetStationMargin", "seconds": 90}]});
+    let settings = serde_json::json!({"ops": [{"op": "SetStationMargin", "seconds": 90}], "expected_rev": rev(2)});
     let set = call(34, "edit_settings", settings);
     assert_eq!(set["result"]["isError"], false, "settings: {set}");
 
@@ -475,7 +501,7 @@ fn ui_tools_reach_windows_and_feed_the_activity_log() {
         SharedRoots::default(),
         Arc::clone(&presence),
         0,
-        TOKEN,
+        token(),
     ))
     .expect("start");
     let (auth_name, auth_value) = authorized();
@@ -504,6 +530,13 @@ fn ui_tools_reach_windows_and_feed_the_activity_log() {
     let sent = host.sent.lock().expect("sent").clone();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].action.name(), "OpenLineEditor");
+
+    // The window's error, or no answer, comes back to the agent.
+    *host.action_answer.lock().expect("answer") = Some(Err("the conflict list is empty".to_string()));
+    let failed = call(141, "ui_action", serde_json::json!({"action": {"action": "OpenConflictList"}}));
+    assert_eq!(failed["result"]["isError"], true, "failed: {failed}");
+    assert!(failed["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("the conflict list is empty"));
+    *host.action_answer.lock().expect("answer") = Some(Ok(()));
 
     // Bad arguments are refused before anything reaches a window.
     let bad = call(
@@ -535,7 +568,7 @@ fn ui_tools_reach_windows_and_feed_the_activity_log() {
     assert_eq!(content["windows"][0]["reported"], true);
 
     // Undo with nothing to undo reports no step.
-    let undo = call(45, "undo", serde_json::json!({}));
+    let undo = call(45, "undo", serde_json::json!({"expected_rev": rev(0)}));
     assert_eq!(undo["result"]["isError"], false, "undo: {undo}");
     assert!(undo["result"]["structuredContent"]["step"].is_null());
 
@@ -562,7 +595,7 @@ fn ui_tools_reach_windows_and_feed_the_activity_log() {
     assert_eq!((chains["items"][0]["from_name"].clone(), chains["items"][0]["to_name"].clone()), ("Bergen".into(), "Arna".into()));
     assert_eq!(chains["items"][0]["distance_km"], 8.0);
     let rename = serde_json::json!({"group": "settings", "op": "SetStationMargin", "seconds": 45});
-    let renamed = call(49, "apply_ops", serde_json::json!({"ops": [rename], "label": "Margin"}));
+    let renamed = call(49, "apply_ops", serde_json::json!({"ops": [rename], "label": "Margin", "expected_rev": rev(0)}));
     assert_eq!(renamed["result"]["isError"], false, "apply: {renamed}");
     let old_cursor = call(50, "list_nodes", serde_json::json!({"limit": 2, "cursor": cursor}));
     assert_eq!(old_cursor["result"]["isError"], true, "a cursor from before a change: {old_cursor}");
@@ -587,7 +620,7 @@ fn agent_commits_and_project_file_ops_show_in_the_activity_log() {
         SharedRoots::default(),
         Arc::clone(&presence),
         0,
-        TOKEN,
+        token(),
     ))
     .expect("start");
     let (auth_name, auth_value) = authorized();
@@ -598,7 +631,8 @@ fn agent_commits_and_project_file_ops_show_in_the_activity_log() {
 
     let rename = serde_json::json!({
         "ops": [{"op": "SetLineField", "line": line_id, "field": {"field": "name", "value": "R10"}}],
-        "label": "Rename L1 to R10"
+        "label": "Rename L1 to R10",
+        "expected_rev": rev(0)
     });
     let edited = call(50, "edit_line", rename);
     assert_eq!(edited["result"]["isError"], false, "edit: {edited}");
@@ -609,7 +643,12 @@ fn agent_commits_and_project_file_ops_show_in_the_activity_log() {
     assert_eq!(log[0].touched, vec![line_id.clone()]);
     assert_eq!(host.broadcast.lock().expect("broadcast").len(), 1);
 
-    let undone = call(51, "undo", serde_json::json!({}));
+    let unguarded = call(54, "undo", serde_json::json!({}));
+    assert_eq!(unguarded["result"]["isError"], true, "undo without expected_rev: {unguarded}");
+    let old_rev_undo = call(55, "undo", serde_json::json!({"expected_rev": rev(0)}));
+    assert_eq!(old_rev_undo["result"]["isError"], true, "undo at an old rev: {old_rev_undo}");
+    assert_eq!(presence.activity().len(), 1, "nothing undone");
+    let undone = call(51, "undo", serde_json::json!({"expected_rev": rev(1)}));
     assert_eq!(
         undone["result"]["structuredContent"]["step"], "agent: Rename L1 to R10",
         "undo: {undone}"
@@ -653,7 +692,7 @@ fn import_tool_reads_a_sidecar_only_inside_the_file_roots() {
     let (state, _events) = state_with_events(Project::empty());
     let roots = SharedRoots::default();
     roots.set(vec![inside.clone()]);
-    let handle = tauri::async_runtime::block_on(server::start(state, roots, presence().1, 0, TOKEN))
+    let handle = tauri::async_runtime::block_on(server::start(state, roots, presence().1, 0, token()))
         .expect("start");
     let (auth_name, auth_value) = authorized();
     let auth = [(auth_name, auth_value.as_str())];
@@ -665,7 +704,7 @@ fn import_tool_reads_a_sidecar_only_inside_the_file_roots() {
             "op": "ImportNimby",
             "path": path(&inside, "export.json"),
             "sidecar_path": sidecar_path
-        }})
+        }, "expected_rev": rev(0)})
     };
 
     let refused = call(60, import(path(&outside, "sidecar.json")));
@@ -679,10 +718,10 @@ fn import_tool_reads_a_sidecar_only_inside_the_file_roots() {
         .len();
     assert_eq!(warnings, 5, "import: {imported}");
 
-    let apply = serde_json::json!({"op": {"op": "ApplySidecar", "path": path(&inside, "sidecar.json")}});
+    let apply = serde_json::json!({"op": {"op": "ApplySidecar", "path": path(&inside, "sidecar.json")}, "expected_rev": rev(1)});
     let applied = call(62, apply);
     assert_eq!(applied["result"]["isError"], false, "apply: {applied}");
-    let outside_apply = serde_json::json!({"op": {"op": "ApplySidecar", "path": path(&outside, "sidecar.json")}});
+    let outside_apply = serde_json::json!({"op": {"op": "ApplySidecar", "path": path(&outside, "sidecar.json")}, "expected_rev": rev(2)});
     let refused = call(63, outside_apply);
     assert_eq!(refused["result"]["isError"], true, "apply outside the roots: {refused}");
 
@@ -693,7 +732,7 @@ fn import_tool_reads_a_sidecar_only_inside_the_file_roots() {
 #[test]
 fn get_conflicts_groups_and_caps_over_http() {
     let (state, _events) = state_with_events(crowded_single_track(1));
-    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, TOKEN)).expect("start");
+    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, token())).expect("start");
     let (auth_name, auth_value) = authorized();
     let auth = [(auth_name, auth_value.as_str())];
     let call = |id, arguments: serde_json::Value| {
@@ -706,7 +745,8 @@ fn get_conflicts_groups_and_caps_over_http() {
     );
     assert_eq!(grouped["result"]["isError"], false, "grouped: {grouped}");
     let content = &grouped["result"]["structuredContent"];
-    assert_eq!(content["total"], 2, "grouped: {content}");
+    assert_eq!(content["listed"], 2, "grouped: {content}");
+    assert!(content["total"].as_u64().is_some_and(|n| n > 2), "every group counts: {content}");
     assert_eq!(content["truncated"], true);
     assert!(content["conflicts"].as_u64().is_some_and(|n| n > 2));
     let items = content["items"].as_array().expect("items");
@@ -723,7 +763,8 @@ fn get_conflicts_groups_and_caps_over_http() {
 
     let capped = call(41, serde_json::json!({"day": "monday", "cap": 50}));
     let content = &capped["result"]["structuredContent"];
-    assert_eq!(content["total"], 50, "capped: {content}");
+    assert_eq!(content["listed"], 50, "capped: {content}");
+    assert!(content["total"].as_u64().is_some_and(|n| n > 50), "every conflict counts: {content}");
     assert_eq!(content["truncated"], true);
     assert!(content.get("conflicts").is_none());
     assert!(content["items"][0]["line1"].is_string());
@@ -782,7 +823,7 @@ fn solve_timetable_proposes_ops_that_apply_ops_takes() {
     let project = clashing_single_track_lines();
     let line_ids: Vec<String> = project.lines.iter().map(|l| format!("line:{}", l.id)).collect();
     let (state, _events) = state_with_events(project);
-    let handle = tauri::async_runtime::block_on(server::start(Arc::clone(&state), SharedRoots::default(), presence().1, 0, TOKEN)).expect("start");
+    let handle = tauri::async_runtime::block_on(server::start(Arc::clone(&state), SharedRoots::default(), presence().1, 0, token())).expect("start");
     let (auth_name, auth_value) = authorized();
     let auth = [(auth_name, auth_value.as_str())];
     let call = |id, name, arguments: serde_json::Value| {
@@ -840,7 +881,7 @@ fn a_second_solve_while_one_runs_is_busy_and_the_first_finishes() {
     let project = clashing_single_track_lines();
     let line_ids: Vec<String> = project.lines.iter().map(|l| format!("line:{}", l.id)).collect();
     let (state, _events) = state_with_events(project);
-    let handle = tauri::async_runtime::block_on(server::start(Arc::clone(&state), SharedRoots::default(), presence().1, 0, TOKEN)).expect("start");
+    let handle = tauri::async_runtime::block_on(server::start(Arc::clone(&state), SharedRoots::default(), presence().1, 0, token())).expect("start");
     let addr = handle.addr;
     let solve = serde_json::json!({"line_ids": line_ids, "time_limit_s": 20});
     let send = move |id: u64, arguments: &serde_json::Value| {
@@ -899,7 +940,7 @@ fn export_nimby_timetable_returns_changes_since_the_import_or_a_rev() {
     own.name = "Airport express".to_string();
     project.lines.push(own);
     let (state, _events) = state_with_events(project);
-    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, TOKEN)).expect("start");
+    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, token())).expect("start");
     let (auth_name, auth_value) = authorized();
     let auth = [(auth_name, auth_value.as_str())];
     let call = |id, name, arguments: serde_json::Value| {
@@ -935,7 +976,7 @@ fn export_nimby_timetable_returns_changes_since_the_import_or_a_rev() {
     assert!(imported["not_exportable"][0]["reason"].as_str().unwrap_or_default().starts_with("created in Rail Graph"));
 
     let shift = serde_json::json!({"group": "line", "op": "ShiftLine", "line": r40, "direction": null, "delta_s": 240});
-    let applied = call(81, "apply_ops", serde_json::json!({"ops": [shift], "label": "Shift R40"}));
+    let applied = call(81, "apply_ops", serde_json::json!({"ops": [shift], "label": "Shift R40", "expected_rev": rev(0)}));
     assert_eq!(applied["result"]["isError"], false, "apply: {applied}");
     let shifted_rev = applied["result"]["structuredContent"]["rev"].as_u64().expect("rev");
 
@@ -973,10 +1014,25 @@ fn export_nimby_timetable_returns_changes_since_the_import_or_a_rev() {
 }
 
 #[test]
+fn a_new_token_locks_the_old_one_out_at_once() {
+    const NEW_TOKEN: &str = "regenerated-test-token-for-the-agent-api";
+    let (state, _events) = state_with_events(fixture());
+    let shared = token();
+    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, shared.clone())).expect("start");
+    let (auth_name, old_value) = authorized();
+    assert_eq!(post(handle.addr, INITIALIZE, &[(auth_name, old_value.as_str())]).status, 200);
+    shared.set(NEW_TOKEN);
+    assert_eq!(post(handle.addr, INITIALIZE, &[(auth_name, old_value.as_str())]).status, 401, "the old token");
+    let new_value = format!("Bearer {NEW_TOKEN}");
+    assert_eq!(post(handle.addr, INITIALIZE, &[(auth_name, new_value.as_str())]).status, 200, "the new token");
+    stop(handle);
+}
+
+#[test]
 fn a_stopped_server_frees_its_port_for_a_restart_at_once() {
     let (state, _events) = state_with_events(fixture());
     let start = |port| {
-        tauri::async_runtime::block_on(server::start(Arc::clone(&state), SharedRoots::default(), presence().1, port, TOKEN))
+        tauri::async_runtime::block_on(server::start(Arc::clone(&state), SharedRoots::default(), presence().1, port, token()))
     };
     let first = start(0).expect("start");
     let port = first.addr.port();

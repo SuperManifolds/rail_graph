@@ -34,8 +34,9 @@ const DEBOUNCE_SAVE_MS: u64 = 500;
 pub const REPLACE_FIELD: &str = "project";
 const UNDO_LABEL_PREFIX: &str = "Undo: ";
 const REDO_LABEL_PREFIX: &str = "Redo: ";
-/// Heavy ops get this many attempts at a clone-and-swap before `Busy`.
-const HEAVY_ATTEMPTS: usize = 2;
+/// Heavy ops get this many attempts on a clone outside the lock; the next
+/// one runs under the lock, so it always completes.
+const HEAVY_ATTEMPTS_ON_CLONE: usize = 2;
 /// Changes to lines whose NIMBY export fingerprints are kept for exports
 /// that compare with an earlier rev.
 pub const EXPORT_HISTORY_DEPTH: usize = 256;
@@ -155,6 +156,10 @@ pub struct ReadView<'a> {
     pub undo: &'a UndoManager,
     pub rev: u64,
     pub export_history: &'a ExportHistory,
+    /// Like `rev`, but moved only by changes to project data: display
+    /// options, folder collapse and the sort-mode flip at drag start (the
+    /// commits that are not undoable) leave it alone.
+    pub data_rev: u64,
 }
 
 struct Inner {
@@ -165,6 +170,8 @@ struct Inner {
     export_history: ExportHistory,
     /// The rev at which the open project was opened; every replace moves it.
     opened_rev: u64,
+    /// See [`ReadView::data_rev`].
+    data_rev: u64,
 }
 
 struct PendingSave {
@@ -264,7 +271,9 @@ pub struct ProjectState {
 #[derive(Debug, Clone, Default)]
 pub struct CommitGuard {
     /// The rev the caller read the project at; the commit fails with
-    /// `StaleRev` when the project has moved on.
+    /// `StaleRev` when the project has moved on by the time the call
+    /// arrives. A heavy commit checks it once, on arrival: its retries run
+    /// on the project as it is then.
     pub expected_rev: Option<u64>,
     /// Cancelled when the caller no longer wants the result (an MCP request
     /// that was cancelled, or a server that stopped); a heavy commit then
@@ -463,6 +472,7 @@ impl ProjectState {
                 generations,
                 export_history,
                 opened_rev: rev,
+                data_rev: rev,
             }),
             events,
             saver: Saver::new(save_dir),
@@ -506,6 +516,7 @@ impl ProjectState {
             undo: &inner.undo,
             rev: inner.rev,
             export_history: &inner.export_history,
+            data_rev: inner.data_rev,
         })
     }
 
@@ -568,6 +579,7 @@ impl ProjectState {
             let entry =
                 UndoEntry::new(label.to_string(), source.clone(), before, graph_generations);
             inner.undo.push(entry, outcome.coalesce_key, Instant::now());
+            inner.data_rev += 1;
         }
         inner.rev += 1;
         if lines_changed {
@@ -622,12 +634,28 @@ impl ProjectState {
         let inner = &mut *locked;
         guard.check_cancelled()?;
         guard.check_rev(inner.rev)?;
+        self.apply_locked(inner, source, label, None, |project, ctx| {
+            apply_all(project, ctx, ops)
+        })
+    }
+
+    /// Run `apply` on the project with the lock held and record the change;
+    /// on an error the project is restored. `files` serves the ops' file
+    /// reads.
+    fn apply_locked(
+        &self,
+        inner: &mut Inner,
+        source: &Source,
+        label: &str,
+        files: Option<&dyn FileSource>,
+        apply: impl FnOnce(&mut Project, &ApplyCtx) -> Result<OpOutcome, OpError>,
+    ) -> Result<CommitResult, OpError> {
         let before = ProjectData::capture(&inner.project, FieldSet::all());
         let ctx = ApplyCtx {
             generations: &inner.generations,
-            files: None,
+            files,
         };
-        let outcome = match apply_all(&mut inner.project, &ctx, ops) {
+        let outcome = match apply(&mut inner.project, &ctx) {
             Ok(outcome) => outcome,
             Err(e) => {
                 before.restore_into(&mut inner.project);
@@ -648,8 +676,8 @@ impl ProjectState {
     /// is checked before anything changes.
     ///
     /// # Errors
-    /// The first op error, `Busy`, `StaleRev`, `Aborted`, or `Internal` when
-    /// the task fails.
+    /// The first op error, `StaleRev`, `Aborted`, or `Internal` when the
+    /// task fails.
     pub async fn commit_ops(
         self: Arc<Self>,
         source: Source,
@@ -678,13 +706,15 @@ impl ProjectState {
 
     /// Run a heavy change on a clone of the project without holding the lock,
     /// then swap the changed fields in if nothing else committed meanwhile.
-    /// After `HEAVY_ATTEMPTS` lost races this returns `Busy`. It applies
-    /// nothing, without a retry, when another project was opened meanwhile,
-    /// when `guard` was cancelled, or when it expects a rev the project left.
-    /// Call it from a blocking task.
+    /// After `HEAVY_ATTEMPTS_ON_CLONE` lost races it runs once more under the
+    /// lock, so it always completes while other commits wait. `guard`'s
+    /// expected rev is checked once, when the call arrives; commits that land
+    /// while it runs make it retry, not fail. It applies nothing, without a
+    /// retry, when another project was opened meanwhile or `guard` was
+    /// cancelled. Call it from a blocking task.
     ///
     /// # Errors
-    /// The error from `apply`, `Busy`, `Aborted` or `StaleRev`.
+    /// The error from `apply`, `Aborted` or `StaleRev`.
     pub fn commit_on_clone(
         &self,
         source: &Source,
@@ -693,12 +723,16 @@ impl ProjectState {
         guard: &CommitGuard,
         apply: impl Fn(&mut Project, &ApplyCtx) -> Result<OpOutcome, OpError>,
     ) -> Result<CommitResult, OpError> {
-        let opened_rev = self.lock().opened_rev;
-        for _ in 0..HEAVY_ATTEMPTS {
+        let opened_rev = {
+            let inner = self.lock();
+            guard.check_cancelled()?;
+            guard.check_rev(inner.rev)?;
+            inner.opened_rev
+        };
+        for _ in 0..HEAVY_ATTEMPTS_ON_CLONE {
             let (start_rev, mut working, generations) = {
                 let inner = self.lock();
                 guard.check_cancelled()?;
-                guard.check_rev(inner.rev)?;
                 check_same_project(opened_rev, inner.opened_rev)?;
                 (inner.rev, inner.project.clone(), inner.generations.clone())
             };
@@ -713,7 +747,6 @@ impl ProjectState {
             guard.check_cancelled()?;
             check_same_project(opened_rev, inner.opened_rev)?;
             if inner.rev != start_rev {
-                guard.check_rev(inner.rev)?;
                 continue;
             }
             if outcome.changed.is_empty() {
@@ -725,29 +758,47 @@ impl ProjectState {
                 .finish(&mut inner, source, label, ChangeKind::Op, before, outcome)
                 .map_err(OpError::Internal);
         }
-        Err(OpError::Busy)
+        let mut locked = self.lock();
+        let inner = &mut *locked;
+        guard.check_cancelled()?;
+        check_same_project(opened_rev, inner.opened_rev)?;
+        self.apply_locked(inner, source, label, Some(files), apply)
     }
 
-    /// Undo the newest entry. Returns its label, or `None` when there is
-    /// nothing to undo.
+    /// Undo the newest entry, unless the project is not at `expected_rev`.
+    /// Returns its label, or `None` when there is nothing to undo.
     ///
     /// # Errors
-    /// When the restored fields cannot be serialized for the event.
-    pub fn undo(&self, source: &Source) -> Result<Option<String>, String> {
-        self.step_history(source, &HistoryStep::Undo)
+    /// When the project is not at `expected_rev`, or the restored fields
+    /// cannot be serialized for the event.
+    pub fn undo(&self, source: &Source, expected_rev: Option<u64>) -> Result<Option<String>, String> {
+        self.step_history(source, &HistoryStep::Undo, expected_rev)
     }
 
-    /// Redo the newest undone entry. Returns its label, or `None`.
+    /// Redo the newest undone entry, unless the project is not at
+    /// `expected_rev`. Returns its label, or `None`.
     ///
     /// # Errors
-    /// When the restored fields cannot be serialized for the event.
-    pub fn redo(&self, source: &Source) -> Result<Option<String>, String> {
-        self.step_history(source, &HistoryStep::Redo)
+    /// When the project is not at `expected_rev`, or the restored fields
+    /// cannot be serialized for the event.
+    pub fn redo(&self, source: &Source, expected_rev: Option<u64>) -> Result<Option<String>, String> {
+        self.step_history(source, &HistoryStep::Redo, expected_rev)
     }
 
-    fn step_history(&self, source: &Source, step: &HistoryStep) -> Result<Option<String>, String> {
+    fn step_history(
+        &self,
+        source: &Source,
+        step: &HistoryStep,
+        expected_rev: Option<u64>,
+    ) -> Result<Option<String>, String> {
         let mut guard = self.lock();
         let inner = &mut *guard;
+        CommitGuard {
+            expected_rev,
+            cancel: None,
+        }
+        .check_rev(inner.rev)
+        .map_err(|e| e.to_string())?;
         let generations_now = inner.generations.clone();
         let project = &inner.project;
         let capture = |fields: FieldSet| {
@@ -781,6 +832,7 @@ impl ProjectState {
         entry.before.restore_into(&mut inner.project);
         let fields = encode_fields(&inner.project, changed)?;
         inner.rev += 1;
+        inner.data_rev += 1;
         if changed.contains(FieldSet::LINES) {
             inner.export_history.record(inner.rev, &inner.project);
         }
@@ -828,6 +880,7 @@ impl ProjectState {
             .generations
             .observe_replace(&old.graph, &inner.project.graph);
         inner.rev += 1;
+        inner.data_rev += 1;
         inner.opened_rev = inner.rev;
         inner.export_history = ExportHistory::starting_at(inner.rev, &inner.project);
         let mut fields = BTreeMap::new();
@@ -986,8 +1039,9 @@ impl ProjectState {
                     .project_or_saved(library, id)?
                     .serialize_to_bytes()
                     .map_err(OpError::Internal)?;
-                std::fs::write(&target, bytes)
-                    .map_err(|e| OpError::Internal(format!("write {}: {e}", target.display())))?;
+                library
+                    .replace_file(&target, &bytes, unix_now())
+                    .map_err(OpError::Internal)?;
                 Ok(self.file_result(Vec::new(), vec![project_object(id)?]))
             }
             ProjectOp::DeleteProject { id } => {
@@ -1178,16 +1232,16 @@ pub(crate) mod tests {
             .expect("commit");
         let agent = Source::Agent("claude".to_string());
         assert_eq!(
-            state.undo(&agent).expect("undo").as_deref(),
+            state.undo(&agent, None).expect("undo").as_deref(),
             Some("Set margin")
         );
         assert_eq!(margin_seconds(&state), 30);
         assert_eq!(
-            state.redo(&agent).expect("redo").as_deref(),
+            state.redo(&agent, None).expect("redo").as_deref(),
             Some("Set margin")
         );
         assert_eq!(margin_seconds(&state), 45);
-        assert_eq!(state.redo(&agent).expect("redo"), None);
+        assert_eq!(state.redo(&agent, None).expect("redo"), None);
 
         let labels: Vec<(u64, String, ChangeKind)> = (0..3)
             .map(|_| {
@@ -1246,7 +1300,7 @@ pub(crate) mod tests {
             assert_eq!(view.project.lines[0].forward_route.len(), 1);
         });
         assert_eq!(
-            state.undo(&window()).expect("undo").as_deref(),
+            state.undo(&window(), None).expect("undo").as_deref(),
             Some("Delete station")
         );
         state.read(|view| {
@@ -1324,7 +1378,7 @@ pub(crate) mod tests {
         }
 
         // Undo the add: D's id goes stale.
-        state.undo(&window()).expect("undo");
+        state.undo(&window(), None).expect("undo");
         assert_stale(&id_d);
         assert_stale(&id_b);
 
@@ -1349,7 +1403,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn heavy_commits_retry_once_then_report_busy() {
+    fn heavy_commits_retry_on_a_clone_then_run_under_the_lock() {
         let (state, _events) = state_with_events(Project::empty());
         let attempts = std::sync::atomic::AtomicUsize::new(0);
         let interfering = Arc::clone(&state);
@@ -1375,20 +1429,101 @@ pub(crate) mod tests {
             assert_eq!(view.project.settings.station_margin.num_seconds(), 60);
         });
 
-        let always = Arc::clone(&state);
-        let busy = state.commit_on_clone(
-            &window(),
-            "Heavy",
+    }
+
+    /// Once `start` is set, commit a new station margin from the window, 31
+    /// to 59 s in turn, until `stop` is set.
+    fn commit_until_stopped(state: &ProjectState, start: &AtomicBool, stop: &AtomicBool) {
+        while !start.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let mut seconds = 31;
+        while !stop.load(Ordering::SeqCst) {
+            state
+                .commit(&window(), "Meanwhile", &[margin(seconds)])
+                .expect("commit");
+            seconds = 31 + (seconds - 30) % 29;
+        }
+    }
+
+    /// While another thread commits without pause, an agent's heavy commit
+    /// at the rev it read loses its races on clones and completes on the
+    /// attempt under the lock; one at an older rev is refused on arrival.
+    #[test]
+    fn a_heavy_commit_completes_while_another_thread_commits_continuously() {
+        const APPLY_TIME: Duration = Duration::from_millis(20);
+        let (state, _events) = state_with_events(Project::empty());
+        let (start, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let committer = {
+            let (state, start, stop) = (Arc::clone(&state), Arc::clone(&start), Arc::clone(&stop));
+            std::thread::spawn(move || commit_until_stopped(&state, &start, &stop))
+        };
+        let agent = Source::Agent("claude-code".to_string());
+        let read_at = state.read(|view| view.rev);
+        let guard = CommitGuard {
+            expected_rev: Some(read_at),
+            cancel: None,
+        };
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let result = state.commit_on_clone(
+            &agent,
+            "agent: Import",
             &FileAccess::Owner,
-            &CommitGuard::default(),
-            |_, _| {
-                always
-                    .commit(&window(), "Meanwhile", &[margin(61)])
-                    .expect("commit");
+            &guard,
+            |project, _| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                start.store(true, Ordering::SeqCst);
+                std::thread::sleep(APPLY_TIME);
+                project.legend.show_line_blocks = true;
                 Ok(OpOutcome::changed(FieldSet::LEGEND))
             },
         );
-        assert_eq!(busy, Err(OpError::Busy));
+        stop.store(true, Ordering::SeqCst);
+        committer.join().expect("committer");
+        assert!(result.is_ok(), "got {result:?}");
+        assert_eq!(attempts.load(Ordering::SeqCst), HEAVY_ATTEMPTS_ON_CLONE + 1);
+        state.read(|view| assert!(view.project.legend.show_line_blocks));
+
+        let late = state.commit_on_clone(&agent, "agent: Import", &FileAccess::Owner, &guard, |_, _| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(OpOutcome::changed(FieldSet::LEGEND))
+        });
+        assert!(matches!(late, Err(OpError::StaleRev { .. })), "got {late:?}");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            HEAVY_ATTEMPTS_ON_CLONE + 1,
+            "no apply call at an old rev"
+        );
+    }
+
+    /// An undo or redo that expects a rev the project has left changes
+    /// nothing; one at the current rev steps through the history.
+    #[test]
+    fn undo_and_redo_expecting_an_old_rev_change_nothing() {
+        let (state, _events) = state_with_events(Project::empty());
+        let agent = Source::Agent("claude-code".to_string());
+        state
+            .commit(&agent, "agent: Margin 45", &[margin(45)])
+            .expect("agent commit");
+        let read_at = state.read(|view| view.rev);
+        state
+            .commit(&window(), "Margin 60", &[margin(60)])
+            .expect("owner commit");
+        let refused = state.undo(&agent, Some(read_at)).expect_err("stale undo");
+        assert!(refused.contains("not the expected rev"), "{refused}");
+        assert_eq!(margin_seconds(&state), 60);
+        state.read(|view| {
+            assert_eq!(view.rev, rev(2));
+            assert_eq!(view.undo.undo_entries().count(), 2);
+        });
+
+        let now = state.read(|view| view.rev);
+        assert_eq!(
+            state.undo(&agent, Some(now)).expect("undo").as_deref(),
+            Some("Margin 60")
+        );
+        assert!(state.redo(&agent, Some(now)).is_err(), "undo moved the rev");
+        assert_eq!(margin_seconds(&state), 45);
     }
 
     #[test]
@@ -1465,12 +1600,12 @@ pub(crate) mod tests {
         assert_eq!(read(&state), ("R10 Vossebanen".to_string(), shifted));
 
         assert_eq!(
-            state.undo(&window()).expect("undo").as_deref(),
+            state.undo(&window(), None).expect("undo").as_deref(),
             Some("Rename line")
         );
         assert_eq!(read(&state), ("R10".to_string(), shifted));
         assert_eq!(
-            state.undo(&window()).expect("undo").as_deref(),
+            state.undo(&window(), None).expect("undo").as_deref(),
             Some("agent: shift R10")
         );
         assert_eq!(read(&state), ("R10".to_string(), first_departure));
@@ -1579,7 +1714,7 @@ pub(crate) mod tests {
             assert_eq!(view.undo.undo_entries().count(), 1);
         });
 
-        state.undo(&window()).expect("undo");
+        state.undo(&window(), None).expect("undo");
         state.read(|view| {
             assert_eq!(view.project.graph.graph.node_count(), 3);
             assert_eq!(view.project.views[0], main_line_before);
@@ -2057,6 +2192,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_agent_export_over_a_file_keeps_the_old_one_in_the_trash() {
+        let (state, _events, temp) =
+            state_with_library(Project::new_with_name("Vestlandet".to_string()));
+        let open_id = state.read(|view| view.project.metadata.id.clone());
+        let root = temp.dir.join("agent-files");
+        std::fs::create_dir_all(&root).expect("root");
+        let target = root.join("timetable.json");
+        std::fs::write(&target, b"NIMBY timetable export").expect("existing file");
+        let export = ProjectOp::ExportProjectFile {
+            id: open_id,
+            path: target.to_string_lossy().into_owned(),
+        };
+        let agent = Source::Agent("claude-code".to_string());
+        run(&state, agent, project_op(export), FileAccess::Roots(vec![root.clone()]))
+            .expect("export");
+        let exported = std::fs::read(&target).expect("exported");
+        assert_eq!(
+            Project::from_bytes(&exported).expect("a project").metadata.name,
+            "Vestlandet"
+        );
+        let trashed = temp.dir.join(crate::library::TRASHED_FILES_DIR);
+        let kept: Vec<Vec<u8>> = std::fs::read_dir(&trashed)
+            .expect("trashed files")
+            .flatten()
+            .map(|entry| std::fs::read(entry.path()).expect("kept file"))
+            .collect();
+        assert_eq!(kept, vec![b"NIMBY timetable export".to_vec()]);
+        let names: Vec<_> = std::fs::read_dir(&root).expect("root").flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("timetable.json")], "no temporary file");
+    }
+
+    #[test]
     fn the_drag_start_sort_flip_is_not_undoable_and_a_reorder_is_one_step() {
         let mut project = Project::empty();
         project.lines = Line::create_from_ids(&["R10".to_string(), "R20".to_string()], 0);
@@ -2098,7 +2265,7 @@ pub(crate) mod tests {
             })
         };
         assert_eq!(order(&state), vec![Some(0.0), Some(-1.0)]);
-        state.undo(&window()).expect("undo");
+        state.undo(&window(), None).expect("undo");
         assert_eq!(order(&state), vec![Some(0.0), Some(1.0)]);
         state.read(|view| assert!(!view.undo.can_undo()));
     }
@@ -2424,10 +2591,11 @@ pub(crate) mod tests {
         });
     }
 
-    /// A heavy commit that expects the rev it started at, while another
-    /// commit lands during its apply, fails at once instead of retrying.
+    /// A heavy commit that expects the rev it arrived at retries when
+    /// another commit lands during its apply: its expected rev is checked
+    /// on arrival only.
     #[test]
-    fn a_heavy_commit_expecting_a_rev_loses_a_race_without_a_retry() {
+    fn a_heavy_commit_expecting_the_rev_it_arrived_at_retries_a_lost_race() {
         let (state, _events) = state_with_events(Project::empty());
         let read_at = state.read(|view| view.rev);
         let attempts = std::sync::atomic::AtomicUsize::new(0);
@@ -2442,29 +2610,20 @@ pub(crate) mod tests {
             &FileAccess::Owner,
             &guard,
             |project, _| {
-                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                interfering
-                    .commit(&window(), "Meanwhile", &[margin(60)])
-                    .expect("commit");
+                if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    interfering
+                        .commit(&window(), "Meanwhile", &[margin(60)])
+                        .expect("commit");
+                }
                 project.legend.show_line_blocks = true;
                 Ok(OpOutcome::changed(FieldSet::LEGEND))
             },
         );
-        assert_eq!(
-            result,
-            Err(OpError::StaleRev {
-                expected: read_at,
-                current: rev(1)
-            })
-        );
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(result.map(|done| done.rev), Ok(rev(2)));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
         state.read(|view| {
-            assert!(
-                !view.project.legend.show_line_blocks,
-                "the heavy change is not applied"
-            );
+            assert!(view.project.legend.show_line_blocks, "the heavy change applies");
             assert_eq!(view.project.settings.station_margin.num_seconds(), 60);
-            assert_eq!(view.rev, rev(1));
         });
     }
 

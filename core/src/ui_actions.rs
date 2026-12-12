@@ -126,7 +126,9 @@ impl LineEditorTab {
 }
 
 /// One view or app action, tagged by name, for example
-/// `{"action": "SwitchTab", "tab": {"kind": "infrastructure"}}`.
+/// `{"action": "SwitchTab", "tab": {"kind": "infrastructure"}}`. Update
+/// checks and crash reporting have no action: only the owner changes them,
+/// in Settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "action")]
@@ -229,10 +231,6 @@ pub enum UiAction {
     ResetShortcut { id: String },
     /// P14.
     ResetAllShortcuts,
-    /// P15.
-    SetCheckForUpdates { enabled: bool },
-    /// P16: takes effect on the next launch.
-    SetCrashReporting { enabled: bool },
     /// Agent only: centre the active view on a node or section, as Follow
     /// agent does.
     CenterOn { object: ObjectId },
@@ -296,8 +294,6 @@ impl UiAction {
         "ClearShortcut",
         "ResetShortcut",
         "ResetAllShortcuts",
-        "SetCheckForUpdates",
-        "SetCrashReporting",
         "CenterOn",
     ];
 
@@ -345,8 +341,6 @@ impl UiAction {
             Self::ClearShortcut { .. } => "ClearShortcut",
             Self::ResetShortcut { .. } => "ResetShortcut",
             Self::ResetAllShortcuts => "ResetAllShortcuts",
-            Self::SetCheckForUpdates { .. } => "SetCheckForUpdates",
-            Self::SetCrashReporting { .. } => "SetCrashReporting",
             Self::CenterOn { .. } => "CenterOn",
         }
     }
@@ -395,9 +389,7 @@ impl UiAction {
             | Self::SetShortcut { .. }
             | Self::ClearShortcut { .. }
             | Self::ResetShortcut { .. }
-            | Self::ResetAllShortcuts
-            | Self::SetCheckForUpdates { .. }
-            | Self::SetCrashReporting { .. } => ActionScope::Window,
+            | Self::ResetAllShortcuts => ActionScope::Window,
         }
     }
 
@@ -415,8 +407,7 @@ impl UiAction {
         )
     }
 
-    /// Check the action's arguments before it is sent to a window, which has
-    /// no way to report an error back.
+    /// Check the action's arguments before it is sent to a window.
     ///
     /// # Errors
     /// A message naming the bad argument.
@@ -581,6 +572,9 @@ pub struct UiActionEnvelope {
     /// The window label.
     pub window: String,
     pub action: UiAction,
+    /// Numbers the action; the window answers with it once it has run the
+    /// action or failed to.
+    pub seq: u64,
 }
 
 /// A window's viewport: zoom and pan of its active canvas.
@@ -705,6 +699,18 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn update_checks_and_crash_reporting_are_owner_only() {
+        for name in ["SetCheckForUpdates", "SetCrashReporting"] {
+            let json = serde_json::json!({"action": name, "enabled": false});
+            assert!(
+                serde_json::from_value::<UiAction>(json).is_err(),
+                "{name} is no action"
+            );
+            assert!(!UiAction::VARIANTS.contains(&name));
+        }
     }
 
     #[test]

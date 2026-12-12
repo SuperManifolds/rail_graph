@@ -114,7 +114,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Manage project files with one op: New {name} and Load {id} open a project, SaveAs {name} saves a copy of the open project and opens it (these three clear the undo history and switch every window), Duplicate {id, name} and ImportProjectFile {path} add saved projects, ExportProjectFile {id, path} writes a .rgproject file, DeleteProject {id} moves a project to the trash for 30 days (the open project can't be deleted), RestoreFromTrash {entry} brings it back. Paths must be in a folder the owner listed in Settings. Returns the rev and the project ids created or touched."
+        description = "Manage project files with one op: New {name} and Load {id} open a project, SaveAs {name} saves a copy of the open project and opens it (these three clear the undo history and switch every window, so the app asks the owner first and the call waits up to 2 minutes for the answer; a refusal or no answer is an error and changes nothing), Duplicate {id, name} and ImportProjectFile {path} add saved projects, ExportProjectFile {id, path} writes a .rgproject file (through a temporary file, keeping a file it replaces in the trash for 30 days), DeleteProject {id} moves a project to the trash for 30 days (the open project can't be deleted), RestoreFromTrash {entry} brings it back. Paths must be in a folder the owner listed in Settings. Returns the rev and the project ids created or touched."
     )]
     async fn manage_projects(
         &self,
@@ -126,7 +126,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Write a saved project (default: the open one) to a .rgproject file in a folder the owner listed in Settings."
+        description = "Write a saved project (default: the open one) to a .rgproject file in a folder the owner listed in Settings, through a temporary file beside it. A file it replaces is kept in the app's trash for 30 days."
     )]
     async fn export_project(
         &self,

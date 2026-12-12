@@ -6,7 +6,7 @@ mod platform;
 mod segment;
 mod types;
 
-pub use group::{group_conflicts, ConflictGroup};
+pub use group::{ConflictGroup, ConflictGroups};
 pub use types::{
     BlockCuts, Conflict, ConflictType, EdgeBlocks, JunctionBranch, SerializableConflictContext,
     StationCrossing, StationInfo, DEFAULT_MAX_CONFLICTS,
@@ -98,7 +98,28 @@ struct ConflictContext<'a> {
     max_conflicts: usize,
 }
 
-impl ConflictContext<'_> {
+impl<'a> ConflictContext<'a> {
+    /// The detector's view of `serializable_ctx`, stopping after
+    /// `max_conflicts` conflicts.
+    fn new(serializable_ctx: &'a SerializableConflictContext, max_conflicts: usize) -> Self {
+        Self {
+            station_indices: serializable_ctx
+                .station_indices
+                .iter()
+                .map(|(&k, &v)| (petgraph::stable_graph::NodeIndex::new(k), v))
+                .collect(),
+            serializable_ctx,
+            station_margin: chrono::Duration::seconds(serializable_ctx.station_margin_secs),
+            minimum_separation: chrono::Duration::seconds(serializable_ctx.minimum_separation_secs),
+            ignore_same_direction_platform_conflicts: serializable_ctx
+                .ignore_same_direction_platform_conflicts,
+            minimum_headway: chrono::Duration::seconds(serializable_ctx.minimum_headway_secs),
+            headway_reach: headway_reach(serializable_ctx),
+            junction_clearance: chrono::Duration::seconds(serializable_ctx.junction_clearance_secs),
+            max_conflicts,
+        }
+    }
+
     fn is_full(&self, results: &ConflictResults) -> bool {
         results.conflicts.len() >= self.max_conflicts
     }
@@ -153,29 +174,14 @@ pub fn detect_line_conflicts(
     // Convert serializable station_indices back to NodeIndex keys for internal use
     let setup_start = std::time::Instant::now();
 
-    let station_indices: HashMap<petgraph::stable_graph::NodeIndex, usize> = serializable_ctx.station_indices
-        .iter()
-        .map(|(&k, &v)| (petgraph::stable_graph::NodeIndex::new(k), v))
-        .collect();
-
-    let ctx = ConflictContext {
-        station_indices,
-        serializable_ctx,
-        station_margin: chrono::Duration::seconds(serializable_ctx.station_margin_secs),
-        minimum_separation: chrono::Duration::seconds(serializable_ctx.minimum_separation_secs),
-        ignore_same_direction_platform_conflicts: serializable_ctx.ignore_same_direction_platform_conflicts,
-        minimum_headway: chrono::Duration::seconds(serializable_ctx.minimum_headway_secs),
-        headway_reach: headway_reach(serializable_ctx),
-        junction_clearance: chrono::Duration::seconds(serializable_ctx.junction_clearance_secs),
-        max_conflicts: serializable_ctx.max_conflicts,
-    };
+    let ctx = ConflictContext::new(serializable_ctx, serializable_ctx.max_conflicts);
 
     {
         let setup_time = setup_start.elapsed();
         log::debug!("Setup time: {setup_time:?}");
     }
 
-    detect_conflicts_sweep_line(train_journeys, &ctx, &mut results);
+    detect_conflicts_sweep_line(train_journeys, &ctx, &mut results, |_| {});
 
     {
         use std::sync::atomic::Ordering;
@@ -212,13 +218,39 @@ pub fn detect_line_conflicts(
     (results.conflicts, results.station_crossings)
 }
 
-/// Sweep-line algorithm for detecting conflicts in large datasets
+/// Detect every conflict between `train_journeys`, with no cap, and hand
+/// each to `sink` once its journey pair has been checked. Nothing is kept,
+/// so counting or grouping a whole week of a large network needs no memory
+/// per conflict. Station crossings are dropped; `max_conflicts` of the
+/// context does not apply.
+pub fn detect_line_conflicts_into(
+    train_journeys: &[TrainJourney],
+    serializable_ctx: &SerializableConflictContext,
+    mut sink: impl FnMut(Conflict),
+) {
+    let ctx = ConflictContext::new(serializable_ctx, usize::MAX);
+    let mut results = ConflictResults {
+        conflicts: Vec::new(),
+        station_crossings: Vec::new(),
+    };
+    let mut flush = |results: &mut ConflictResults| {
+        results.conflicts.drain(..).for_each(&mut sink);
+        results.station_crossings.clear();
+    };
+    detect_conflicts_sweep_line(train_journeys, &ctx, &mut results, &mut flush);
+    flush(&mut results);
+}
+
+/// Sweep-line algorithm for detecting conflicts in large datasets.
+/// `pair_done` runs on the results after each journey's own conflicts and
+/// after each journey pair, when no later check changes what is there.
 #[inline]
 #[allow(clippy::too_many_lines)]
 fn detect_conflicts_sweep_line(
     train_journeys: &[TrainJourney],
     ctx: &ConflictContext,
     results: &mut ConflictResults,
+    mut pair_done: impl FnMut(&mut ConflictResults),
 ) {
     // Sweep-line algorithm: sort journeys by start time, only compare overlapping ones
     // This gives us O(n * m) where m is the average number of overlapping journeys (much smaller than n)
@@ -344,6 +376,7 @@ fn detect_conflicts_sweep_line(
         let mut own = std::mem::take(&mut too_short[idx_i]);
         own.truncate(room);
         results.conflicts.append(&mut own);
+        pair_done(results);
         if ctx.is_full(results) {
             break;
         }
@@ -381,6 +414,7 @@ fn detect_conflicts_sweep_line(
                     segment::check_followers_apart(
                         journey_i, journey_j, ctx, results, followers_i, followers_j,
                     );
+                    pair_done(results);
                 }
                 if ctx.is_full(results) {
                     break;
@@ -414,6 +448,7 @@ fn detect_conflicts_sweep_line(
                     journey_i, journey_j, ctx, results, followers_i, followers_j,
                 );
             }
+            pair_done(results);
 
             if ctx.is_full(results) {
                 break;

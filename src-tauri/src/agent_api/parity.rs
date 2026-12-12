@@ -2,7 +2,6 @@
 //! and view action has a tool, and every default shortcut has an action.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
 
 use railgraph_core::models::{
     get_all_shortcut_definitions, is_new_window_shortcut, KeyboardShortcut, Project,
@@ -14,7 +13,7 @@ use railgraph_core::ops::{
 use railgraph_core::ui_actions::UiAction;
 use rmcp::schemars::{schema_for, JsonSchema};
 
-use super::presence::{tests::FakeHost, Presence};
+use super::presence::tests::FakeHost;
 use super::read_tools::AgentServer;
 use crate::file_access::SharedRoots;
 use crate::project_state::tests::state_with_events;
@@ -86,7 +85,7 @@ fn catalogue_rows() -> Vec<Row> {
 /// The registered MCP tools by name, with their input schemas.
 fn registered_tools() -> HashMap<String, serde_json::Value> {
     let (state, _events) = state_with_events(Project::empty());
-    let presence = Arc::new(Presence::new(FakeHost::with_windows(&[("main", true)])));
+    let presence = FakeHost::with_windows(&[("main", true)]).presence();
     let server = AgentServer::new(state, SharedRoots::default(), presence);
     server
         .tool_router
@@ -159,6 +158,20 @@ fn target_problem(target: &str, tools: &HashMap<String, serde_json::Value>) -> O
         .split(BATCH_SEPARATOR)
         .find(|path| !is_op_path(path))
         .map(|path| format!("no op {path}"))
+}
+
+/// Settings only the owner changes: update checks, crash reporting and the
+/// agent API's own access.
+const OWNER_ONLY_ROWS: [&str; 7] = ["P15", "P16", "P17", "P18", "P19", "P20", "P23"];
+const OWNER_ONLY_PREFIX: &str = "limit: owner-only";
+
+#[test]
+fn owner_only_settings_have_no_agent_target() {
+    let rows = catalogue_rows();
+    for id in OWNER_ONLY_ROWS {
+        let row = rows.iter().find(|row| row.id == id).expect("row");
+        assert!(row.target.starts_with(OWNER_ONLY_PREFIX), "{id}: {}", row.target);
+    }
 }
 
 #[test]

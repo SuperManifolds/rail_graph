@@ -57,24 +57,35 @@ pub fn install(set_user_settings: WriteSignal<UserSettings>) -> RwSignal<UiState
     state
 }
 
-/// Run `action` in this window.
+/// Run `action` in this window; a failure is logged.
 pub fn run(action: UiAction) {
+    if let Err(e) = try_run(action) {
+        leptos::logging::warn!("{e}");
+    }
+}
+
+/// Run `action` in this window, or say why it cannot run: no main window,
+/// or a refused shortcut change. Actions on the bus go to their
+/// subscribers, which log their own failures.
+///
+/// # Errors
+/// A message for the agent that sent the action.
+pub fn try_run(action: UiAction) -> Result<(), String> {
     if run_app_action(&action) {
-        return;
+        return Ok(());
     }
     let Some(context) = context() else {
-        leptos::logging::warn!("{} needs a main window", action.name());
-        return;
+        return Err(format!("{} needs a main window", action.name()));
     };
     if is_shortcut_action(&action) {
-        apply_shortcut_action(context.set_user_settings, &action);
-        return;
+        return save_shortcut_change(context.set_user_settings, &action);
     }
     let seq = NEXT_SEQ.with(|next| {
         next.set(next.get() + 1);
         next.get()
     });
     context.bus.set(Some((seq, action)));
+    Ok(())
 }
 
 /// Run `action` after the current task, once a tab or panel it needs has
@@ -135,8 +146,6 @@ fn run_app_action(action: &UiAction) -> bool {
                 leptos::logging::error!("{e}");
             }
         }),
-        UiAction::SetCheckForUpdates { enabled } => save_app_setting(CHECK_FOR_UPDATES_KEY, *enabled),
-        UiAction::SetCrashReporting { enabled } => save_app_setting(CRASH_REPORTING_KEY, *enabled),
         _ => return false,
     }
     true
@@ -182,15 +191,24 @@ fn is_shortcut_action(action: &UiAction) -> bool {
 /// change nothing. A rebind onto the new-window key or a key another shortcut
 /// of the same view uses is refused and logged.
 pub fn apply_shortcut_action(set_user_settings: WriteSignal<UserSettings>, action: &UiAction) {
-    if !is_shortcut_action(action) {
-        return;
-    }
-    let is_mac = crate::keyboard_shortcuts_ext::is_mac_platform();
-    let saved = set_user_settings.try_update(|settings| {
-        change_shortcuts(&mut settings.keyboard_shortcuts, action, is_mac)?;
-        settings.save()
-    });
-    if let Some(Err(e)) = saved {
+    if let Err(e) = save_shortcut_change(set_user_settings, action) {
         leptos::logging::error!("{} failed: {e}", action.name());
     }
+}
+
+/// [`apply_shortcut_action`], returning why a change was refused.
+fn save_shortcut_change(
+    set_user_settings: WriteSignal<UserSettings>,
+    action: &UiAction,
+) -> Result<(), String> {
+    if !is_shortcut_action(action) {
+        return Ok(());
+    }
+    let is_mac = crate::keyboard_shortcuts_ext::is_mac_platform();
+    set_user_settings
+        .try_update(|settings| {
+            change_shortcuts(&mut settings.keyboard_shortcuts, action, is_mac)?;
+            settings.save()
+        })
+        .unwrap_or_else(|| Err("the window's settings are gone".to_string()))
 }

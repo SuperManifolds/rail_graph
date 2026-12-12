@@ -52,6 +52,8 @@ pub struct AgentApi {
     lifecycle: tauri::async_runtime::Mutex<()>,
     /// Why the last start failed, until a start succeeds or the API stops.
     last_error: Mutex<Option<String>>,
+    /// The token the running server requires.
+    token: auth::SharedToken,
 }
 
 /// What Settings shows about the agent API.
@@ -180,12 +182,13 @@ impl AgentApi {
         self.stop().await;
         let started = match stored_token(app) {
             Ok(token) => {
+                self.token.set(&token);
                 server::start(
                     project_state(app),
                     self.file_roots.clone(),
                     Arc::clone(&app.state::<crate::AppState>().presence),
                     port,
-                    &token,
+                    self.token.clone(),
                 )
                 .await
             }
@@ -244,6 +247,20 @@ impl AgentApi {
         let stored = enabled && error.is_none();
         let save_error = save_store_value(app, ENABLED_KEY, serde_json::Value::Bool(stored)).err();
         self.publish(app, error.or(save_error))
+    }
+}
+
+impl AgentApi {
+    /// Store a new token and require it at once; the old one stops working,
+    /// also on a running server.
+    async fn regenerate_token(&self, app: &AppHandle) -> Result<(), String> {
+        let lifecycle = self.lifecycle.lock().await;
+        let token = auth::generate_token();
+        save_store_value(app, TOKEN_KEY, serde_json::Value::String(token.clone()))?;
+        self.token.set(&token);
+        drop(lifecycle);
+        log::info!("Agent API token replaced");
+        Ok(())
     }
 }
 
@@ -325,6 +342,17 @@ pub fn agent_api_mcp_command(app: AppHandle) -> Result<String, String> {
     Ok(format!(
         "claude mcp add --scope user --transport http {MCP_SERVER_NAME} {url} --header \"Authorization: Bearer {token}\""
     ))
+}
+
+/// Replace the token. Clients must be added again with the new
+/// `claude mcp add` command.
+#[allow(clippy::needless_pass_by_value)]
+#[tauri::command]
+pub async fn agent_api_regenerate_token(
+    app: AppHandle,
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<(), String> {
+    state.agent_api.regenerate_token(&app).await
 }
 
 #[allow(clippy::needless_pass_by_value)]

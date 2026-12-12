@@ -1,6 +1,6 @@
 //! Bearer-token check for the agent API. The token is never logged.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -44,13 +44,30 @@ pub fn is_authorized(headers: &HeaderMap, expected: &str) -> bool {
     bearer_token(headers).is_some_and(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()))
 }
 
+/// The token requests must carry, shared with the running server so a new
+/// token takes effect at once. An empty token accepts nothing.
+#[derive(Debug, Clone, Default)]
+pub struct SharedToken(Arc<RwLock<String>>);
+
+impl SharedToken {
+    /// Require `token` from now on; the one before stops working.
+    pub fn set(&self, token: &str) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = token.to_string();
+    }
+
+    fn accepts(&self, headers: &HeaderMap) -> bool {
+        let expected = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        !expected.is_empty() && is_authorized(headers, &expected)
+    }
+}
+
 /// Axum middleware: reject requests without the right bearer token with 401.
 pub async fn require_bearer(
-    State(expected): State<Arc<str>>,
+    State(expected): State<SharedToken>,
     request: Request,
     next: Next,
 ) -> Response {
-    if !is_authorized(request.headers(), &expected) {
+    if !expected.accepts(request.headers()) {
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -88,5 +105,16 @@ mod tests {
         assert!(!is_authorized(&headers("Bearer secret"), "secret-token"));
         assert!(!is_authorized(&headers("Basic secret-token"), "secret-token"));
         assert!(!is_authorized(&HeaderMap::new(), "secret-token"));
+    }
+
+    #[test]
+    fn a_new_token_replaces_the_old_one_and_an_empty_one_accepts_nothing() {
+        let token = SharedToken::default();
+        token.set("first-token");
+        assert!(token.accepts(&headers("Bearer first-token")));
+        token.set("second-token");
+        assert!(!token.accepts(&headers("Bearer first-token")));
+        assert!(token.accepts(&headers("Bearer second-token")));
+        assert!(!SharedToken::default().accepts(&headers("Bearer ")));
     }
 }

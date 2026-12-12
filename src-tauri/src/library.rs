@@ -1,6 +1,7 @@
 //! Saved projects on disk: `<app data>/projects/<id>.rgproject`, the trash
-//! at `<app data>/trash/<id>.<unix seconds>.rgproject`, and the current
-//! project id in `<app data>/config.json`.
+//! at `<app data>/trash/<id>.<unix seconds>.rgproject`, files an export
+//! replaced at `<app data>/trash-files/<unix seconds>.<n>.<file name>`, and
+//! the current project id in `<app data>/config.json`.
 
 use std::path::{Path, PathBuf};
 
@@ -13,6 +14,9 @@ const SECONDS_PER_DAY: u64 = 86_400;
 const PROJECT_EXTENSION: &str = "rgproject";
 const PROJECTS_DIR: &str = "projects";
 const TRASH_DIR: &str = "trash";
+/// Files outside the library that an export replaced, kept as long as the
+/// trash keeps projects.
+pub(crate) const TRASHED_FILES_DIR: &str = "trash-files";
 const CONFIG_FILE: &str = "config.json";
 
 #[derive(Serialize, Deserialize, Default)]
@@ -150,6 +154,7 @@ pub struct ProjectLibrary {
     projects: PathBuf,
     trash: PathBuf,
     config: PathBuf,
+    trashed_files: PathBuf,
 }
 
 impl ProjectLibrary {
@@ -164,8 +169,9 @@ impl ProjectLibrary {
             projects: data_dir.join(PROJECTS_DIR),
             trash: data_dir.join(TRASH_DIR),
             config: data_dir.join(CONFIG_FILE),
+            trashed_files: data_dir.join(TRASHED_FILES_DIR),
         };
-        for dir in [&library.projects, &library.trash] {
+        for dir in [&library.projects, &library.trash, &library.trashed_files] {
             std::fs::create_dir_all(dir)
                 .map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
         }
@@ -322,24 +328,78 @@ impl ProjectLibrary {
         Ok(id.to_string())
     }
 
-    /// Delete trash entries older than `TRASH_RETENTION_DAYS` at time `now`
-    /// (Unix seconds). Returns how many were deleted.
+    /// Write `bytes` to `target`, a file outside the library, atomically
+    /// (through a temporary file beside it). A file already there is copied
+    /// to the trashed files first, where it stays as long as trashed
+    /// projects; the copy is removed again when the write fails. Returns
+    /// where the old file went.
     ///
     /// # Errors
-    /// When the trash directory cannot be read.
+    /// When the target is not a regular file, the old file cannot be kept,
+    /// or the write fails; the target is then unchanged.
+    pub fn replace_file(
+        &self,
+        target: &Path,
+        bytes: &[u8],
+        now: u64,
+    ) -> Result<Option<PathBuf>, String> {
+        let kept = match std::fs::symlink_metadata(target) {
+            Ok(metadata) if metadata.is_file() => Some(self.keep_trashed_copy(target, now)?),
+            Ok(_) => return Err(format!("{} is not a regular file", target.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("Failed to read {}: {e}", target.display())),
+        };
+        if let Err(e) = write_atomically(target, bytes) {
+            if let Some(copy) = &kept {
+                let _ = std::fs::remove_file(copy);
+            }
+            return Err(format!("Failed to write {}: {e}", target.display()));
+        }
+        Ok(kept)
+    }
+
+    /// Copy `file` into the trashed files as `<now>.<n>.<file name>`, with
+    /// the first `n` not taken.
+    fn keep_trashed_copy(&self, file: &Path, now: u64) -> Result<PathBuf, String> {
+        let name = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| format!("{} has no file name", file.display()))?;
+        let mut number = 0_u32;
+        let mut copy = self.trashed_files.join(format!("{now}.{number}.{name}"));
+        while copy.exists() {
+            number += 1;
+            copy = self.trashed_files.join(format!("{now}.{number}.{name}"));
+        }
+        std::fs::copy(file, &copy)
+            .map_err(|e| format!("Failed to keep the old {} in the trash: {e}", file.display()))?;
+        Ok(copy)
+    }
+
+    /// Delete trash entries and trashed files older than
+    /// `TRASH_RETENTION_DAYS` at time `now` (Unix seconds). Returns how many
+    /// were deleted.
+    ///
+    /// # Errors
+    /// When a trash directory cannot be read.
     pub fn purge_trash(&self, now: u64) -> Result<usize, String> {
         let cutoff = now.saturating_sub(TRASH_RETENTION_DAYS * SECONDS_PER_DAY);
+        let entries = file_names(&self.trash)?.into_iter().filter_map(|entry| {
+            let (_, deleted) = parse_trash_file_name(&entry)?;
+            Some((self.trash.join(entry), deleted))
+        });
+        let files = file_names(&self.trashed_files)?.into_iter().filter_map(|name| {
+            let deleted = name.split_once('.')?.0.parse().ok()?;
+            Some((self.trashed_files.join(name), deleted))
+        });
         let mut purged = 0;
-        for entry in file_names(&self.trash)? {
-            let Some((_, deleted)) = parse_trash_file_name(&entry) else {
-                continue;
-            };
+        for (path, deleted) in entries.chain(files) {
             if deleted >= cutoff {
                 continue;
             }
-            match std::fs::remove_file(self.trash.join(&entry)) {
+            match std::fs::remove_file(&path) {
                 Ok(()) => purged += 1,
-                Err(e) => log::warn!("Could not purge trash entry {entry}: {e}"),
+                Err(e) => log::warn!("Could not purge {}: {e}", path.display()),
             }
         }
         Ok(purged)
@@ -490,6 +550,84 @@ pub(crate) mod tests {
         );
         let names = file_names(temp.library.projects_dir()).expect("names");
         assert_eq!(names, vec!["occupied".to_string()]);
+    }
+
+    #[test]
+    fn purge_removes_trashed_files_older_than_thirty_days() {
+        let temp = TempLibrary::new();
+        let now = 1_765_000_000;
+        let target = temp.dir.join("timetable.json");
+        std::fs::write(&target, b"v1").expect("v1");
+        let old = temp
+            .library
+            .replace_file(&target, b"v2", now - 31 * SECONDS_PER_DAY)
+            .expect("v2")
+            .expect("kept");
+        let recent = temp
+            .library
+            .replace_file(&target, b"v3", now - SECONDS_PER_DAY)
+            .expect("v3")
+            .expect("kept");
+        assert_eq!(temp.library.purge_trash(now).expect("purge"), 1);
+        assert!(!old.exists());
+        assert_eq!(std::fs::read(&recent).expect("recent"), b"v2");
+    }
+
+    #[test]
+    fn replacing_a_file_keeps_the_old_one_in_the_trash() {
+        let temp = TempLibrary::new();
+        let folder = temp.dir.join("exports");
+        std::fs::create_dir(&folder).expect("folder");
+        let target = folder.join("vestlandet.rgproject");
+        assert_eq!(
+            temp.library.replace_file(&target, b"first", 100).expect("new"),
+            None,
+            "nothing to keep"
+        );
+        let kept = temp
+            .library
+            .replace_file(&target, b"second", 100)
+            .expect("replace")
+            .expect("kept");
+        assert_eq!(std::fs::read(&target).expect("target"), b"second");
+        assert_eq!(std::fs::read(&kept).expect("kept"), b"first");
+        assert!(kept.starts_with(temp.dir.join(TRASHED_FILES_DIR)));
+        let again = temp
+            .library
+            .replace_file(&target, b"third", 100)
+            .expect("replace")
+            .expect("kept");
+        assert_ne!(again, kept, "a second copy in the same second gets its own name");
+        assert_eq!(std::fs::read(&kept).expect("kept"), b"first");
+        let names = file_names(&folder).expect("names");
+        assert_eq!(names, vec!["vestlandet.rgproject".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_replace_leaves_the_target_and_no_temporary_or_kept_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const READ_ONLY: u32 = 0o555;
+        const WRITABLE: u32 = 0o755;
+        let temp = TempLibrary::new();
+        let folder = temp.dir.join("exports");
+        std::fs::create_dir(&folder).expect("folder");
+        let target = folder.join("vestlandet.rgproject");
+        std::fs::write(&target, b"old").expect("old");
+        let set_mode = |mode| {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode))
+                .expect("permissions");
+        };
+        set_mode(READ_ONLY);
+        let result = temp.library.replace_file(&target, b"new", 100);
+        set_mode(WRITABLE);
+        assert!(result.is_err(), "a read-only folder takes no temporary file");
+        assert_eq!(std::fs::read(&target).expect("target"), b"old");
+        let names = file_names(&folder).expect("names");
+        assert_eq!(names, vec!["vestlandet.rgproject".to_string()]);
+        let kept = file_names(&temp.dir.join(TRASHED_FILES_DIR)).expect("kept");
+        assert!(kept.is_empty(), "{kept:?}");
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! MCP tools for what the owner sees: window UI state, view and app actions
 //! sent to a window, and status messages for the activity log.
 
+use std::sync::Arc;
+
 use railgraph_core::ops::ObjectId;
 use railgraph_core::ui_actions::{ActivityKind, UiAction, UiState};
 use rmcp::handler::server::wrapper::Parameters;
@@ -10,7 +12,7 @@ use rmcp::{schemars, tool, tool_router, ErrorData, RoleServer};
 use serde::{Deserialize, Serialize};
 
 use super::presence::WindowSummary;
-use super::read_tools::{respond, AgentServer};
+use super::read_tools::{respond, run_blocking, AgentServer};
 use super::write_tools::agent_source;
 
 /// Longest status message kept, in characters.
@@ -101,7 +103,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Do a view or app action in a main window, as the owner would: switch, add, close, reorder or move tabs, pan, zoom, reset the view, filter by day, move the time marker, open editors and windows (line, station, track, add station, settings, project manager, conflict list, display options), select nodes, set the infrastructure edit mode, go to a conflict, rebind shortcuts, and app settings. Changes no project data (use the edit tools for that). The window switches to the tab the action needs. Returns the window it was sent to; an unknown window is an error."
+        description = "Do a view or app action in a main window, as the owner would: switch, add, close, reorder or move tabs, pan, zoom, reset the view, filter by day, move the time marker, open editors and windows (line, station, track, add station, settings, project manager, conflict list, display options), select nodes, set the infrastructure edit mode, go to a conflict, and rebind shortcuts. Changes no project data (use the edit tools for that); update checks and crash reporting are the owner's only. The window switches to the tab the action needs. Waits up to 2 s for the window to confirm. Returns the window it ran in; an unknown window, an error the window reports, or no confirmation in time is an error."
     )]
     async fn ui_action(
         &self,
@@ -109,10 +111,12 @@ impl AgentServer {
         Parameters(params): Parameters<UiActionParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let action = params.action.name();
-        let sent = self
-            .presence
-            .send_action(&agent_source(&ctx), params.window.as_deref(), params.action)
-            .map(|window| UiActionResult { window, action });
+        let (presence, source) = (Arc::clone(&self.presence), agent_source(&ctx));
+        let sent = run_blocking(move || {
+            presence.send_action(&source, params.window.as_deref(), params.action)
+        })
+        .await?
+        .map(|window| UiActionResult { window, action });
         respond(sent)
     }
 

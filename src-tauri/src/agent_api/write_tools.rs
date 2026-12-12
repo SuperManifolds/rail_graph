@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use railgraph_core::ops::{
-    FolderOp, ImportOp, InfraOp, LayoutOp, LegendOp, LineOp, Op, ScheduleOp, SettingsOp, Source,
-    ViewOp,
+    FolderOp, ImportOp, InfraOp, LayoutOp, LegendOp, LineOp, Op, ProjectOp, ScheduleOp,
+    SettingsOp, Source, ViewOp,
 };
 use railgraph_core::ui_actions::ActivityKind;
 use rmcp::handler::server::wrapper::Parameters;
@@ -19,7 +19,7 @@ use rmcp::{schemars, tool, tool_router, ErrorData, RoleServer};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use super::read_tools::{json_result, respond, tool_error, AgentServer};
+use super::read_tools::{json_result, respond, run_blocking, tool_error, AgentServer};
 use crate::project_state::{CommitGuard, CommitResult};
 
 /// Prefix of every undo label an agent commit gets.
@@ -28,6 +28,8 @@ const AGENT_LABEL_PREFIX: &str = "agent: ";
 const FALLBACK_CLIENT_NAME: &str = "mcp";
 /// Longest client name kept in a source label.
 const MAX_CLIENT_NAME_CHARS: usize = 64;
+/// What a write without `expected_rev` gets.
+const MISSING_EXPECTED_REV: &str = "expected_rev is required: pass the rev your last read of the project returned (every read returns rev), so the write applies only to the project as you read it";
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct EditLineParams {
@@ -35,8 +37,10 @@ pub struct EditLineParams {
     pub ops: Vec<LineOp>,
     /// What the step does, for the undo history. Default: the op names.
     pub label: Option<String>,
-    /// Fail without changing anything unless the project is at this rev
-    /// (the `rev` a read or an earlier commit returned).
+    /// Required: the `rev` of the read (or earlier commit) this write is
+    /// based on. The write fails, changing nothing, when the project is at
+    /// another rev.
+    #[schemars(required)]
     pub expected_rev: Option<u64>,
 }
 
@@ -46,8 +50,10 @@ pub struct EditScheduleParams {
     pub ops: Vec<ScheduleOp>,
     /// What the step does, for the undo history. Default: the op names.
     pub label: Option<String>,
-    /// Fail without changing anything unless the project is at this rev
-    /// (the `rev` a read or an earlier commit returned).
+    /// Required: the `rev` of the read (or earlier commit) this write is
+    /// based on. The write fails, changing nothing, when the project is at
+    /// another rev.
+    #[schemars(required)]
     pub expected_rev: Option<u64>,
 }
 
@@ -57,8 +63,10 @@ pub struct EditInfrastructureParams {
     pub ops: Vec<InfraOp>,
     /// What the step does, for the undo history. Default: the op names.
     pub label: Option<String>,
-    /// Fail without changing anything unless the project is at this rev
-    /// (the `rev` a read or an earlier commit returned).
+    /// Required: the `rev` of the read (or earlier commit) this write is
+    /// based on. The write fails, changing nothing, when the project is at
+    /// another rev.
+    #[schemars(required)]
     pub expected_rev: Option<u64>,
 }
 
@@ -68,8 +76,10 @@ pub struct EditLayoutParams {
     pub ops: Vec<LayoutOp>,
     /// What the step does, for the undo history. Default: the op names.
     pub label: Option<String>,
-    /// Fail without changing anything unless the project is at this rev
-    /// (the `rev` a read or an earlier commit returned).
+    /// Required: the `rev` of the read (or earlier commit) this write is
+    /// based on. The write fails, changing nothing, when the project is at
+    /// another rev.
+    #[schemars(required)]
     pub expected_rev: Option<u64>,
 }
 
@@ -79,8 +89,10 @@ pub struct EditFoldersParams {
     pub ops: Vec<FolderOp>,
     /// What the step does, for the undo history. Default: the op names.
     pub label: Option<String>,
-    /// Fail without changing anything unless the project is at this rev
-    /// (the `rev` a read or an earlier commit returned).
+    /// Required: the `rev` of the read (or earlier commit) this write is
+    /// based on. The write fails, changing nothing, when the project is at
+    /// another rev.
+    #[schemars(required)]
     pub expected_rev: Option<u64>,
 }
 
@@ -90,8 +102,10 @@ pub struct EditViewsParams {
     pub ops: Vec<ViewOp>,
     /// What the step does, for the undo history. Default: the op names.
     pub label: Option<String>,
-    /// Fail without changing anything unless the project is at this rev
-    /// (the `rev` a read or an earlier commit returned).
+    /// Required: the `rev` of the read (or earlier commit) this write is
+    /// based on. The write fails, changing nothing, when the project is at
+    /// another rev.
+    #[schemars(required)]
     pub expected_rev: Option<u64>,
 }
 
@@ -101,8 +115,10 @@ pub struct EditSettingsParams {
     pub ops: Vec<SettingsOp>,
     /// What the step does, for the undo history. Default: the op names.
     pub label: Option<String>,
-    /// Fail without changing anything unless the project is at this rev
-    /// (the `rev` a read or an earlier commit returned).
+    /// Required: the `rev` of the read (or earlier commit) this write is
+    /// based on. The write fails, changing nothing, when the project is at
+    /// another rev.
+    #[schemars(required)]
     pub expected_rev: Option<u64>,
 }
 
@@ -112,8 +128,10 @@ pub struct EditLegendParams {
     pub ops: Vec<LegendOp>,
     /// What the step does, for the activity history. Default: the op names.
     pub label: Option<String>,
-    /// Fail without changing anything unless the project is at this rev
-    /// (the `rev` a read or an earlier commit returned).
+    /// Required: the `rev` of the read (or earlier commit) this write is
+    /// based on. The write fails, changing nothing, when the project is at
+    /// another rev.
+    #[schemars(required)]
     pub expected_rev: Option<u64>,
 }
 
@@ -123,8 +141,10 @@ pub struct ImportParams {
     pub op: ImportOp,
     /// What the step does, for the undo history. Default: the op name.
     pub label: Option<String>,
-    /// Fail without changing anything unless the project is at this rev
-    /// (the `rev` a read or an earlier commit returned).
+    /// Required: the `rev` of the read (or earlier commit) this write is
+    /// based on. The write fails, changing nothing, when the project is at
+    /// another rev.
+    #[schemars(required)]
     pub expected_rev: Option<u64>,
 }
 
@@ -134,8 +154,10 @@ pub struct ApplyOpsParams {
     pub ops: Vec<Op>,
     /// What the step does, for the undo history.
     pub label: String,
-    /// Fail without changing anything unless the project is at this rev
-    /// (the `rev` a read or an earlier commit returned).
+    /// Required: the `rev` of the read (or earlier commit) this write is
+    /// based on. The write fails, changing nothing, when the project is at
+    /// another rev.
+    #[schemars(required)]
     pub expected_rev: Option<u64>,
 }
 
@@ -155,6 +177,29 @@ fn client_name(raw: Option<String>) -> String {
 
 pub(super) fn agent_source(ctx: &RequestContext<RoleServer>) -> Source {
     Source::Agent(client_name(ctx.meta.client_info().map(|info| info.name)))
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct HistoryParams {
+    /// Required: the `rev` `get_undo_history` returned. Nothing is undone or
+    /// redone when anyone committed since.
+    #[schemars(required)]
+    pub expected_rev: Option<u64>,
+}
+
+/// What the owner is asked before an agent's project op replaces the open
+/// project `open_name`; `load_name` names the project a `Load` opens.
+fn replace_question(source: &Source, op: &ProjectOp, open_name: &str, load_name: &str) -> String {
+    let action = match op {
+        ProjectOp::New { name } => format!("create and open a new project \"{name}\""),
+        ProjectOp::SaveAs { name } => {
+            format!("save a copy of this project as \"{name}\" and open the copy")
+        }
+        _ => format!("open the project \"{load_name}\""),
+    };
+    format!(
+        "{source} asks to {action} in place of the open project \"{open_name}\". The open project stays saved, but its undo history is cleared."
+    )
 }
 
 /// What `undo` and `redo` report: the label of the step, or `None` when
@@ -198,6 +243,39 @@ fn agent_label(label: Option<String>, ops: &[Op]) -> String {
 }
 
 impl AgentServer {
+    /// Commit `ops` as the agent at the rev the call names, which write
+    /// tools require.
+    async fn commit_at_rev(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        ops: Vec<Op>,
+        label: Option<String>,
+        expected_rev: Option<u64>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if expected_rev.is_none() {
+            return Ok(tool_error(MISSING_EXPECTED_REV));
+        }
+        self.commit_as_agent(ctx, ops, label, expected_rev).await
+    }
+
+    /// Ask the owner whether `op`, which replaces the open project, may run.
+    /// Call it from a blocking task.
+    fn owner_allows(&self, source: &Source, op: &ProjectOp) -> Result<(), String> {
+        let open_name = self.state.read(|view| view.project.metadata.name.clone());
+        let load_name = match op {
+            ProjectOp::Load { id } => self
+                .state
+                .library()
+                .ok()
+                .and_then(|library| library.read(id).ok())
+                .map_or_else(|| id.clone(), |project| project.metadata.name),
+            _ => String::new(),
+        };
+        self.presence
+            .ask_owner(&replace_question(source, op, &open_name, &load_name))
+            .map_err(|e| format!("nothing was applied: {e}"))
+    }
+
     /// Commit `ops` as the agent. Nothing changes when the project is not
     /// at `expected_rev`, or when the request is cancelled (or the server
     /// stops) before a heavy op's result is swapped in.
@@ -226,6 +304,15 @@ impl AgentServer {
         if ops.is_empty() {
             return Ok(tool_error("ops is empty: pass at least one op"));
         }
+        if let [Op::Project(op)] = ops.as_slice() {
+            if op.replaces_open_project() {
+                let (server, asking, op) = (self.clone(), source.clone(), op.clone());
+                let allowed = run_blocking(move || server.owner_allows(&asking, &op)).await?;
+                if let Err(refused) = allowed {
+                    return Ok(tool_error(refused));
+                }
+            }
+        }
         let label = agent_label(label, &ops);
         let kind = activity_kind(&ops);
         let guard = CommitGuard {
@@ -252,13 +339,22 @@ impl AgentServer {
         }
     }
 
-    /// Undo or redo the newest step on the shared stack, whoever made it.
-    fn history_step(&self, ctx: &RequestContext<RoleServer>, redo: bool) -> Result<CallToolResult, ErrorData> {
+    /// Undo or redo the newest step on the shared stack, whoever made it,
+    /// when the project is still at `expected_rev`.
+    fn history_step(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        redo: bool,
+        expected_rev: Option<u64>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if expected_rev.is_none() {
+            return Ok(tool_error(MISSING_EXPECTED_REV));
+        }
         let source = agent_source(ctx);
         let step = if redo {
-            self.state.redo(&source)
+            self.state.redo(&source, expected_rev)
         } else {
-            self.state.undo(&source)
+            self.state.undo(&source, expected_rev)
         };
         if let Ok(Some(label)) = &step {
             let verb = if redo { "Redo" } else { "Undo" };
@@ -272,7 +368,7 @@ impl AgentServer {
 #[tool_router(router = write_tool_router, vis = "pub(super)")]
 impl AgentServer {
     #[tool(
-        description = "Edit lines as one undoable step: create, duplicate, delete, show or hide, set name, code, colour, thickness, style, default wait, route sync and turnarounds, build or extend or trim routes, and set segment times, wait times, tracks and platforms. Lines are named line:<uuid>, stations node:<index>@<generation> (read them with list_lines, get_line, list_nodes). Returns the new rev and the ids of created lines."
+        description = "Edit lines as one undoable step: create, duplicate, delete, show or hide, set name, code, colour, thickness, style, default wait, route sync and turnarounds, build or extend or trim routes, and set segment times, wait times, tracks and platforms. Lines are named line:<uuid>, stations node:<index>@<generation> (read them with list_lines, get_line, list_nodes). Ops in a batch apply in order, so the segment and stop indices of SetSegmentDuration, SetWaitTime, SetTrack and SetPlatform refer to the route as earlier ops in the batch left it. Returns the new rev and the ids of created lines."
     )]
     async fn edit_line(
         &self,
@@ -280,7 +376,7 @@ impl AgentServer {
         Parameters(params): Parameters<EditLineParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let ops = params.ops.into_iter().map(Op::Line).collect();
-        self.commit_as_agent(&ctx, ops, params.label, params.expected_rev)
+        self.commit_at_rev(&ctx, ops, params.label, params.expected_rev)
             .await
     }
 
@@ -293,7 +389,7 @@ impl AgentServer {
         Parameters(params): Parameters<EditScheduleParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let ops = params.ops.into_iter().map(Op::Schedule).collect();
-        self.commit_as_agent(&ctx, ops, params.label, params.expected_rev)
+        self.commit_at_rev(&ctx, ops, params.label, params.expected_rev)
             .await
     }
 
@@ -306,7 +402,7 @@ impl AgentServer {
         Parameters(params): Parameters<EditInfrastructureParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let ops = params.ops.into_iter().map(Op::Infra).collect();
-        self.commit_as_agent(&ctx, ops, params.label, params.expected_rev)
+        self.commit_at_rev(&ctx, ops, params.label, params.expected_rev)
             .await
     }
 
@@ -319,7 +415,7 @@ impl AgentServer {
         Parameters(params): Parameters<EditLayoutParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let ops = params.ops.into_iter().map(Op::Layout).collect();
-        self.commit_as_agent(&ctx, ops, params.label, params.expected_rev)
+        self.commit_at_rev(&ctx, ops, params.label, params.expected_rev)
             .await
     }
 
@@ -332,7 +428,7 @@ impl AgentServer {
         Parameters(params): Parameters<EditFoldersParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let ops = params.ops.into_iter().map(Op::Folder).collect();
-        self.commit_as_agent(&ctx, ops, params.label, params.expected_rev)
+        self.commit_at_rev(&ctx, ops, params.label, params.expected_rev)
             .await
     }
 
@@ -345,7 +441,7 @@ impl AgentServer {
         Parameters(params): Parameters<EditViewsParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let ops = params.ops.into_iter().map(Op::View).collect();
-        self.commit_as_agent(&ctx, ops, params.label, params.expected_rev)
+        self.commit_at_rev(&ctx, ops, params.label, params.expected_rev)
             .await
     }
 
@@ -358,7 +454,7 @@ impl AgentServer {
         Parameters(params): Parameters<EditSettingsParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let ops = params.ops.into_iter().map(Op::Settings).collect();
-        self.commit_as_agent(&ctx, ops, params.label, params.expected_rev)
+        self.commit_at_rev(&ctx, ops, params.label, params.expected_rev)
             .await
     }
 
@@ -371,7 +467,7 @@ impl AgentServer {
         Parameters(params): Parameters<EditLegendParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let ops = params.ops.into_iter().map(Op::Legend).collect();
-        self.commit_as_agent(&ctx, ops, params.label, params.expected_rev)
+        self.commit_at_rev(&ctx, ops, params.label, params.expected_rev)
             .await
     }
 
@@ -383,7 +479,7 @@ impl AgentServer {
         ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<ImportParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.commit_as_agent(
+        self.commit_at_rev(
             &ctx,
             vec![Op::Import(params.op)],
             params.label,
@@ -393,17 +489,25 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Undo the newest step on the undo stack the owner shares, whoever made it (read it first with get_undo_history). Returns the undone step's label, or null when there is nothing to undo."
+        description = "Undo the newest step on the undo stack the owner shares, whoever made it. Read the stack with get_undo_history first and pass its rev as expected_rev: when anyone committed since, nothing is undone and the call fails. Returns the undone step's label, or null when there is nothing to undo."
     )]
-    async fn undo(&self, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
-        self.history_step(&ctx, false)
+    async fn undo(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<HistoryParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.history_step(&ctx, false, params.expected_rev)
     }
 
     #[tool(
-        description = "Redo the newest undone step. Returns its label, or null when there is nothing to redo."
+        description = "Redo the newest undone step. Pass the rev of get_undo_history as expected_rev: when anyone committed since, nothing is redone and the call fails. Returns its label, or null when there is nothing to redo."
     )]
-    async fn redo(&self, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
-        self.history_step(&ctx, true)
+    async fn redo(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<HistoryParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.history_step(&ctx, true, params.expected_rev)
     }
 
     #[tool(
@@ -414,7 +518,7 @@ impl AgentServer {
         ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<ApplyOpsParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.commit_as_agent(&ctx, params.ops, Some(params.label), params.expected_rev)
+        self.commit_at_rev(&ctx, params.ops, Some(params.label), params.expected_rev)
             .await
     }
 }
@@ -422,16 +526,17 @@ impl AgentServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_api::presence::{tests::FakeHost, Presence};
+    use crate::agent_api::presence::tests::FakeHost;
     use crate::agent_api::read_tools::tests::crowded_single_track;
     use crate::file_access::SharedRoots;
-    use crate::project_state::tests::{rev, state_with_events};
+    use crate::project_state::tests::{rev, state_with_events, state_with_library};
+    use railgraph_core::models::Project;
     use railgraph_core::ops::{LayoutScope, LineField, ObjectId, SettingsOp};
 
     #[test]
     fn a_cancelled_request_token_stops_an_agent_heavy_commit() {
         let (state, _events) = state_with_events(crowded_single_track(1));
-        let presence = Arc::new(Presence::new(FakeHost::with_windows(&[("main", true)])));
+        let presence = FakeHost::with_windows(&[("main", true)]).presence();
         let server = AgentServer::new(
             Arc::clone(&state),
             SharedRoots::default(),
@@ -459,6 +564,58 @@ mod tests {
         let applied = commit(&CancellationToken::new());
         assert_eq!(applied.is_error, Some(false), "{applied:?}");
         state.read(|view| assert_eq!(view.rev, rev(1)));
+    }
+
+    #[test]
+    fn a_refused_question_leaves_the_open_project_and_its_history() {
+        let (state, _events, temp) =
+            state_with_library(Project::new_with_name("Vestlandet".to_string()));
+        let other = Project::new_with_name("Bybanen".to_string());
+        temp.library.write(&other).expect("saved");
+        let host = FakeHost::with_windows(&[("main", true)]);
+        let server = AgentServer::new(Arc::clone(&state), SharedRoots::default(), host.presence());
+        let agent = Source::Agent("claude-code".to_string());
+        let cancel = CancellationToken::new();
+        let commit = |ops: Vec<Op>| {
+            let pending = server.commit_as(agent.clone(), &cancel, ops, None, None);
+            tauri::async_runtime::block_on(pending).expect("tool result")
+        };
+        let margin = Op::Settings(SettingsOp::SetStationMargin { seconds: 45 });
+        assert_eq!(commit(vec![margin]).is_error, Some(false));
+        *host.owner_answer.lock().expect("owner") = Some(false);
+
+        let replacing = [
+            ProjectOp::New { name: "Ofotbanen".to_string() },
+            ProjectOp::Load { id: other.metadata.id.clone() },
+            ProjectOp::SaveAs { name: "Vestlandet copy".to_string() },
+        ];
+        for op in replacing {
+            let refused = commit(vec![Op::Project(op)]);
+            assert_eq!(refused.is_error, Some(true), "{refused:?}");
+            assert!(format!("{refused:?}").contains("the owner refused"), "{refused:?}");
+        }
+        state.read(|view| {
+            assert_eq!(view.project.metadata.name, "Vestlandet");
+            assert_eq!(view.undo.undo_entries().count(), 1, "the history stays");
+            assert_eq!(view.rev, rev(1));
+        });
+        let asked = host.asked.lock().expect("asked").clone();
+        assert_eq!(asked.len(), 3);
+        assert!(asked[0].contains("\"Ofotbanen\"") && asked[0].contains("\"Vestlandet\""), "{}", asked[0]);
+        assert!(asked[1].contains("\"Bybanen\""), "{}", asked[1]);
+        assert!(asked.iter().all(|question| question.starts_with("agent:claude-code")));
+
+        let duplicate = ProjectOp::Duplicate {
+            id: other.metadata.id.clone(),
+            name: "Bybanen copy".to_string(),
+        };
+        assert_eq!(commit(vec![Op::Project(duplicate)]).is_error, Some(false));
+        assert_eq!(host.asked.lock().expect("asked").len(), 3, "a copy asks nothing");
+
+        *host.owner_answer.lock().expect("owner") = Some(true);
+        let allowed = commit(vec![Op::Project(ProjectOp::Load { id: other.metadata.id.clone() })]);
+        assert_eq!(allowed.is_error, Some(false), "{allowed:?}");
+        state.read(|view| assert_eq!(view.project.metadata.name, "Bybanen"));
     }
 
     #[test]

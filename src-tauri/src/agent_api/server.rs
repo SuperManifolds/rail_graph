@@ -11,9 +11,9 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio_util::sync::CancellationToken;
 
-use super::auth;
+use super::auth::{self, SharedToken};
 use super::presence::Presence;
-use super::read_tools::AgentServer;
+use super::read_tools::{AgentServer, ConflictRuns};
 use crate::file_access::SharedRoots;
 use crate::project_state::ProjectState;
 
@@ -55,7 +55,7 @@ fn router(
     state: Arc<ProjectState>,
     roots: SharedRoots,
     presence: Arc<Presence>,
-    token: &str,
+    token: SharedToken,
     cancel: &CancellationToken,
 ) -> axum::Router {
     let config = StreamableHttpServerConfig::default()
@@ -64,18 +64,19 @@ fn router(
         .with_sse_keep_alive(None)
         .with_cancellation_token(cancel.child_token())
         .enforce_origin_validation();
+    let conflict_runs = Arc::new(ConflictRuns::default());
     let service: StreamableHttpService<AgentServer, LocalSessionManager> = StreamableHttpService::new(
         move || {
             Ok(AgentServer::new(
                 Arc::clone(&state),
                 roots.clone(),
                 Arc::clone(&presence),
-            ))
+            )
+            .with_conflict_runs(Arc::clone(&conflict_runs)))
         },
         Arc::new(LocalSessionManager::default()),
         config,
     );
-    let token: Arc<str> = Arc::from(token);
     axum::Router::new()
         .route_service(MCP_PATH, service)
         .layer(axum::middleware::from_fn_with_state(token, auth::require_bearer))
@@ -83,7 +84,8 @@ fn router(
 
 /// Bind `127.0.0.1:port` (0 picks a free port) and serve until stopped.
 /// File tools may use only the folders in `roots`; UI tools reach the
-/// windows through `presence`.
+/// windows through `presence`. Requests must carry `token`, read on every
+/// request, so a new token takes effect at once.
 ///
 /// # Errors
 /// When the port cannot be bound.
@@ -92,7 +94,7 @@ pub async fn start(
     roots: SharedRoots,
     presence: Arc<Presence>,
     port: u16,
-    token: &str,
+    token: SharedToken,
 ) -> Result<ServerHandle, String> {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .await

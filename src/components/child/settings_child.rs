@@ -103,14 +103,28 @@ fn copy_mcp_command(set_copied: WriteSignal<bool>, set_error: WriteSignal<Option
     });
 }
 
-/// Agent API controls: on/off, port, the `claude mcp add` command, and the
-/// folders the agent may use for imports and exports.
+/// Replace the agent API token, so the old command and clients stop working.
+fn regenerate_token(set_regenerated: WriteSignal<bool>, set_error: WriteSignal<Option<String>>) {
+    leptos::spawn_local(async move {
+        match crate::tauri_bridge::agent_api_regenerate_token().await {
+            Ok(()) => {
+                set_error.set(None);
+                set_regenerated.set(true);
+            }
+            Err(e) => set_error.set(Some(e)),
+        }
+    });
+}
+
+/// Agent API controls: on/off, port, the `claude mcp add` command, a new
+/// token, and the folders the agent may use for imports and exports.
 #[component]
 fn AgentApiSettings() -> impl IntoView {
     let (status, set_status) = create_signal(None::<crate::tauri_bridge::AgentApiStatus>);
     let (roots, set_roots) = create_signal(Vec::<String>::new());
     let (error, set_error) = create_signal(None::<String>);
     let (copied, set_copied) = create_signal(false);
+    let (regenerated, set_regenerated) = create_signal(false);
 
     follow_agent_status(set_status);
     apply_agent_status(crate::tauri_bridge::agent_api_status(), set_status, set_error);
@@ -152,8 +166,17 @@ fn AgentApiSettings() -> impl IntoView {
                     {move || if copied.get() { "Copied" } else { "Copy claude mcp add command" }}
                 </button>
             </p>
+            <p>
+                <button class="reset-all-button" on:click=move |_| regenerate_token(set_regenerated, set_error)>
+                    "Regenerate token"
+                </button>
+            </p>
             <p class="help-text">
-                "The command includes the access token. Only programs on this computer can connect."
+                {move || if regenerated.get() {
+                    "New token in use: the old one is refused. Copy the command again and add the server to your MCP client again."
+                } else {
+                    "The command includes the access token. Only programs on this computer can connect."
+                }}
             </p>
             <h4>"Agent file folders"</h4>
             <p class="help-text">
