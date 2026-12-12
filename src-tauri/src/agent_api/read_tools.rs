@@ -1192,7 +1192,7 @@ impl AgentServer {
         json_result(&serde_json::json!({ "folders": folders, "rev": rev }))
     }
 
-    #[tool(description = "Project settings: track handedness, line sort mode, node distance, conflict separation, margins, minimum headway, junction clearance and whether new nodes are laid out automatically.")]
+    #[tool(description = "Project settings: track handedness, line sort mode, node distance, conflict separation, margins, minimum headway, junction clearance, whether new nodes are laid out automatically and whether stops at platforms shorter than the train are reported.")]
     async fn get_settings(&self) -> Result<CallToolResult, ErrorData> {
         json_result(&self.state.read(|view| AtRev {
             data: SettingsDto::new(&view.project.settings),
@@ -1228,7 +1228,7 @@ impl AgentServer {
     #[tool(description = "Scheduling conflicts between lines, sorted by time. total and counts_by_type count every matching conflict over the whole requested period; the paged list holds up to cap of them (listed), and truncated is true when it holds fewer than total. \
 Types: head_on, overtaking, block_violation (single track; per block when the section has blocks), platform_violation, \
 invalid_meet (a single-track meet at a station with no loop and under two platforms, on one platform, or on a platform shorter than a train), \
-platform_too_short (a stop at a platform shorter than the train), headway (same-direction trains on one track closer than the minimum headway, \
+platform_too_short (a stop at a platform shorter than the train; reported only while the check_platform_length setting is on), headway (same-direction trains on one track closer than the minimum headway, \
 or in one block), junction (crossing or merging movements through a flat junction within the junction clearance). \
 Each item names line1/line2 (line:<uuid>), direction1/direction2 (forward or return) and overlap_s, the seconds the two occupations overlap. \
 cap defaults to 9999, at most 200000. group: true returns one row per type, section or node, line pair and directions \

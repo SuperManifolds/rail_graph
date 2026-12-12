@@ -123,6 +123,31 @@ impl ProjectData {
         }
     }
 
+    /// Move the given fields out of `project`, leaving defaults behind.
+    #[must_use]
+    pub fn take(project: &mut Project, fields: FieldSet) -> Self {
+        Self {
+            graph: fields
+                .contains(FieldSet::GRAPH)
+                .then(|| std::mem::take(&mut project.graph)),
+            lines: fields
+                .contains(FieldSet::LINES)
+                .then(|| std::mem::take(&mut project.lines)),
+            views: fields
+                .contains(FieldSet::VIEWS)
+                .then(|| std::mem::take(&mut project.views)),
+            folders: fields
+                .contains(FieldSet::FOLDERS)
+                .then(|| std::mem::take(&mut project.folders)),
+            settings: fields
+                .contains(FieldSet::SETTINGS)
+                .then(|| std::mem::take(&mut project.settings)),
+            legend: fields
+                .contains(FieldSet::LEGEND)
+                .then(|| std::mem::take(&mut project.legend)),
+        }
+    }
+
     /// The fields this snapshot holds.
     #[must_use]
     pub fn fields(&self) -> FieldSet {
@@ -221,6 +246,18 @@ mod tests {
 
         assert!((project.settings.default_node_distance_grid_squares - 3.0).abs() < f64::EPSILON);
         assert!(!project.legend.show_conflicts);
+    }
+
+    #[test]
+    fn take_moves_only_the_given_fields_out() {
+        let mut project = Project::empty();
+        project.settings.default_node_distance_grid_squares = 3.0;
+        project.legend.show_conflicts = true;
+        let taken = ProjectData::take(&mut project, FieldSet::SETTINGS);
+        assert_eq!(taken.fields(), FieldSet::SETTINGS);
+        let settings = taken.settings.expect("settings taken");
+        assert!((settings.default_node_distance_grid_squares - 3.0).abs() < f64::EPSILON);
+        assert!(project.legend.show_conflicts, "other fields stay");
     }
 
     #[test]

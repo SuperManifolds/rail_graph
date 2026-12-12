@@ -7,15 +7,17 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use railgraph_core::export::nimby::{self, Fingerprint};
-use railgraph_core::models::{Project, UndoEntry, UndoManager, ViewportState, WindowLayout};
+use railgraph_core::models::{
+    Line, Project, UndoEntry, UndoManager, ViewportState, WindowLayout,
+};
 use railgraph_core::ops::{
-    self, first_rev, imported, new_project, run_commit_hooks, same_session_revs, saved_as,
+    self, fields_of, first_rev, imported, new_project, run_commit_hooks, same_session_revs, saved_as,
     with_default_view, ApplyCtx, FieldSet, FileSource, GenerationsDelta, HookBaseline,
     IdGenerations, ObjectId, Op, OpError, OpOutcome, ProjectData, ProjectField, ProjectOp, Source,
     MAX_SESSION_EPOCH,
@@ -99,21 +101,48 @@ pub type ExportFingerprints = Arc<HashMap<uuid::Uuid, Fingerprint>>;
 #[derive(Default)]
 pub struct ExportHistory {
     entries: VecDeque<(u64, ExportFingerprints)>,
+    /// The graph changed since the newest entry, so lines that did not
+    /// change since then may export differently.
+    graph_changed: bool,
 }
 
 impl ExportHistory {
     fn starting_at(rev: u64, project: &Project) -> Self {
         let mut history = Self::default();
-        history.record(rev, project);
+        history.push(rev, nimby::fingerprints(project));
         history
     }
 
-    fn record(&mut self, rev: u64, project: &Project) {
+    fn push(&mut self, rev: u64, fingerprints: HashMap<uuid::Uuid, Fingerprint>) {
         if self.entries.len() == EXPORT_HISTORY_DEPTH {
             self.entries.pop_front();
         }
-        self.entries
-            .push_back((rev, Arc::new(nimby::fingerprints(project))));
+        self.entries.push_back((rev, Arc::new(fingerprints)));
+        self.graph_changed = false;
+    }
+
+    /// Note a commit at `rev` that changed `changed` of `project`. When it
+    /// changed lines, record the fingerprints: from scratch after a graph
+    /// change, else only for lines that differ from `old_lines` (the lines
+    /// before the commit, when known).
+    fn observe(
+        &mut self,
+        rev: u64,
+        project: &Project,
+        changed: FieldSet,
+        old_lines: Option<&[Line]>,
+    ) {
+        self.graph_changed |= changed.contains(FieldSet::GRAPH);
+        if !changed.contains(FieldSet::LINES) {
+            return;
+        }
+        let fingerprints = match (self.graph_changed, old_lines, self.entries.back()) {
+            (false, Some(old_lines), Some((_, previous))) => {
+                nimby::fingerprints_after_line_change(project, old_lines, previous)
+            }
+            _ => nimby::fingerprints(project),
+        };
+        self.push(rev, fingerprints);
     }
 
     /// The fingerprints at `rev`: those of the last change to lines at or
@@ -174,86 +203,105 @@ struct Inner {
     data_rev: u64,
 }
 
-struct PendingSave {
-    generation: u64,
-    id: String,
-    bytes: Vec<u8>,
-}
-
-/// Debounced project writes to `<dir>/<id>.rgproject`.
+/// Debounced project writes to `<dir>/<id>.rgproject`. A commit only
+/// counts a save as due and wakes the saver thread, which waits until no
+/// save has been due for `DEBOUNCE_SAVE_MS`, copies the project under the
+/// state lock, and encodes and writes it outside that lock.
 struct Saver {
     dir: Option<PathBuf>,
-    pending: Arc<Mutex<Option<PendingSave>>>,
-    generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Wakes the saver thread; `None` without a project directory.
+    wake: Option<mpsc::Sender<()>>,
+    /// Saves due so far.
+    due: AtomicU64,
+    /// The due count the last write covered. Held while a write runs, so
+    /// writes never overtake each other.
+    written: Mutex<u64>,
 }
 
-fn write_project_file(dir: &std::path::Path, save: &PendingSave) {
-    let path = dir.join(format!("{}.rgproject", save.id));
-    if let Err(e) = write_atomically(&path, &save.bytes) {
-        log::error!("Failed to save project {}: {e}", save.id);
+fn write_project_file(dir: &Path, project: &Project) {
+    let id = &project.metadata.id;
+    let written = project.serialize_to_bytes().and_then(|bytes| {
+        write_atomically(&dir.join(format!("{id}.rgproject")), &bytes).map_err(|e| e.to_string())
+    });
+    if let Err(e) = written {
+        log::error!("Failed to save project {id}: {e}");
+    }
+}
+
+/// The saver thread: after each wake-up, wait until the wake-ups stop for
+/// `DEBOUNCE_SAVE_MS`, then save. Ends with the state.
+fn run_saver(state: &Weak<ProjectState>, wake: &mpsc::Receiver<()>) {
+    let debounce = Duration::from_millis(DEBOUNCE_SAVE_MS);
+    while wake.recv().is_ok() {
+        loop {
+            match wake.recv_timeout(debounce) {
+                Ok(()) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        let Some(state) = state.upgrade() else { return };
+        state.save_due();
     }
 }
 
 impl Saver {
-    fn new(dir: Option<PathBuf>) -> Self {
+    /// A saver writing to `dir`, with its thread saving `state`.
+    fn start(dir: Option<PathBuf>, state: Weak<ProjectState>) -> Self {
+        let wake = dir.as_ref().and_then(|_| {
+            let (wake, woken) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("project-saver".to_string())
+                .spawn(move || run_saver(&state, &woken))
+                .map_err(|e| log::error!("Project saver thread did not start: {e}"))
+                .ok()
+                .map(|_| wake)
+        });
         Self {
             dir,
-            pending: Arc::new(Mutex::new(None)),
-            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            wake,
+            due: AtomicU64::new(0),
+            written: Mutex::new(0),
         }
     }
 
-    fn lock_pending(&self) -> MutexGuard<'_, Option<PendingSave>> {
-        self.pending
+    fn lock_written(&self) -> MutexGuard<'_, u64> {
+        self.written
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Queue a write of `project`. A pending write of another project is
-    /// written first, so a project switch never drops it.
-    fn queue(&self, project: &Project) {
-        let Some(dir) = self.dir.clone() else { return };
-        let bytes = match project.serialize_to_bytes() {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                log::error!("Failed to serialize project for save: {e}");
-                return;
-            }
-        };
-        let generation = self
-            .generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
-        {
-            let mut pending = self.lock_pending();
-            if let Some(other) = pending.take_if(|p| p.id != project.metadata.id) {
-                write_project_file(&dir, &other);
-            }
-            *pending = Some(PendingSave {
-                generation,
-                id: project.metadata.id.clone(),
-                bytes,
-            });
+    /// Count a save of the open project as due. Call it with the state lock
+    /// held.
+    fn queue(&self) {
+        let Some(wake) = &self.wake else { return };
+        self.due.fetch_add(1, Ordering::SeqCst);
+        if wake.send(()).is_err() {
+            log::error!("Project saver thread stopped; a change was not saved");
         }
-        let pending = Arc::clone(&self.pending);
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(DEBOUNCE_SAVE_MS));
-            let mut pending = pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(save) = pending.take_if(|p| p.generation == generation) {
-                write_project_file(&dir, &save);
-            }
-        });
     }
 
-    /// Write any pending save now.
-    fn flush(&self) {
+    /// Whether a save is due that no write covered yet.
+    fn is_due(&self) -> bool {
+        self.dir.is_some() && self.due.load(Ordering::SeqCst) > *self.lock_written()
+    }
+
+    /// Write `project` as the save numbered `due`, unless a write already
+    /// covered that number.
+    fn write(&self, due: u64, project: &Project) {
         let Some(dir) = &self.dir else { return };
-        let mut pending = self.lock_pending();
-        if let Some(save) = pending.take() {
-            write_project_file(dir, &save);
+        let mut written = self.lock_written();
+        if due <= *written {
+            return;
         }
+        *written = due;
+        write_project_file(dir, project);
+    }
+
+    /// Write `project`, the open project, now if a save is due. Call it with
+    /// the state lock held.
+    fn flush(&self, project: &Project) {
+        self.write(self.due.load(Ordering::SeqCst), project);
     }
 }
 
@@ -464,7 +512,7 @@ impl ProjectState {
         let generations = IdGenerations::for_session(epoch);
         let rev = first_rev(generations.epoch());
         let export_history = ExportHistory::starting_at(rev, &project);
-        Arc::new(Self {
+        Arc::new_cyclic(|state| Self {
             inner: Mutex::new(Inner {
                 project,
                 undo: UndoManager::default(),
@@ -475,7 +523,7 @@ impl ProjectState {
                 data_rev: rev,
             }),
             events,
-            saver: Saver::new(save_dir),
+            saver: Saver::start(save_dir, state.clone()),
             library,
             solving: Arc::new(AtomicBool::new(false)),
         })
@@ -497,7 +545,21 @@ impl ProjectState {
 
     /// Write any pending save now, for example when the app quits.
     pub fn flush_saves(&self) {
-        self.saver.flush();
+        let inner = self.lock();
+        self.saver.flush(&inner.project);
+    }
+
+    /// Save the open project when a save is due: copy it under the lock,
+    /// then encode and write it outside the lock.
+    fn save_due(&self) {
+        let (due, project) = {
+            let inner = self.lock();
+            if !self.saver.is_due() {
+                return;
+            }
+            (self.saver.due.load(Ordering::SeqCst), inner.project.clone())
+        };
+        self.saver.write(due, &project);
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -546,7 +608,6 @@ impl ProjectState {
         before: ProjectData,
         outcome: OpOutcome,
     ) -> Result<CommitResult, String> {
-        let lines_changed = outcome.changed.contains(FieldSet::LINES);
         let fields = match encode_fields(&inner.project, outcome.changed) {
             Ok(fields) => fields,
             Err(e) => {
@@ -575,15 +636,18 @@ impl ProjectState {
         };
         let created = current(outcome.created);
         let touched = current(outcome.touched);
+        inner.rev += 1;
+        inner.export_history.observe(
+            inner.rev,
+            &inner.project,
+            outcome.changed,
+            before.lines.as_deref(),
+        );
         if outcome.undoable {
             let entry =
                 UndoEntry::new(label.to_string(), source.clone(), before, graph_generations);
             inner.undo.push(entry, outcome.coalesce_key, Instant::now());
             inner.data_rev += 1;
-        }
-        inner.rev += 1;
-        if lines_changed {
-            inner.export_history.record(inner.rev, &inner.project);
         }
         inner.project.touch_updated_at();
         self.emit(ProjectChanged {
@@ -595,7 +659,7 @@ impl ProjectState {
             generations_delta,
             touched: touched.iter().map(ToString::to_string).collect(),
         });
-        self.saver.queue(&inner.project);
+        self.saver.queue();
         Ok(CommitResult {
             rev: inner.rev,
             created,
@@ -634,23 +698,24 @@ impl ProjectState {
         let inner = &mut *locked;
         guard.check_cancelled()?;
         guard.check_rev(inner.rev)?;
-        self.apply_locked(inner, source, label, None, |project, ctx| {
+        self.apply_locked(inner, source, label, (None, fields_of(ops)), |project, ctx| {
             apply_all(project, ctx, ops)
         })
     }
 
     /// Run `apply` on the project with the lock held and record the change;
     /// on an error the project is restored. `files` serves the ops' file
-    /// reads.
+    /// reads, and `fields` are the fields `apply` can change, which are
+    /// copied before it runs.
     fn apply_locked(
         &self,
         inner: &mut Inner,
         source: &Source,
         label: &str,
-        files: Option<&dyn FileSource>,
+        (files, fields): (Option<&dyn FileSource>, FieldSet),
         apply: impl FnOnce(&mut Project, &ApplyCtx) -> Result<OpOutcome, OpError>,
     ) -> Result<CommitResult, OpError> {
-        let before = ProjectData::capture(&inner.project, FieldSet::all());
+        let before = ProjectData::capture(&inner.project, fields);
         let ctx = ApplyCtx {
             generations: &inner.generations,
             files,
@@ -664,6 +729,16 @@ impl ProjectState {
         };
         if outcome.changed.is_empty() {
             return Ok(CommitResult::unchanged(inner.rev));
+        }
+        debug_assert!(
+            fields.contains(outcome.changed),
+            "{label} changed fields it did not copy"
+        );
+        if !fields.contains(outcome.changed) {
+            log::error!(
+                "{label} changed {:?}, outside the {fields:?} copied before it",
+                outcome.changed
+            );
         }
         self.finish(inner, source, label, ChangeKind::Op, before, outcome)
             .map_err(OpError::Internal)
@@ -752,8 +827,8 @@ impl ProjectState {
             if outcome.changed.is_empty() {
                 return Ok(CommitResult::unchanged(inner.rev));
             }
-            let before = ProjectData::capture(&inner.project, outcome.changed);
-            ProjectData::capture(&working, outcome.changed).restore_into(&mut inner.project);
+            let before = ProjectData::take(&mut inner.project, outcome.changed);
+            ProjectData::take(&mut working, outcome.changed).restore_into(&mut inner.project);
             return self
                 .finish(&mut inner, source, label, ChangeKind::Op, before, outcome)
                 .map_err(OpError::Internal);
@@ -762,7 +837,8 @@ impl ProjectState {
         let inner = &mut *locked;
         guard.check_cancelled()?;
         check_same_project(opened_rev, inner.opened_rev)?;
-        self.apply_locked(inner, source, label, Some(files), apply)
+        let files: &dyn FileSource = files;
+        self.apply_locked(inner, source, label, (Some(files), FieldSet::all()), apply)
     }
 
     /// Undo the newest entry, unless the project is not at `expected_rev`.
@@ -833,9 +909,9 @@ impl ProjectState {
         let fields = encode_fields(&inner.project, changed)?;
         inner.rev += 1;
         inner.data_rev += 1;
-        if changed.contains(FieldSet::LINES) {
-            inner.export_history.record(inner.rev, &inner.project);
-        }
+        inner
+            .export_history
+            .observe(inner.rev, &inner.project, changed, None);
         inner.project.touch_updated_at();
         let prefix = match step {
             HistoryStep::Undo => UNDO_LABEL_PREFIX,
@@ -850,7 +926,7 @@ impl ProjectState {
             generations_delta,
             touched: Vec::new(),
         });
-        self.saver.queue(&inner.project);
+        self.saver.queue();
         Ok(Some(entry.label))
     }
 
@@ -873,7 +949,7 @@ impl ProjectState {
     ) -> Result<u64, String> {
         let project = with_default_view(project);
         let bytes = project.serialize_to_bytes()?;
-        self.saver.flush();
+        self.saver.flush(&inner.project);
         let old = std::mem::replace(&mut inner.project, project);
         inner.undo.clear();
         let generations_delta = inner
@@ -897,7 +973,7 @@ impl ProjectState {
             generations_delta,
             touched: Vec::new(),
         });
-        self.saver.queue(&inner.project);
+        self.saver.queue();
         Ok(inner.rev)
     }
 
@@ -964,7 +1040,7 @@ impl ProjectState {
         id: &str,
     ) -> Result<CommitResult, OpError> {
         let mut inner = self.lock();
-        self.saver.flush();
+        self.saver.flush(&inner.project);
         let project = if inner.project.metadata.id == id {
             inner.project.clone()
         } else {
@@ -2430,6 +2506,34 @@ pub(crate) mod tests {
             .is_some());
     }
 
+    #[test]
+    fn export_history_refingerprints_changed_lines_until_the_graph_changes() {
+        let project = bergensbanen();
+        let r40 = project
+            .lines
+            .iter()
+            .find(|line| line.external_id.as_deref() == Some("0x10"))
+            .map(|line| line.id)
+            .expect("R40");
+        let real = nimby::fingerprints(&project)[&r40];
+        let marked = Fingerprint {
+            template: real.template.wrapping_add(1),
+            departures: real.departures,
+        };
+        let mut history = ExportHistory::starting_at(rev(0), &project);
+        let mut kept = nimby::fingerprints(&project);
+        kept.insert(r40, marked);
+        history.push(rev(0), kept);
+        let newest = |history: &ExportHistory| history.entries.back().expect("entry").1[&r40];
+
+        history.observe(rev(1), &project, FieldSet::LINES, Some(&project.lines));
+        assert_eq!(newest(&history), marked, "an unchanged line keeps its fingerprint");
+        history.observe(rev(2), &project, FieldSet::GRAPH, None);
+        assert_eq!(history.entries.back().expect("entry").0, rev(1), "no line changed");
+        history.observe(rev(3), &project, FieldSet::LINES, Some(&project.lines));
+        assert_eq!(newest(&history), real, "after a graph change every line is recounted");
+    }
+
     /// M1: an id an earlier op of the batch freed and another op refilled.
     #[test]
     fn a_batch_naming_a_slot_it_freed_and_refilled_fails_as_stale() {
@@ -2728,5 +2832,36 @@ pub(crate) mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn a_burst_of_commits_is_saved_once_it_ends_with_its_last_state() {
+        const BURST: i64 = 10;
+        const GAP: Duration = Duration::from_millis(20);
+        const SAVE_WAIT: Duration = Duration::from_secs(5);
+        let project = Project::new_with_name("Vestlandet".to_string());
+        let id = project.metadata.id.clone();
+        let (state, _events, temp) = state_with_library(project);
+        let saved_margin = || {
+            temp.library
+                .read(&id)
+                .expect("saved")
+                .settings
+                .station_margin
+                .num_seconds()
+        };
+        let first = saved_margin();
+        for step in 1..=BURST {
+            state
+                .commit(&window(), "Set margin", &[margin(first + step)])
+                .expect("commit");
+            std::thread::sleep(GAP);
+        }
+        assert_eq!(saved_margin(), first, "nothing is written while commits keep coming");
+        let started = Instant::now();
+        while saved_margin() != first + BURST {
+            assert!(started.elapsed() < SAVE_WAIT, "the last state was not saved");
+            std::thread::sleep(GAP);
+        }
     }
 }

@@ -1,6 +1,4 @@
-//! The NIMBY timetable export as an MCP tool: each imported line's stop
-//! template and run departures by NIMBY id, for writing back into the save.
-//! It returns JSON and writes no file.
+//! The NIMBY timetable export as an MCP tool.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -58,19 +56,12 @@ struct ExportResult {
     since_rev: Option<u64>,
     /// This page's lines by NIMBY line id.
     lines: BTreeMap<String, NimbyLineExport>,
-    /// First page only: lines with no NIMBY export, with their names and
-    /// the reason, at most 50.
     not_exportable: Vec<SkippedLine>,
     /// Lines over all pages.
     total: usize,
     next_cursor: Option<String>,
-    /// First page only: pairs of runs in a row of one shift (one train)
-    /// where the earlier run now ends after the next starts, involving a
-    /// requested line, at most 50.
     broken_shifts: Vec<ShiftBreak>,
-    /// First page only: every broken pair, listed or not.
     broken_shifts_total: usize,
-    /// First page only: every line with no NIMBY export, listed or not.
     not_exportable_total: usize,
 }
 

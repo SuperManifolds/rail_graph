@@ -46,6 +46,8 @@ impl Tracks for RailwayGraph {
             default_platform_source: None,
             default_platform_target: None,
             blocks: Vec::new(),
+            source_bearing_deg: None,
+            target_bearing_deg: None,
         })
     }
 

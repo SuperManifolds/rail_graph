@@ -33,12 +33,12 @@ pub(super) fn extract_platform_occupancies(
     for (i, (node_idx, arrival_time, departure_time)) in
         journey.station_times.iter().enumerate()
     {
-        let Some(&station_idx) = ctx.station_indices.get(node_idx) else {
+        let Some(station_idx) = ctx.index.display(*node_idx) else {
             continue;
         };
 
         // Skip junctions - they don't have platforms
-        if ctx.serializable_ctx.junctions.contains(&node_idx.index()) {
+        if ctx.index.is_junction(*node_idx) {
             continue;
         }
 
@@ -243,13 +243,16 @@ fn check_dwell_meet(
 }
 
 /// Stops of one journey at platforms shorter than its train, when both
-/// lengths are known. A stop is a station where the train waits, or where
-/// its journey starts or ends.
+/// lengths are known and the context checks platform lengths. A stop is a
+/// station where the train waits, or where its journey starts or ends.
 pub(super) fn too_short_conflicts(
     journey: &TrainJourney,
     occupancies: &[PlatformOccupancy],
     ctx: &ConflictContext,
 ) -> Vec<Conflict> {
+    if !ctx.serializable_ctx.check_platform_length {
+        return Vec::new();
+    }
     let Some(&train_length_m) = ctx.serializable_ctx.train_lengths_m.get(&journey.line_id) else {
         return Vec::new();
     };
@@ -261,9 +264,8 @@ pub(super) fn too_short_conflicts(
         .map(|(_, occ)| occ)
         .filter(|occ| occ.actual_arrival >= BASE_MIDNIGHT)
         .filter(|occ| {
-            ctx.serializable_ctx
-                .stations
-                .get(&occ.station_idx)
+            ctx.index
+                .station(occ.station_idx)
                 .and_then(|station| station.platform_length_m(occ.platform_idx))
                 .is_some_and(|platform_length_m| train_length_m > platform_length_m)
         })

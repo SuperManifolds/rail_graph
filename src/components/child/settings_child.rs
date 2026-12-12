@@ -317,6 +317,10 @@ pub fn SettingsChild() -> impl IntoView {
         set_setting(op, "Set platform conflict check");
     };
 
+    let handle_check_platform_length_change = move |check: bool| {
+        set_setting(SettingsOp::SetCheckPlatformLength { check }, "Set platform length check");
+    };
+
     let tabs = vec![
         Tab {
             id: "project".to_string(),
@@ -484,6 +488,20 @@ pub fn SettingsChild() -> impl IntoView {
                                 </label>
                                 <p class="help-text">
                                     "When enabled, trains arriving at the same platform from the same track will not generate conflicts."
+                                </p>
+                            </div>
+
+                            <div>
+                                <label class="checkbox-label">
+                                    <input
+                                        type="checkbox"
+                                        checked=move || settings.get().check_platform_length
+                                        on:change=move |ev| handle_check_platform_length_change(leptos::event_target_checked(&ev))
+                                    />
+                                    <span>"Check platform length"</span>
+                                </label>
+                                <p class="help-text">
+                                    "When enabled, stops at platforms shorter than the train generate conflicts. Meets where a train does not fit are checked either way. Off for NIMBY Rails imports."
                                 </p>
                             </div>
                         </div>

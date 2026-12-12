@@ -27,7 +27,7 @@ pub(super) fn build_segment_list_with_bounds(journey: &TrainJourney, ctx: &Confl
     let mut segment_idx = 0;
 
     for (node_idx, arrival_time, departure_time) in &journey.station_times {
-        let Some(&station_idx) = ctx.station_indices.get(node_idx) else {
+        let Some(station_idx) = ctx.index.display(*node_idx) else {
             continue;
         };
 
@@ -400,9 +400,8 @@ struct SharedBlock {
 /// The block ends a train meets on its segment's edge and track, when the
 /// edge has blocks that way.
 fn block_fractions<'a>(ctx: &'a ConflictContext, cached: &CachedSegment) -> Option<&'a [f64]> {
-    ctx.serializable_ctx
-        .edge_blocks
-        .get(&cached.edge_index)?
+    ctx.index
+        .blocks(cached.edge_index)?
         .fractions(cached.track_index, cached.segment.idx_start)
 }
 
@@ -695,22 +694,11 @@ fn are_reverse_bidirectional_edges(
     // This only applies to single-track bidirectional sections, not double-track sections
 
     // Check if both tracks are bidirectional (single-track case)
-    let edge1_bidir = ctx.serializable_ctx.track_directions
-        .get(&(edge1_index, track1_index))
-        .copied()
-        .unwrap_or(false);
-
-    let edge2_bidir = ctx.serializable_ctx.track_directions
-        .get(&(edge2_index, track2_index))
-        .copied()
-        .unwrap_or(false);
-
-    edge1_bidir && edge2_bidir
+    ctx.index.is_bidirectional(edge1_index, track1_index)
+        && ctx.index.is_bidirectional(edge2_index, track2_index)
 }
 
 /// Check if an edge has only 1 bidirectional track (single-track section)
 pub(super) fn is_single_track_bidirectional(ctx: &ConflictContext, edge_index: usize) -> bool {
-    ctx.serializable_ctx.edge_info
-        .get(&edge_index)
-        .is_some_and(|&(is_single_bi, _)| is_single_bi)
+    ctx.index.is_single_track(edge_index)
 }

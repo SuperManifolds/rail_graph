@@ -139,16 +139,8 @@ fn prepare(
         .enumerate()
         .map(|(position, node)| (node, position))
         .collect();
-    let context = SerializableConflictContext::from_graph(
-        &input.graph,
-        station_indices,
-        input.settings.station_margin,
-        input.settings.minimum_separation,
-        input.settings.ignore_same_direction_platform_conflicts,
-    )
-    .with_spacing(input.settings.minimum_headway, input.settings.junction_clearance)
-    .with_handedness(input.settings.track_handedness)
-    .with_lines(&lines);
+    let context =
+        SerializableConflictContext::for_project(&input.graph, station_indices, &input.settings, &lines);
     (journeys, context)
 }
 

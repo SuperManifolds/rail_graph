@@ -45,9 +45,8 @@ pub(super) fn problem(
         return None;
     }
     let Some(station) = ctx
-        .serializable_ctx
-        .stations
-        .get(&station_idx)
+        .index
+        .station(station_idx)
         .filter(|station| station.can_host_meet())
     else {
         return Some(MeetProblem::NoPassingPlace);
@@ -73,12 +72,8 @@ fn is_passing_junction(
     station_idx: usize,
     edges: impl IntoIterator<Item = usize>,
 ) -> bool {
-    let serializable = &ctx.serializable_ctx;
-    serializable.passing_junctions.contains(&station_idx)
-        && edges.into_iter().any(|edge| {
-            serializable
-                .edge_info
-                .get(&edge)
-                .is_some_and(|&(_, tracks)| tracks >= MIN_PASSING_TRACKS)
-        })
+    ctx.index.is_passing_junction(station_idx)
+        && edges
+            .into_iter()
+            .any(|edge| ctx.index.track_count(edge) >= MIN_PASSING_TRACKS)
 }

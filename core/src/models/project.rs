@@ -3,7 +3,11 @@ use super::{Line, LineFolder, RailwayGraph, GraphView, ViewportState};
 use chrono::Duration;
 use uuid::Uuid;
 
-pub const CURRENT_PROJECT_VERSION: u32 = 1;
+/// Version written to project files. Version 2 files hold fields that
+/// version 1 builds cannot read.
+pub const CURRENT_PROJECT_VERSION: u32 = 2;
+/// The oldest project file version this build reads.
+const OLDEST_PROJECT_VERSION: u32 = 1;
 /// Default least time between same-direction trains on one track.
 pub const DEFAULT_MINIMUM_HEADWAY_S: i64 = 120;
 /// Default least time between conflicting movements through a junction.
@@ -59,9 +63,18 @@ pub struct ProjectSettings {
     /// Least time between conflicting movements through a flat junction.
     #[serde(with = "crate::models::line::duration_serde", default = "default_junction_clearance")]
     pub junction_clearance: Duration,
+    /// Whether conflict detection reports stops at platforms shorter than
+    /// the train; meets are checked against train lengths either way. NIMBY
+    /// imports turn it off.
+    #[serde(default = "default_check_platform_length")]
+    pub check_platform_length: bool,
 }
 
 fn default_auto_layout_enabled() -> bool {
+    true
+}
+
+fn default_check_platform_length() -> bool {
     true
 }
 
@@ -97,6 +110,7 @@ impl Default for ProjectSettings {
             auto_layout_enabled: default_auto_layout_enabled(),
             minimum_headway: default_minimum_headway(),
             junction_clearance: default_junction_clearance(),
+            check_platform_length: default_check_platform_length(),
         }
     }
 }
@@ -293,8 +307,9 @@ impl Project {
 
             // Handle different versions
             match version {
-                1 => {
-                    // Version 1 - current format
+                OLDEST_PROJECT_VERSION..=CURRENT_PROJECT_VERSION => {
+                    // Versions 1 and 2 share one layout; fields missing from
+                    // version 1 files take their defaults.
                     let mut project: Self = rmp_serde::from_slice(project_bytes)
                         .map_err(|e| format!("Failed to parse project: {e}"))?;
 
@@ -306,6 +321,11 @@ impl Project {
 
                     Ok(project)
                 }
+                newer if newer > CURRENT_PROJECT_VERSION => Err(format!(
+                    "Unsupported project version: {newer}. The file was saved by a newer \
+                     Rail Graph; this build reads project versions up to \
+                     {CURRENT_PROJECT_VERSION}"
+                )),
                 _ => Err(format!("Unsupported project version: {version}")),
             }
         } else {
@@ -382,8 +402,10 @@ mod tests {
         let bytes = rmp_serde::to_vec(&older).expect("encode");
         let settings: ProjectSettings = rmp_serde::from_slice(&bytes).expect("decode");
         assert!(settings.auto_layout_enabled);
+        assert!(settings.check_platform_length);
         assert!(settings.ignore_same_direction_platform_conflicts);
         assert!(ProjectSettings::default().auto_layout_enabled);
+        assert!(ProjectSettings::default().check_platform_length);
     }
 
     /// A project saved before NIMBY ids, sidecar data and block boundaries
@@ -420,6 +442,25 @@ mod tests {
         let again = Project::from_bytes(&bytes).expect("reload");
         assert_eq!(again.lines, project.lines);
         assert_eq!(again.settings.minimum_headway, project.settings.minimum_headway);
+    }
+
+    #[test]
+    fn saves_write_version_two_and_read_versions_one_and_two_only() {
+        let bytes = Project::new_with_name("Vossebanen".to_string())
+            .serialize_to_bytes()
+            .expect("save");
+        assert_eq!(bytes[0..4], 2_u32.to_le_bytes());
+        let mut version_one = bytes.clone();
+        version_one[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        assert_eq!(
+            Project::from_bytes(&version_one).expect("version 1 loads").metadata.name,
+            "Vossebanen"
+        );
+        let mut newer = bytes;
+        newer[0..4].copy_from_slice(&3_u32.to_le_bytes());
+        let error = Project::from_bytes(&newer).expect_err("a newer version is refused");
+        assert!(error.contains("version: 3"), "{error}");
+        assert!(error.contains("up to 2"), "{error}");
     }
 
     #[test]

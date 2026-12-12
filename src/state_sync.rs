@@ -189,13 +189,16 @@ fn apply_event(event: &ProjectChangedEvent, writers: Writers, on_full_load: &Ful
             }
         })
         .collect();
-    let replaced: Option<Project> = updates.iter().find_map(|update| match update {
-        FieldUpdate::Project(project) => Some((**project).clone()),
-        _ => None,
-    });
+    let mut replaced: Option<Box<Project>> = None;
     leptos::batch(|| {
         for update in updates {
-            writers.set_field(update);
+            match update {
+                FieldUpdate::Project(project) => {
+                    writers.set_project(&project);
+                    replaced = Some(project);
+                }
+                field => writers.set_field(field),
+            }
         }
     });
     if let Some(project) = replaced {

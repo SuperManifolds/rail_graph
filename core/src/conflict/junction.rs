@@ -23,23 +23,19 @@ pub(super) struct JunctionPassage {
 
 /// A journey's passages through flat junctions, in travel order.
 pub(super) fn extract_passages(journey: &TrainJourney, ctx: &ConflictContext) -> Vec<JunctionPassage> {
-    let junctions = &ctx.serializable_ctx.junctions;
-    if junctions.is_empty() {
+    if ctx.serializable_ctx.junctions.is_empty() {
         return Vec::new();
     }
-    let grade_separated = &ctx.serializable_ctx.grade_separated_junctions;
     journey
         .station_times
         .iter()
         .enumerate()
-        .filter(|(_, (node, _, _))| {
-            junctions.contains(&node.index()) && !grade_separated.contains(&node.index())
-        })
+        .filter(|(_, (node, _, _))| ctx.index.is_flat_junction(*node))
         .filter_map(|(i, &(node, time_in, time_out))| {
             let from = journey.segments.get(i.checked_sub(1)?)?;
             let to = journey.segments.get(i)?;
             Some(JunctionPassage {
-                station_idx: *ctx.station_indices.get(&node)?,
+                station_idx: ctx.index.display(node)?,
                 time_in,
                 time_out,
                 from: (from.edge_index, from.track_index),
@@ -92,8 +88,9 @@ pub(crate) fn movements_conflict(
 /// its side: under right-hand running the outward train starts on the
 /// right, seen from the shared section, so the paths cross when it turns
 /// left of where the inward train comes from, and the other way round
-/// under left-hand running. Without positions for the junction and its
-/// neighbours they are taken to cross.
+/// under left-hand running. Sides come from the tracks' bearings at the
+/// junction, or from the positions of the junction and its neighbours;
+/// without either they are taken to cross.
 fn opposing_paths_cross(
     junction: usize,
     outward: Movement,

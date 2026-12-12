@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use super::nimby::{export, fingerprints, NimbyExport, NimbyLineExport, ShiftBreak};
+use super::nimby::{
+    export, fingerprints, fingerprints_after_line_change, NimbyExport, NimbyLineExport, ShiftBreak,
+};
 use crate::import::nimby::{parse_nimby_json, NimbyImportData};
 use crate::models::{Line, Node, Project, RailwayGraph, ScheduleMode, Stations};
 use crate::ops::{
@@ -263,6 +265,18 @@ fn since_an_earlier_state_only_lines_changed_after_it_count() {
     );
     let now = fingerprints(&project);
     assert!(changed_lines(&export(&project, None, Some(&now))).is_empty());
+}
+
+#[test]
+fn fingerprints_after_a_line_change_match_a_full_recount() {
+    let mut project = bergensbanen();
+    let old_lines = project.lines.clone();
+    let previous = fingerprints(&project);
+    let r40_id = r40(&project).id;
+    shift(&mut project, r40_id, None, SHIFT_S);
+    let after = fingerprints_after_line_change(&project, &old_lines, &previous);
+    assert_eq!(after, fingerprints(&project));
+    assert_ne!(after.get(&r40_id), previous.get(&r40_id), "the shifted line is recounted");
 }
 
 fn bergensbanen() -> Project {

@@ -394,16 +394,41 @@ pub fn line_timetable(line: &Line, graph: &RailwayGraph) -> Result<LineTimetable
     })
 }
 
+/// The fingerprint of `line`'s export, when it exports.
+fn line_fingerprint(line: &Line, graph: &RailwayGraph) -> Option<(uuid::Uuid, Fingerprint)> {
+    line_timetable(line, graph)
+        .ok()
+        .map(|timetable| (line.id, timetable.fingerprint()))
+}
+
 /// The fingerprint of every line that exports, by line id.
 #[must_use]
 pub fn fingerprints(project: &Project) -> HashMap<uuid::Uuid, Fingerprint> {
     project
         .lines
         .iter()
+        .filter_map(|line| line_fingerprint(line, &project.graph))
+        .collect()
+}
+
+/// [`fingerprints`] after a change that left the graph alone and changed
+/// lines from `old_lines`, whose fingerprints were `previous`: a line equal
+/// to its old version keeps its old fingerprint.
+#[must_use]
+pub fn fingerprints_after_line_change(
+    project: &Project,
+    old_lines: &[Line],
+    previous: &HashMap<uuid::Uuid, Fingerprint>,
+) -> HashMap<uuid::Uuid, Fingerprint> {
+    let old: HashMap<uuid::Uuid, &Line> = old_lines.iter().map(|line| (line.id, line)).collect();
+    project
+        .lines
+        .iter()
         .filter_map(|line| {
-            line_timetable(line, &project.graph)
-                .ok()
-                .map(|timetable| (line.id, timetable.fingerprint()))
+            if old.get(&line.id).is_some_and(|old_line| *old_line == line) {
+                return previous.get(&line.id).map(|fingerprint| (line.id, *fingerprint));
+            }
+            line_fingerprint(line, &project.graph)
         })
         .collect()
 }

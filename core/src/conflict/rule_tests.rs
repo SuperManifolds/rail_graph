@@ -9,6 +9,7 @@ use crate::models::{
 };
 use crate::train_journey::JourneySegment as Leg;
 use petgraph::stable_graph::{EdgeIndex, NodeIndex};
+use std::collections::HashMap;
 
 const MARGIN: chrono::Duration = chrono::Duration::seconds(30);
 const BUFFER: chrono::Duration = chrono::Duration::seconds(30);
@@ -451,7 +452,37 @@ fn a_meet_on_a_loop_platform_shorter_than_the_train_is_invalid() {
 }
 
 #[test]
-fn a_stop_at_a_platform_shorter_than_the_train_is_reported() {
+fn without_platform_length_checks_a_loop_too_short_for_a_meet_still_counts() {
+    let net = single_track(true, &[Some(300.0), Some(200.0)]);
+    let mut lines = crate::models::Line::create_from_ids(&["R40".to_string(), "R41".to_string()], 0);
+    lines[0].train_length_m = Some(SHORT_TRAIN_M);
+    lines[1].train_length_m = Some(LONG_TRAIN_M);
+    // The westbound 250 m train waits on the 200 m loop track.
+    let journeys = dwell_meet(&net, (lines[0].id, lines[1].id), 1, (at(10, 1, 0), at(10, 3, 0)));
+    let indices: HashMap<NodeIndex, usize> = net
+        .graph
+        .graph
+        .node_indices()
+        .enumerate()
+        .map(|(position, node)| (node, position))
+        .collect();
+    let mut settings = crate::models::ProjectSettings::default();
+    let counts = |settings: &crate::models::ProjectSettings| {
+        let ctx = SerializableConflictContext::for_project(&net.graph, indices.clone(), settings, &lines);
+        let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+        (
+            of_type(&conflicts, ConflictType::InvalidMeet).len(),
+            of_type(&conflicts, ConflictType::PlatformTooShort).len(),
+        )
+    };
+    assert_eq!(counts(&settings), (1, 1));
+    settings.check_platform_length = false;
+    assert_eq!(counts(&settings), (1, 0), "the meet still fails, the stop is not reported");
+}
+
+/// R40 Bergen - Voss on double track, waiting at Arna (platform 1 is
+/// 200 m) and running through Dale (200 m).
+fn stop_at_a_short_platform(line: uuid::Uuid) -> (RailwayGraph, NodeIndex, TrainJourney) {
     let mut graph = RailwayGraph::new();
     let bergen = station(&mut graph, "Bergen", false, &[Some(300.0)]);
     let arna = station(&mut graph, "Arna", false, &[Some(200.0), Some(300.0)]);
@@ -460,7 +491,6 @@ fn a_stop_at_a_platform_shorter_than_the_train_is_reported() {
     let a = graph.add_track(bergen, arna, double(), Some(8.0));
     let b = graph.add_track(arna, dale, double(), Some(30.0));
     let c = graph.add_track(dale, voss, double(), Some(40.0));
-    let line = uuid::Uuid::new_v4();
     let run = journey(
         "R40 1001",
         line,
@@ -473,6 +503,13 @@ fn a_stop_at_a_platform_shorter_than_the_train_is_reported() {
         ],
         vec![leg(a, 0, 0, 0), leg(b, 0, 0, 0), leg(c, 0, 0, 0)],
     );
+    (graph, arna, run)
+}
+
+#[test]
+fn a_stop_at_a_platform_shorter_than_the_train_is_reported() {
+    let line = uuid::Uuid::new_v4();
+    let (graph, arna, run) = stop_at_a_short_platform(line);
     let mut ctx = context(&graph);
     ctx.train_lengths_m.insert(line, LONG_TRAIN_M);
     let (conflicts, _) = detect_line_conflicts(&[run], &ctx);
@@ -484,6 +521,30 @@ fn a_stop_at_a_platform_shorter_than_the_train_is_reported() {
     assert_eq!(short[0].platform_idx, Some(0));
     assert_eq!(short[0].time, at(8, 8, 0));
     assert_eq!(short[0].journey1_id, short[0].journey2_id);
+}
+
+#[test]
+fn platform_lengths_are_checked_only_when_the_project_says_so() {
+    let mut line = crate::models::Line::create_from_ids(&["R40".to_string()], 0).remove(0);
+    line.train_length_m = Some(LONG_TRAIN_M);
+    let (graph, _, run) = stop_at_a_short_platform(line.id);
+    let indices: HashMap<NodeIndex, usize> = graph
+        .graph
+        .node_indices()
+        .enumerate()
+        .map(|(position, node)| (node, position))
+        .collect();
+    let mut settings = crate::models::ProjectSettings::default();
+    let lines = [line];
+    let short_stops = |settings: &crate::models::ProjectSettings| {
+        let ctx =
+            SerializableConflictContext::for_project(&graph, indices.clone(), settings, &lines);
+        let (conflicts, _) = detect_line_conflicts(std::slice::from_ref(&run), &ctx);
+        of_type(&conflicts, ConflictType::PlatformTooShort).len()
+    };
+    assert_eq!(short_stops(&settings), 1);
+    settings.check_platform_length = false;
+    assert_eq!(short_stops(&settings), 0);
 }
 
 /// Bergen - Arna on double track; trains on track 0, `run_s` seconds each.
@@ -848,7 +909,15 @@ fn through_junction(
 /// to the north-east and Flåm to the south-east, for an outward train from
 /// Voss to `outward_to` and an inward one 30 s later from the other branch.
 fn opposing_on_a_laid_out_fork(outward_to_myrdal: bool, handedness: TrackHandedness) -> usize {
-    let mut net = fork(false);
+    opposing_on_a_fork(fork(false), outward_to_myrdal, handedness)
+}
+
+/// [`opposing_on_a_laid_out_fork`] on `net`.
+fn opposing_on_a_fork(
+    mut net: Fork,
+    outward_to_myrdal: bool,
+    handedness: TrackHandedness,
+) -> usize {
     for (node, position) in [
         (net.trunk_station, (0.0, 0.0)),
         (net.junction, (100.0, 0.0)),
@@ -901,6 +970,37 @@ fn opposing_movements_conflict_only_where_their_paths_cross_for_the_handedness()
         opposing_on_a_laid_out_fork(false, TrackHandedness::LeftHand),
         1
     );
+}
+
+/// The fork with tracks that curve: the line to Myrdal leaves the junction
+/// heading south-east before turning north, the one to Flåm north-east
+/// before turning south. `bearing_to_flam` is `None` when the import knew
+/// no geometry for that branch.
+fn curved_fork(bearing_to_flam: Option<f64>) -> Fork {
+    let mut net = fork(false);
+    let bearings = [
+        (net.trunk, None, Some(270.0)),
+        (net.to_a, Some(120.0), None),
+        (net.to_b, bearing_to_flam, None),
+    ];
+    for (edge, source, target) in bearings {
+        let segment = net.graph.graph.edge_weight_mut(edge).expect("edge");
+        segment.source_bearing_deg = source;
+        segment.target_bearing_deg = target;
+    }
+    net
+}
+
+#[test]
+fn junction_sides_follow_the_track_direction_on_curved_branches() {
+    let right = TrackHandedness::RightHand;
+    // Seen from Voss, Myrdal lies to the left but its track leaves to the
+    // right, so an outward train to Myrdal stays clear of the inward track.
+    assert_eq!(opposing_on_a_fork(curved_fork(Some(60.0)), true, right), 0);
+    assert_eq!(opposing_on_a_fork(curved_fork(Some(60.0)), false, right), 1);
+    // Without a bearing on every branch the straight lines decide.
+    assert_eq!(opposing_on_a_fork(curved_fork(None), true, right), 1);
+    assert_eq!(opposing_on_a_fork(curved_fork(None), false, right), 0);
 }
 
 #[test]

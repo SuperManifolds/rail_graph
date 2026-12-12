@@ -581,3 +581,14 @@ fn the_junction_rule_separates_only_movements_the_checker_says_cross() {
     assert!(junction_conflicts(&left) > 0);
     assert_eq!(junction_spacings(&left), 1);
 }
+
+#[test]
+fn the_solver_checks_meets_against_train_lengths_with_platform_length_checks_off() {
+    let mut project = single_track_network().project;
+    project.settings.check_platform_length = false;
+    let mut lines = Line::create_from_ids(&["R40".to_string()], 0);
+    lines[0].train_length_m = Some(214.6);
+    let (context, _) = check::conflict_context(&project, &lines);
+    assert_eq!(context.train_lengths_m.get(&lines[0].id), Some(&214.6));
+    assert!(!context.check_platform_length);
+}

@@ -1,5 +1,6 @@
 mod geometry;
 mod group;
+mod index;
 pub(crate) mod junction;
 mod meet;
 mod platform;
@@ -11,13 +12,13 @@ pub use types::{
     BlockCuts, Conflict, ConflictType, EdgeBlocks, JunctionBranch, SerializableConflictContext,
     StationCrossing, StationInfo, DEFAULT_MAX_CONFLICTS,
 };
+use index::RunIndex;
 use junction::JunctionPassage;
 use platform::PlatformOccupancy;
 use segment::CachedSegment;
 
 use crate::train_journey::TrainJourney;
 use chrono::NaiveDateTime;
-use std::collections::HashMap;
 
 // Conflict detection constants
 #[cfg(test)]
@@ -86,7 +87,7 @@ struct JourneySegment {
 }
 
 struct ConflictContext<'a> {
-    station_indices: HashMap<petgraph::stable_graph::NodeIndex, usize>,
+    index: RunIndex<'a>,
     serializable_ctx: &'a SerializableConflictContext,
     station_margin: chrono::Duration,
     minimum_separation: chrono::Duration,
@@ -103,11 +104,7 @@ impl<'a> ConflictContext<'a> {
     /// `max_conflicts` conflicts.
     fn new(serializable_ctx: &'a SerializableConflictContext, max_conflicts: usize) -> Self {
         Self {
-            station_indices: serializable_ctx
-                .station_indices
-                .iter()
-                .map(|(&k, &v)| (petgraph::stable_graph::NodeIndex::new(k), v))
-                .collect(),
+            index: RunIndex::new(serializable_ctx),
             serializable_ctx,
             station_margin: chrono::Duration::seconds(serializable_ctx.station_margin_secs),
             minimum_separation: chrono::Duration::seconds(serializable_ctx.minimum_separation_secs),
@@ -289,7 +286,7 @@ fn detect_conflicts_sweep_line(
     let cache_start = std::time::Instant::now();
 
     // Get max station index for bitmap sizing
-    let max_station_idx = ctx.station_indices.len();
+    let max_station_idx = ctx.serializable_ctx.station_indices.len();
 
     // Build platform occupancies and station bitmaps for each journey
     let platform_data: Vec<_> = train_journeys
@@ -542,6 +539,7 @@ mod rule_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use crate::constants::BASE_DATE;
     use crate::models::{RailwayGraph, Stations, Tracks, Track, TrackDirection};
     use crate::train_journey::JourneySegment;
@@ -750,17 +748,7 @@ mod tests {
         ], None);
 
         let serializable_ctx = SerializableConflictContext::from_graph(&graph, HashMap::new(), STATION_MARGIN, PLATFORM_BUFFER, false);
-        let ctx = ConflictContext {
-            station_indices: HashMap::new(),
-            serializable_ctx: &serializable_ctx,
-            station_margin: STATION_MARGIN,
-            minimum_separation: PLATFORM_BUFFER,
-            ignore_same_direction_platform_conflicts: false,
-            minimum_headway: chrono::Duration::seconds(crate::models::DEFAULT_MINIMUM_HEADWAY_S),
-            headway_reach: headway_reach(&serializable_ctx),
-            junction_clearance: chrono::Duration::seconds(crate::models::DEFAULT_JUNCTION_CLEARANCE_S),
-            max_conflicts: DEFAULT_MAX_CONFLICTS,
-        };
+        let ctx = ConflictContext::new(&serializable_ctx, DEFAULT_MAX_CONFLICTS);
 
         assert!(segment::is_single_track_bidirectional(&ctx, edge1.index()));
         assert!(!segment::is_single_track_bidirectional(&ctx, edge2.index()));

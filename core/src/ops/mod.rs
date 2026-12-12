@@ -108,6 +108,34 @@ impl Op {
     pub fn path(&self) -> String {
         format!("{}::{}", self.group_name(), self.variant_name())
     }
+
+    /// The fields a commit of this op can change, the commit hooks'
+    /// changes included: views follow ops that add or remove nodes and
+    /// edges, and sort indices follow a switch to manual line order.
+    #[must_use]
+    pub fn fields(&self) -> FieldSet {
+        match self {
+            Self::Infra(_) => FieldSet::GRAPH | FieldSet::LINES | FieldSet::VIEWS,
+            Self::Layout(LayoutOp::SetAutoLayoutEnabled { .. }) => FieldSet::SETTINGS,
+            Self::Layout(_) => FieldSet::GRAPH,
+            Self::Line(_) | Self::Schedule(_) => FieldSet::LINES,
+            Self::Folder(_)
+            | Self::Settings(SettingsOp::SetLineSortMode { .. } | SettingsOp::StartManualSort) => {
+                FieldSet::FOLDERS | FieldSet::LINES | FieldSet::SETTINGS
+            }
+            Self::View(_) => FieldSet::VIEWS,
+            Self::Settings(_) => FieldSet::SETTINGS,
+            Self::Legend(_) => FieldSet::LEGEND,
+            Self::Project(_) | Self::Import(_) => FieldSet::all(),
+        }
+    }
+}
+
+/// The fields a commit of `ops` can change (see [`Op::fields`]): what the
+/// commit copies before it applies them.
+#[must_use]
+pub fn fields_of(ops: &[Op]) -> FieldSet {
+    ops.iter().map(Op::fields).collect()
 }
 
 /// Every op group by enum name, with its variant names, in the order of
@@ -333,6 +361,17 @@ impl ApplyCtx<'_> {
 /// Returns the op's error. `project` may be partly changed on error; the
 /// sequencer restores its before-copy.
 pub fn apply(project: &mut Project, op: &Op, ctx: &ApplyCtx) -> Result<OpOutcome, OpError> {
+    let outcome = apply_op(project, op, ctx)?;
+    debug_assert!(
+        op.fields().contains(outcome.changed),
+        "{} changed {:?}, outside its fields",
+        op.path(),
+        outcome.changed
+    );
+    Ok(outcome)
+}
+
+fn apply_op(project: &mut Project, op: &Op, ctx: &ApplyCtx) -> Result<OpOutcome, OpError> {
     match op {
         Op::Settings(op) => settings::apply(project, op),
         Op::Legend(op) => Ok(legend::apply(project, op)),
@@ -353,6 +392,22 @@ pub fn apply(project: &mut Project, op: &Op, ctx: &ApplyCtx) -> Result<OpOutcome
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_commit_copies_the_fields_its_ops_and_hooks_can_change() {
+        let drag = Op::Layout(LayoutOp::SetPositions { positions: Vec::new() });
+        assert_eq!(fields_of(&[drag]), FieldSet::GRAPH);
+        let delete = Op::Infra(InfraOp::DeleteTrack { edge: ObjectId::Edge(0, 0) });
+        assert_eq!(fields_of(&[delete]), FieldSet::GRAPH | FieldSet::LINES | FieldSet::VIEWS);
+        let legend = Op::Legend(LegendOp::SetShowConflicts { show: true });
+        assert_eq!(fields_of(std::slice::from_ref(&legend)), FieldSet::LEGEND);
+        let sort = Op::Settings(SettingsOp::StartManualSort);
+        assert_eq!(
+            fields_of(&[legend, sort]),
+            FieldSet::LEGEND | FieldSet::SETTINGS | FieldSet::LINES | FieldSet::FOLDERS
+        );
+        assert_eq!(fields_of(&[]), FieldSet::empty());
+    }
 
     #[test]
     fn op_serializes_with_group_and_op_tags() {

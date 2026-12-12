@@ -26,6 +26,13 @@ pub struct TrackSegment {
     pub default_platform_target: Option<usize>,
     /// Block boundaries (path signals) inside the edge.
     pub blocks: Vec<BlockBoundary>,
+    /// Compass bearing, in degrees clockwise from north, of the track where
+    /// it leaves the source node towards the target, when an import knows
+    /// the track geometry.
+    pub source_bearing_deg: Option<f64>,
+    /// Compass bearing of the track where it leaves the target node towards
+    /// the source.
+    pub target_bearing_deg: Option<f64>,
 }
 
 /// The fields of a [`TrackSegment`] written as a map, by name.
@@ -40,6 +47,10 @@ struct NamedTrackSegment {
     default_platform_target: Option<usize>,
     #[serde(default)]
     blocks: Vec<BlockBoundary>,
+    #[serde(default)]
+    source_bearing_deg: Option<f64>,
+    #[serde(default)]
+    target_bearing_deg: Option<f64>,
 }
 
 impl From<NamedTrackSegment> for TrackSegment {
@@ -50,6 +61,8 @@ impl From<NamedTrackSegment> for TrackSegment {
             default_platform_source: named.default_platform_source,
             default_platform_target: named.default_platform_target,
             blocks: named.blocks,
+            source_bearing_deg: named.source_bearing_deg,
+            target_bearing_deg: named.target_bearing_deg,
         }
     }
 }
@@ -121,7 +134,8 @@ impl Slot {
 
 /// Reads a [`TrackSegment`] from a map of named fields, or from the
 /// positional array project files hold: `[tracks, distance,
-/// default_platform_source, default_platform_target, blocks]`.
+/// default_platform_source, default_platform_target, blocks,
+/// source_bearing_deg, target_bearing_deg]`.
 ///
 /// Files written before every field was always written left out the
 /// optional fields that were unset, so later values moved forward: the
@@ -160,6 +174,8 @@ impl<'de> serde::de::Visitor<'de> for TrackSegmentVisitor {
             }
         }
         let blocks: Vec<BlockBoundary> = seq.next_element()?.unwrap_or_default();
+        let source_bearing_deg = seq.next_element::<Option<f64>>()?.flatten();
+        let target_bearing_deg = seq.next_element::<Option<f64>>()?.flatten();
         let mut slots = slots.into_iter();
         let distance = match slots.next() {
             Some(Slot::Integer(platform)) => {
@@ -173,6 +189,8 @@ impl<'de> serde::de::Visitor<'de> for TrackSegmentVisitor {
                         .transpose()?
                         .flatten(),
                     blocks,
+                    source_bearing_deg,
+                    target_bearing_deg,
                 });
             }
             Some(slot) => slot.distance()?,
@@ -184,6 +202,8 @@ impl<'de> serde::de::Visitor<'de> for TrackSegmentVisitor {
             default_platform_source: slots.next().map(Slot::platform).transpose()?.flatten(),
             default_platform_target: slots.next().map(Slot::platform).transpose()?.flatten(),
             blocks,
+            source_bearing_deg,
+            target_bearing_deg,
         })
     }
 }
@@ -196,6 +216,8 @@ impl<'de> Deserialize<'de> for TrackSegment {
             "default_platform_source",
             "default_platform_target",
             "blocks",
+            "source_bearing_deg",
+            "target_bearing_deg",
         ];
         deserializer.deserialize_struct("TrackSegment", FIELDS, TrackSegmentVisitor)
     }
@@ -232,6 +254,8 @@ impl TrackSegment {
             default_platform_source: None,
             default_platform_target: None,
             blocks: Vec::new(),
+            source_bearing_deg: None,
+            target_bearing_deg: None,
         }
     }
 
@@ -246,6 +270,8 @@ impl TrackSegment {
             default_platform_source: None,
             default_platform_target: None,
             blocks: Vec::new(),
+            source_bearing_deg: None,
+            target_bearing_deg: None,
         }
     }
 
@@ -371,6 +397,7 @@ mod tests {
     fn track_segments_round_trip_as_arrays_and_maps() {
         let segment = TrackSegment {
             default_platform_target: Some(1),
+            target_bearing_deg: Some(272.5),
             blocks: vec![BlockBoundary {
                 at_km: 3.1,
                 track: 1,
@@ -404,6 +431,8 @@ mod tests {
             default_platform_source: None,
             default_platform_target: None,
             blocks: Vec::new(),
+            source_bearing_deg: None,
+            target_bearing_deg: None,
         };
         assert_eq!(segment.tracks.len(), 1);
         assert_eq!(segment.distance, Some(100.5));

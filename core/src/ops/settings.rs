@@ -1,4 +1,4 @@
-//! Project settings ops (inventory P2-P6, P21, P22, S11, S15). Automatic layout is
+//! Project settings ops (inventory P2-P6, P21, P22, P24, S11, S15). Automatic layout is
 //! `LayoutOp::SetAutoLayoutEnabled`.
 
 use chrono::Duration;
@@ -49,6 +49,10 @@ pub enum SettingsOp {
     SetJunctionClearance {
         seconds: i64,
     },
+    /// Report stops at platforms shorter than the train.
+    SetCheckPlatformLength {
+        check: bool,
+    },
 }
 
 impl SettingsOp {
@@ -65,6 +69,7 @@ impl SettingsOp {
         "StartManualSort",
         "SetMinimumHeadway",
         "SetJunctionClearance",
+        "SetCheckPlatformLength",
     ];
 
     /// The variant name, as in the `op` tag.
@@ -80,6 +85,7 @@ impl SettingsOp {
             Self::StartManualSort => "StartManualSort",
             Self::SetMinimumHeadway { .. } => "SetMinimumHeadway",
             Self::SetJunctionClearance { .. } => "SetJunctionClearance",
+            Self::SetCheckPlatformLength { .. } => "SetCheckPlatformLength",
         }
     }
 }
@@ -106,6 +112,7 @@ fn field_name(op: &SettingsOp) -> &'static str {
         }
         SettingsOp::SetMinimumHeadway { .. } => "minimum_headway",
         SettingsOp::SetJunctionClearance { .. } => "junction_clearance",
+        SettingsOp::SetCheckPlatformLength { .. } => "check_platform_length",
     }
 }
 
@@ -152,6 +159,7 @@ pub(super) fn apply(project: &mut Project, op: &SettingsOp) -> Result<OpOutcome,
         SettingsOp::SetJunctionClearance { seconds } => {
             settings.junction_clearance = non_negative_duration(*seconds, "junction clearance")?;
         }
+        SettingsOp::SetCheckPlatformLength { check } => settings.check_platform_length = *check,
     }
     Ok(OpOutcome {
         coalesce_key: Some(format!("{COALESCE_KEY_PREFIX}{}", field_name(op))),
@@ -214,6 +222,17 @@ mod tests {
         assert_eq!(project.settings.junction_clearance, Duration::seconds(45));
         assert!(apply(&mut project, &SettingsOp::SetJunctionClearance { seconds: -5 }).is_err());
         assert!(apply(&mut project, &SettingsOp::SetMinimumHeadway { seconds: -5 }).is_err());
+    }
+
+    #[test]
+    fn platform_length_checks_are_on_for_new_projects_and_can_be_turned_off() {
+        let mut project = Project::empty();
+        assert!(project.settings.check_platform_length);
+        let outcome = apply(&mut project, &SettingsOp::SetCheckPlatformLength { check: false })
+            .expect("apply");
+        assert!(!project.settings.check_platform_length);
+        assert!(outcome.undoable);
+        assert_eq!(outcome.coalesce_key.as_deref(), Some("settings:check_platform_length"));
     }
 
     #[test]

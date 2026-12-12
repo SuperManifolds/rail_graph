@@ -619,8 +619,9 @@ fn add_track(
 
 /// Split `edge` into two edges through `node`, the first from the old source
 /// to `node` with fraction `at` of the distance and the second from `node` to
-/// the old target with the rest. Junctions get rules allowing through
-/// traffic, and every line that used `edge` runs over both new edges.
+/// the old target with the rest; each keeps the track bearing at its old
+/// end. Junctions get rules allowing through traffic, and every line that
+/// used `edge` runs over both new edges.
 pub(crate) fn split_edge_with_node(
     project: &mut Project,
     edge: EdgeIndex,
@@ -637,6 +638,7 @@ pub(crate) fn split_edge_with_node(
     };
     let tracks = segment.tracks.clone();
     let distance = segment.distance;
+    let bearings = (segment.source_bearing_deg, segment.target_bearing_deg);
     let split_km = distance.map(|km| km * at);
     let (blocks_before, mut blocks_after): (Vec<BlockBoundary>, Vec<BlockBoundary>) = segment
         .blocks
@@ -660,6 +662,12 @@ pub(crate) fn split_edge_with_node(
         if let Some(segment) = graph.graph.edge_weight_mut(half) {
             segment.blocks = blocks;
         }
+    }
+    if let Some(segment) = graph.graph.edge_weight_mut(first) {
+        segment.source_bearing_deg = bearings.0;
+    }
+    if let Some(segment) = graph.graph.edge_weight_mut(second) {
+        segment.target_bearing_deg = bearings.1;
     }
 
     if allow_through_traffic {
@@ -1418,6 +1426,34 @@ mod tests {
             ),
             Err(OpError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn insert_junction_keeps_the_track_bearings_at_the_old_ends() {
+        let mut project = fixture();
+        let arna_voss = edge_between(&project, "Arna", "Voss");
+        let (arna, voss) = project.graph.graph.edge_endpoints(arna_voss).expect("ends");
+        let segment = &mut project.graph.graph[arna_voss];
+        segment.source_bearing_deg = Some(80.0);
+        segment.target_bearing_deg = Some(290.0);
+        let outcome = run!(
+            &mut project,
+            &InfraOp::InsertJunctionOnEdge {
+                edge: edge_id(&project, "Arna", "Voss"),
+                at: 0.5,
+                connect_to: None,
+            },
+        )
+        .expect("insert");
+        let ObjectId::Node(index, _) = outcome.created[0] else {
+            panic!("junction id");
+        };
+        let junction = NodeIndex::new(index as usize);
+        let graph = &project.graph.graph;
+        let near = &graph[graph.find_edge(arna, junction).expect("first half")];
+        let far = &graph[graph.find_edge(junction, voss).expect("second half")];
+        assert_eq!((near.source_bearing_deg, near.target_bearing_deg), (Some(80.0), None));
+        assert_eq!((far.source_bearing_deg, far.target_bearing_deg), (None, Some(290.0)));
     }
 
     #[test]

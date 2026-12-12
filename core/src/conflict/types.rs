@@ -1,8 +1,8 @@
 //! Core types for conflict detection.
 
 use crate::models::{
-    BlockDirection, Junctions, Line, Node, RailwayGraph, Stations, TrackDirection, TrackHandedness,
-    TrackSegment, DEFAULT_JUNCTION_CLEARANCE_S, DEFAULT_MINIMUM_HEADWAY_S,
+    BlockDirection, Junctions, Line, Node, ProjectSettings, RailwayGraph, Stations, TrackDirection,
+    TrackHandedness, TrackSegment, DEFAULT_JUNCTION_CLEARANCE_S, DEFAULT_MINIMUM_HEADWAY_S,
 };
 use crate::train_journey::TrainJourney;
 use chrono::NaiveDateTime;
@@ -331,14 +331,24 @@ pub struct SerializableConflictContext {
     #[serde(default)]
     pub passing_junctions: HashSet<usize>,
     /// For each junction by display index, the direction of each of its
-    /// edges as a unit vector from the junction towards the node at the
-    /// edge's other end, in canvas coordinates (y grows downward). Only
-    /// junctions and neighbours with positions are listed.
+    /// edges as a unit vector from the junction, in canvas coordinates (y
+    /// grows downward, north is up): the direction the track leaves the
+    /// junction in when every edge there has a bearing, else towards the
+    /// node at the edge's other end, listing only junctions and neighbours
+    /// with positions.
     #[serde(default)]
     pub junction_branches: HashMap<usize, Vec<JunctionBranch>>,
     /// The side trains keep to on double track.
     #[serde(default)]
     pub handedness: TrackHandedness,
+    /// Whether stops at platforms shorter than the train are reported.
+    /// Meets are checked against train lengths either way.
+    #[serde(default = "default_check_platform_length")]
+    pub check_platform_length: bool,
+}
+
+fn default_check_platform_length() -> bool {
+    true
 }
 
 impl SerializableConflictContext {
@@ -419,7 +429,31 @@ impl SerializableConflictContext {
             passing_junctions,
             junction_branches,
             handedness: TrackHandedness::default(),
+            check_platform_length: default_check_platform_length(),
         }
+    }
+
+    /// The context a project's `lines` are checked in: its conflict
+    /// settings and the lines' train lengths.
+    #[must_use]
+    pub fn for_project(
+        graph: &RailwayGraph,
+        station_indices: HashMap<NodeIndex, usize>,
+        settings: &ProjectSettings,
+        lines: &[Line],
+    ) -> Self {
+        let mut context = Self::from_graph(
+            graph,
+            station_indices,
+            settings.station_margin,
+            settings.minimum_separation,
+            settings.ignore_same_direction_platform_conflicts,
+        )
+        .with_spacing(settings.minimum_headway, settings.junction_clearance)
+        .with_handedness(settings.track_handedness)
+        .with_lines(lines);
+        context.check_platform_length = settings.check_platform_length;
+        context
     }
 
     /// Trains keep to this side on double track.
@@ -520,7 +554,10 @@ fn passing_junctions(
         .collect()
 }
 
-/// The direction of each edge at each positioned junction, by display index.
+/// The direction of each edge at each junction, by display index: from
+/// the tracks' bearings at the junction when every edge there has one, else
+/// from the straight lines to the neighbours when the junction has a
+/// position.
 fn junction_branches(
     graph: &RailwayGraph,
     station_indices: &HashMap<NodeIndex, usize>,
@@ -529,16 +566,51 @@ fn junction_branches(
         .iter()
         .filter(|(node, _)| graph.is_junction(**node))
         .filter_map(|(&node, &position)| {
-            let at = graph.get_station_position(node)?;
-            let branches = incident_edges(graph, node)
-                .filter_map(|(edge, other)| {
-                    let to = graph.get_station_position(other)?;
-                    let (dx, dy) = (to.0 - at.0, to.1 - at.1);
-                    let length = dx.hypot(dy);
-                    (length > 0.0).then(|| (edge, (dx / length, dy / length)))
-                })
-                .collect();
+            let branches = track_branches(graph, node).or_else(|| straight_branches(graph, node))?;
             Some((position, branches))
         })
         .collect()
+}
+
+/// A compass bearing as a unit vector in canvas coordinates, where north is
+/// up (y grows downward).
+fn bearing_direction(bearing_deg: f64) -> (f64, f64) {
+    let radians = bearing_deg.to_radians();
+    (radians.sin(), -radians.cos())
+}
+
+/// The edges at `node` in the direction their tracks leave it, when every
+/// edge there has a bearing at `node`.
+fn track_branches(graph: &RailwayGraph, node: NodeIndex) -> Option<Vec<JunctionBranch>> {
+    let branches = incident_edges(graph, node)
+        .map(|(edge, _)| {
+            let edge_index = petgraph::stable_graph::EdgeIndex::new(edge);
+            let (source, _) = graph.graph.edge_endpoints(edge_index)?;
+            let segment = graph.graph.edge_weight(edge_index)?;
+            let bearing = if source == node {
+                segment.source_bearing_deg
+            } else {
+                segment.target_bearing_deg
+            };
+            bearing
+                .filter(|bearing| bearing.is_finite())
+                .map(|bearing| (edge, bearing_direction(bearing)))
+        })
+        .collect::<Option<Vec<JunctionBranch>>>()?;
+    (!branches.is_empty()).then_some(branches)
+}
+
+/// The edges at `node` in the direction of the straight lines to their
+/// other ends, for the neighbours with a position, when `node` has one.
+fn straight_branches(graph: &RailwayGraph, node: NodeIndex) -> Option<Vec<JunctionBranch>> {
+    let at = graph.get_station_position(node)?;
+    let branches = incident_edges(graph, node)
+        .filter_map(|(edge, other)| {
+            let to = graph.get_station_position(other)?;
+            let (dx, dy) = (to.0 - at.0, to.1 - at.1);
+            let length = dx.hypot(dy);
+            (length > 0.0).then(|| (edge, (dx / length, dy / length)))
+        })
+        .collect();
+    Some(branches)
 }

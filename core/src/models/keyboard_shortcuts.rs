@@ -714,15 +714,25 @@ impl KeyboardShortcuts {
     }
 
     /// Merge in any new shortcuts from defaults that aren't in the current settings
-    /// This is used for migrating settings when new shortcuts are added to the codebase
+    /// This is used for migrating settings when new shortcuts are added to the codebase.
+    /// A saved binding on the new-window key (Create View's old default),
+    /// which that key always overrides, goes back to its default.
     pub fn merge_with_defaults(&mut self, is_mac: bool) {
         let defaults = Self::default_shortcuts_for_platform(is_mac);
         let mut needs_rebuild = false;
 
         for (id, default_shortcut) in defaults.shortcuts {
-            if let std::collections::hash_map::Entry::Vacant(e) = self.shortcuts.entry(id) {
-                e.insert(default_shortcut);
-                needs_rebuild = true;
+            match self.shortcuts.entry(id) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(default_shortcut);
+                    needs_rebuild = true;
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if e.get().as_ref().is_some_and(is_new_window_shortcut) {
+                        e.insert(default_shortcut);
+                        needs_rebuild = true;
+                    }
+                }
             }
         }
 
@@ -830,16 +840,27 @@ mod tests {
     }
 
     #[test]
-    fn merging_defaults_keeps_a_saved_create_view_binding() {
-        let mut saved = KeyboardShortcuts::default_shortcuts_for_platform(true);
-        saved.set("create_view", Some(KeyboardShortcut::meta_shift("KeyN")));
-        saved.shortcuts.remove("redo");
-        saved.merge_with_defaults(true);
-        assert_eq!(
-            saved.get("create_view"),
-            Some(&KeyboardShortcut::meta_shift("KeyN"))
-        );
-        assert!(saved.get("redo").is_some(), "missing ids get their default");
+    fn merging_defaults_moves_create_view_off_the_new_window_key() {
+        for (is_mac, old_key) in [
+            (true, KeyboardShortcut::meta_shift("KeyN")),
+            (false, KeyboardShortcut::ctrl_shift("KeyN")),
+        ] {
+            let mut saved = KeyboardShortcuts::default_shortcuts_for_platform(is_mac);
+            saved.set("create_view", Some(old_key));
+            saved.set("zoom_in", Some(KeyboardShortcut::key_only("KeyQ")));
+            saved.set("add_junction", None);
+            saved.shortcuts.remove("redo");
+            saved.merge_with_defaults(is_mac);
+            let defaults = KeyboardShortcuts::default_shortcuts_for_platform(is_mac);
+            assert_eq!(saved.get("create_view"), defaults.get("create_view"));
+            assert_eq!(
+                saved.find_action("KeyV", !is_mac, true, false, is_mac, ShortcutScope::Global),
+                Some("create_view")
+            );
+            assert_eq!(saved.get("zoom_in"), Some(&KeyboardShortcut::key_only("KeyQ")));
+            assert_eq!(saved.get("add_junction"), None, "an unbound shortcut stays unbound");
+            assert!(saved.get("redo").is_some(), "missing ids get their default");
+        }
     }
 
     #[test]

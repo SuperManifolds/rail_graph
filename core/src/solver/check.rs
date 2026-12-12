@@ -26,17 +26,12 @@ pub(super) fn conflict_context(
         .enumerate()
         .map(|(position, node)| (node, position))
         .collect();
-    let settings = &project.settings;
-    let context = SerializableConflictContext::from_graph(
+    let context = SerializableConflictContext::for_project(
         &project.graph,
         station_indices.clone(),
-        settings.station_margin,
-        settings.minimum_separation,
-        settings.ignore_same_direction_platform_conflicts,
-    )
-    .with_spacing(settings.minimum_headway, settings.junction_clearance)
-    .with_handedness(settings.track_handedness)
-    .with_lines(lines);
+        &project.settings,
+        lines,
+    );
     (context, station_indices)
 }
 

@@ -206,7 +206,8 @@ fn import_nimby(
         import_nimby_lines(&data, &config, &mut project.graph, existing, None)
             .map_err(OpError::InvalidArgument)?;
         layout_from_coordinates(project, &data);
-        changed |= FieldSet::GRAPH;
+        project.settings.check_platform_length = false;
+        changed |= FieldSet::GRAPH | FieldSet::SETTINGS;
     }
     if let Some(sidecar) = sidecar {
         nimby_sidecar::check_clock(sidecar, data.clock_epoch_s, &mut report);
@@ -391,6 +392,35 @@ mod tests {
             .graph
             .node_indices()
             .all(|node| project.graph.get_station_position(node).is_some()));
+    }
+
+    #[test]
+    fn a_nimby_infrastructure_import_turns_platform_length_checks_off() {
+        let files = files("vestbanen.json", NIMBY_FIXTURE);
+        let import = |project: &mut Project, options: NimbyImportOptions| {
+            let op = ImportOp::ImportNimby {
+                path: "vestbanen.json".to_string(),
+                options,
+                sidecar_path: None,
+            };
+            run(project, &op, &files).expect("import").changed
+        };
+        let mut project = Project::empty();
+        let infrastructure_only = NimbyImportOptions {
+            schedules: false,
+            ..NimbyImportOptions::default()
+        };
+        let changed = import(&mut project, infrastructure_only);
+        assert!(!project.settings.check_platform_length);
+        assert!(changed.contains(FieldSet::SETTINGS), "the undo entry restores it");
+        project.settings.check_platform_length = true;
+        let schedules_only = NimbyImportOptions {
+            infrastructure: false,
+            ..NimbyImportOptions::default()
+        };
+        let changed = import(&mut project, schedules_only);
+        assert!(project.settings.check_platform_length, "a schedules import leaves it alone");
+        assert!(!changed.contains(FieldSet::SETTINGS));
     }
 
     #[test]

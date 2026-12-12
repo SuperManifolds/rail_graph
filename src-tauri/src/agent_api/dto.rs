@@ -481,6 +481,8 @@ pub struct SettingsDto {
     pub junction_clearance_s: i64,
     /// Whether new nodes without a position are laid out automatically.
     pub auto_layout_enabled: bool,
+    /// Whether stops at platforms shorter than the train are reported.
+    pub check_platform_length: bool,
 }
 
 impl SettingsDto {
@@ -496,6 +498,7 @@ impl SettingsDto {
             minimum_headway_s: duration_s(settings.minimum_headway),
             junction_clearance_s: duration_s(settings.junction_clearance),
             auto_layout_enabled: settings.auto_layout_enabled,
+            check_platform_length: settings.check_platform_length,
         }
     }
 }
@@ -612,10 +615,8 @@ pub struct ConflictDto {
     pub timing_uncertain: bool,
     pub line1: String,
     pub line2: String,
-    /// `forward` or `return`.
     pub direction1: &'static str,
     pub direction2: &'static str,
-    /// Seconds the two trains' occupations overlap; 0 for a conflict of one train.
     pub overlap_s: i64,
 }
 
@@ -651,8 +652,6 @@ pub struct ConflictGroupDto {
     pub conflict: ConflictDto,
     pub count: usize,
     pub first_time: String,
-    /// Seconds between occurrences that at least half of the gaps share,
-    /// or null when the group is irregular or has one conflict.
     pub period: Option<i64>,
 }
 
@@ -747,22 +746,14 @@ pub struct Page<T> {
 
 #[derive(Debug, Serialize)]
 pub struct ConflictPage<T> {
-    /// Matching conflicts (groups when grouped) over the whole requested
-    /// period, listed or not.
     pub total: usize,
-    /// True when the list stops at the cap, before `total`.
     pub truncated: bool,
-    /// Matching conflicts (groups when grouped) by type, listed or not.
     pub counts_by_type: std::collections::BTreeMap<&'static str, usize>,
-    /// Every matching conflict; grouped pages only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conflicts: Option<usize>,
     pub items: Vec<T>,
     pub next_cursor: Option<String>,
-    /// The rev the conflicts were detected at.
     pub rev: u64,
-    /// Conflicts (groups when grouped) in the paged list across all pages:
-    /// `total` up to the cap.
     pub listed: usize,
 }
 
