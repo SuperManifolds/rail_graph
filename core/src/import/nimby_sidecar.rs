@@ -11,12 +11,12 @@ use petgraph::Direction;
 use serde::Deserialize;
 
 use super::nimby::{
-    normalize_platform_name, DISTANCE_TOLERANCE_PERCENT, METERS_PER_KM,
-    PASSING_LOOP_WAYPOINT_TOLERANCE,
+    leg_segments, normalize_platform_name, segment_destinations, Leg, DISTANCE_TOLERANCE_PERCENT,
+    METERS_PER_KM, PASSING_LOOP_WAYPOINT_TOLERANCE,
 };
 use crate::models::{
     BlockBoundary, BlockDirection, Junction, Junctions, Line, Node, Platform, Project,
-    RailwayGraph, StationNode, Track, TrackDirection, Tracks,
+    RailwayGraph, RouteSegment, StationNode, Track, TrackDirection, Tracks,
 };
 use crate::ops::split_edge_with_node;
 
@@ -180,6 +180,9 @@ pub struct SidecarReport {
     pub edges_retracked: usize,
     pub platforms_matched: usize,
     pub lines_matched: usize,
+    /// Direct edges from a section end to a branch station removed once
+    /// their lines run through the junction.
+    pub direct_edges_removed: usize,
 }
 
 impl SidecarReport {
@@ -187,12 +190,13 @@ impl SidecarReport {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "sections={} loops_replaced={} loops_inserted={} junctions_inserted={} branches={} blocks={} edges_retracked={} platforms={} lines={} warnings={}",
+            "sections={} loops_replaced={} loops_inserted={} junctions_inserted={} branches={} direct_edges_removed={} blocks={} edges_retracked={} platforms={} lines={} warnings={}",
             self.sections_applied,
             self.loops_replaced,
             self.loops_inserted,
             self.junctions_inserted,
             self.branches_connected,
+            self.direct_edges_removed,
             self.blocks,
             self.edges_retracked,
             self.platforms_matched,
@@ -803,7 +807,7 @@ fn insert_junctions(
             continue;
         };
         if let Some(junction) = junction {
-            connect_branch(project, node, at, chain.total, junction, context, report);
+            connect_branch(project, node, at, chain, junction, context, report);
         }
     }
 }
@@ -833,12 +837,14 @@ fn split_with_junction(
 }
 
 /// Mark the junction's grade separation and join it to the branch station
-/// when the importer built that station.
+/// when the importer built that station. When the importer built a direct
+/// edge from a section end to the branch station, its lines run through the
+/// junction instead.
 fn connect_branch(
     project: &mut Project,
     node: NodeIndex,
     at: f64,
-    total: f64,
+    chain: &SectionChain,
     junction: &SidecarJunction,
     context: &SectionContext,
     report: &mut SidecarReport,
@@ -866,27 +872,153 @@ fn connect_branch(
     if branch == from || branch == to || joined {
         return;
     }
-    let distance = branch_distance(graph, from, branch, at)
-        .or_else(|| branch_distance(graph, to, branch, total - at));
+    let direct = direct_branch(graph, from, branch, at)
+        .map(|direct| (direct, true))
+        .or_else(|| direct_branch(graph, to, branch, chain.total - at).map(|d| (d, false)));
     let tracks = super::shared::create_tracks_with_count(1, project.settings.track_handedness);
-    project.graph.add_track(node, branch, tracks, distance);
+    let length = direct.as_ref().map(|(direct, _)| direct.length);
+    let branch_edge = project.graph.add_track(node, branch, tracks, length);
     report.branches_connected += 1;
+    if let Some((direct, from_start)) = direct {
+        let Some(mut path) = chain_path(&project.graph, chain, direct.end, from_start, node) else {
+            return;
+        };
+        path.push(branch_edge);
+        reroute_direct_branch(project, &path, &direct, report);
+    }
 }
 
-/// The branch length from a junction `along` km out of `end`, when the
-/// importer built a direct edge from `end` to the branch station.
-fn branch_distance(
+/// A direct edge the importer built from a section end to a branch station.
+struct DirectBranch {
+    edge: EdgeIndex,
+    end: NodeIndex,
+    branch: NodeIndex,
+    /// The branch length from a junction on the section.
+    length: f64,
+}
+
+/// The direct edge from `end` to the branch station, when the importer built
+/// one longer than `along`, the junction's distance from `end`.
+fn direct_branch(
     graph: &RailwayGraph,
     end: NodeIndex,
     branch: NodeIndex,
     along: f64,
-) -> Option<f64> {
+) -> Option<DirectBranch> {
     let edge = graph
         .graph
         .find_edge(end, branch)
         .or_else(|| graph.graph.find_edge(branch, end))?;
     let direct = graph.graph.edge_weight(edge)?.distance?;
-    Some(direct - along).filter(|km| *km > 0.0)
+    let length = Some(direct - along).filter(|km| *km > 0.0)?;
+    Some(DirectBranch {
+        edge,
+        end,
+        branch,
+        length,
+    })
+}
+
+/// The chain's edges from section end `end` to `node`, in order from `end`:
+/// the chain's own order from its start, else reversed.
+fn chain_path(
+    graph: &RailwayGraph,
+    chain: &SectionChain,
+    end: NodeIndex,
+    from_start: bool,
+    node: NodeIndex,
+) -> Option<Vec<EdgeIndex>> {
+    let mut edges: Vec<EdgeIndex> = chain.edges.iter().map(|edge| edge.edge).collect();
+    if !from_start {
+        edges.reverse();
+    }
+    let mut at = end;
+    let mut path = Vec::new();
+    for edge in edges {
+        if at == node {
+            return Some(path);
+        }
+        let (source, target) = graph.graph.edge_endpoints(edge)?;
+        at = if source == at { target } else { source };
+        path.push(edge);
+    }
+    (at == node).then_some(path)
+}
+
+/// Run every line on the direct edge over `path` instead: along the chain
+/// from the section end to the junction, then the branch edge. Each leg
+/// keeps its run time, spread over the new edges by distance, its wait and
+/// its stop. The direct edge goes when no line uses it any more.
+fn reroute_direct_branch(
+    project: &mut Project,
+    path: &[EdgeIndex],
+    direct: &DirectBranch,
+    report: &mut SidecarReport,
+) {
+    let graph = &project.graph;
+    for line in &mut project.lines {
+        reroute_route(&mut line.forward_route, graph, direct, path, false);
+        reroute_route(&mut line.return_route, graph, direct, path, true);
+    }
+    if project
+        .lines
+        .iter()
+        .any(|line| line.uses_edge(direct.edge.index()))
+    {
+        return;
+    }
+    project.graph.graph.remove_edge(direct.edge);
+    report.direct_edges_removed += 1;
+}
+
+/// Replace each use of the direct edge in `route` by `path` (section end to
+/// branch station) in travel order. The neighbouring segments tell the
+/// order; a route of one segment runs the edge source to target, or the
+/// other way when `against_by_default`.
+fn reroute_route(
+    route: &mut Vec<RouteSegment>,
+    graph: &RailwayGraph,
+    direct: &DirectBranch,
+    path: &[EdgeIndex],
+    against_by_default: bool,
+) {
+    let direct_index = direct.edge.index();
+    if !route
+        .iter()
+        .any(|segment| segment.edge_index == direct_index)
+    {
+        return;
+    }
+    let arrives_at = segment_destinations(route, graph);
+    let single = route.len() == 1;
+    let mut rerouted = Vec::with_capacity(route.len() + path.len());
+    for (segment, destination) in route.iter().zip(arrives_at) {
+        if segment.edge_index != direct_index {
+            rerouted.push(segment.clone());
+            continue;
+        }
+        let toward_branch = if single {
+            let (source, target) = graph.graph.edge_endpoints(direct.edge).unwrap_or_default();
+            (if against_by_default { target } else { source }) == direct.end
+        } else {
+            destination != Some(direct.end)
+        };
+        let (from, edges) = if toward_branch {
+            (direct.end, path.to_vec())
+        } else {
+            (direct.branch, path.iter().rev().copied().collect())
+        };
+        let leg = Leg {
+            from,
+            origin_platform: segment.origin_platform,
+            destination_platform: segment.destination_platform,
+            travel: segment.duration,
+            wait: segment.wait_time,
+            stop: segment.external_stop_idx,
+        };
+        rerouted.extend(leg_segments(graph, &edges, &leg));
+    }
+    *route = rerouted;
 }
 
 fn track_direction(direction: SidecarTrackDirection, along: bool) -> TrackDirection {
@@ -1343,6 +1475,193 @@ mod tests {
                 section(dale, voss, vec![(dale_fork, true), (fork_voss, true)]),
             ],
             "Bergen - Dale passes the stopping station Arna, so it is no section"
+        );
+    }
+
+    /// Oxnered -> Mellerud with a junction 30 km out to Halden.
+    const HALDEN_JUNCTION_SIDECAR: &str = r#"{
+        "schema": "nimby-railgraph-sidecar",
+        "version": 1,
+        "sections": [
+            {"from": "0x21", "to": "0x22", "length_km": 40.0,
+             "junctions": [{"km": 30.0, "to_station": "0x20", "flat": false}]}
+        ]
+    }"#;
+
+    /// Sarpsborg - Halden - Oxnered, with Halden - Oxnered a direct
+    /// 120 km track, and Oxnered - Mellerud. A line runs Sarpsborg -
+    /// Halden - Oxnered and back.
+    fn halden() -> (Project, [NodeIndex; 4]) {
+        let mut project = Project::empty();
+        let sarpsborg = add_station(&mut project, "Sarpsborg", "0x23", 0.0);
+        let halden = add_station(&mut project, "Halden", "0x20", 100.0);
+        let oxnered = add_station(&mut project, "Oxnered", "0x21", 600.0);
+        let mellerud = add_station(&mut project, "Mellerud", "0x22", 800.0);
+        let single = || create_tracks_with_count(1, TrackHandedness::RightHand);
+        let sarpsborg_halden = project
+            .graph
+            .add_track(sarpsborg, halden, single(), Some(20.0));
+        let halden_oxnered = project
+            .graph
+            .add_track(halden, oxnered, single(), Some(120.0));
+        project
+            .graph
+            .add_track(oxnered, mellerud, single(), Some(40.0));
+        let mut line = Line::create_from_ids(&["F2".to_string()], 0).remove(0);
+        let timed = |edge: EdgeIndex, minutes: i64, wait_s: i64, stop: usize| RouteSegment {
+            duration: Some(Duration::minutes(minutes)),
+            ..segment(edge, wait_s, Some(stop))
+        };
+        line.forward_route = vec![
+            timed(sarpsborg_halden, 20, 60, 1),
+            timed(halden_oxnered, 60, 120, 2),
+        ];
+        line.return_route = vec![
+            timed(halden_oxnered, 60, 60, 4),
+            timed(sarpsborg_halden, 20, 0, 5),
+        ];
+        project.lines.push(line);
+        (project, [sarpsborg, halden, oxnered, mellerud])
+    }
+
+    /// Each station a reference journey stops at, with its times.
+    fn station_times(
+        project: &Project,
+    ) -> Vec<Vec<(NodeIndex, chrono::NaiveDateTime, chrono::NaiveDateTime)>> {
+        crate::train_journey::TrainJourney::reference_journeys(&project.lines[0], &project.graph)
+            .into_iter()
+            .flatten()
+            .map(|journey| {
+                journey
+                    .station_times
+                    .into_iter()
+                    .filter(|&(node, _, _)| !project.graph.graph[node].is_junction())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lines_on_a_direct_branch_edge_run_through_the_junction() {
+        let (mut project, [sarpsborg, halden, oxnered, _]) = halden();
+        let before = station_times(&project);
+        let sidecar = parse_sidecar(HALDEN_JUNCTION_SIDECAR).expect("parse");
+        let mut report = SidecarReport::default();
+        apply_sections(&mut project, &sidecar, &mut report);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(
+            (report.branches_connected, report.direct_edges_removed),
+            (1, 1)
+        );
+
+        let graph = &project.graph;
+        assert!(
+            graph.graph.find_edge(halden, oxnered).is_none()
+                && graph.graph.find_edge(oxnered, halden).is_none(),
+            "the direct edge goes once no line uses it"
+        );
+        let junction = graph
+            .graph
+            .node_indices()
+            .find(|&n| graph.graph[n].is_junction())
+            .expect("junction");
+        assert_eq!(
+            graph.graph[edge(graph, junction, halden)].distance,
+            Some(90.0)
+        );
+        let line = &project.lines[0];
+        assert_eq!(
+            walk(&line.forward_route, graph, sarpsborg),
+            vec![sarpsborg, halden, junction, oxnered]
+        );
+        assert_eq!(
+            walk(&line.return_route, graph, oxnered),
+            vec![oxnered, junction, halden, sarpsborg]
+        );
+        let timing = |route: &[RouteSegment]| -> Vec<(i64, i64, Option<usize>)> {
+            route
+                .iter()
+                .map(|s| {
+                    (
+                        s.duration.map_or(0, |d| d.num_seconds()),
+                        s.wait_time.num_seconds(),
+                        s.external_stop_idx,
+                    )
+                })
+                .collect()
+        };
+        // 60 minutes split 90 km : 30 km, the wait and stop on the last part.
+        assert_eq!(
+            timing(&line.forward_route),
+            vec![(1200, 60, Some(1)), (2700, 0, None), (900, 120, Some(2))]
+        );
+        assert_eq!(
+            timing(&line.return_route),
+            vec![(900, 0, None), (2700, 60, Some(4)), (1200, 0, Some(5))]
+        );
+        assert_eq!(
+            station_times(&project),
+            before,
+            "the stops keep their times"
+        );
+    }
+
+    #[test]
+    fn an_import_with_the_sidecar_routes_lines_through_the_junction() {
+        let export = r#"[
+            {"class":"Station", "id":"0x23", "name":"Sarpsborg", "lonlat":[11.1, 59.28]},
+            {"class":"Station", "id":"0x20", "name":"Halden", "lonlat":[11.39, 59.12]},
+            {"class":"Station", "id":"0x21", "name":"Oxnered", "lonlat":[12.27, 58.33]},
+            {"class":"Station", "id":"0x22", "name":"Mellerud", "lonlat":[12.46, 58.70]},
+            {"class":"Line", "id":"0x400", "name":"F2", "code":"F2", "color":"0xff112233", "stops":[
+                {"idx":0, "leg_distance":0, "station_id":"0x23", "arrival":0, "departure":60},
+                {"idx":1, "leg_distance":20000, "station_id":"0x20", "arrival":1260, "departure":1320},
+                {"idx":2, "leg_distance":120000, "station_id":"0x21", "arrival":4920, "departure":5040}
+            ]},
+            {"class":"Line", "id":"0x401", "name":"VA71", "code":"VA71", "color":"0xff332211", "stops":[
+                {"idx":0, "leg_distance":0, "station_id":"0x21", "arrival":0, "departure":60},
+                {"idx":1, "leg_distance":40000, "station_id":"0x22", "arrival":1860, "departure":1920}
+            ]}
+        ]"#;
+        let data = crate::import::nimby::parse_nimby_json(export).expect("export");
+        let config = |create_infrastructure| crate::import::NimbyImportConfig {
+            create_infrastructure,
+            selected_line_ids: None,
+            ..Default::default()
+        };
+        let mut project = Project::empty();
+        crate::import::import_nimby_lines(&data, &config(true), &mut project.graph, 0, None)
+            .expect("infrastructure");
+        let sidecar = parse_sidecar(HALDEN_JUNCTION_SIDECAR).expect("parse");
+        let mut report = SidecarReport::default();
+        apply_sections(&mut project, &sidecar, &mut report);
+        assert_eq!(report.direct_edges_removed, 1, "{:?}", report.warnings);
+        project.lines =
+            crate::import::import_nimby_lines(&data, &config(false), &mut project.graph, 0, None)
+                .expect("lines");
+
+        let graph = &project.graph;
+        let station = |id: &str| {
+            graph
+                .graph
+                .node_indices()
+                .find(|&n| {
+                    graph.graph[n]
+                        .as_station()
+                        .is_some_and(|s| s.external_id.as_deref() == Some(id))
+                })
+                .expect("station")
+        };
+        let junction = graph
+            .graph
+            .node_indices()
+            .find(|&n| graph.graph[n].is_junction())
+            .expect("junction");
+        let f2 = project.lines.iter().find(|l| l.code == "F2").expect("F2");
+        let (sarpsborg, halden, oxnered) = (station("0x23"), station("0x20"), station("0x21"));
+        assert_eq!(
+            walk(&f2.forward_route, graph, sarpsborg),
+            vec![sarpsborg, halden, junction, oxnered]
         );
     }
 }

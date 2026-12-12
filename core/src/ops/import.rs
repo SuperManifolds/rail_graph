@@ -3,7 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{ApplyCtx, FieldSet, ObjectId, OpError, OpOutcome, LAYOUT_CANVAS_HEIGHT};
+use super::{
+    ApplyCtx, FieldSet, ObjectId, OpError, OpOutcome, RemovedSlots, LAYOUT_CANVAS_HEIGHT,
+};
 use crate::auto_layout::{self, LayoutPinning, GRID_SIZE};
 use crate::import::csv::{
     parse_csv_with_existing_infrastructure, parse_csv_with_mapping, CsvImportConfig,
@@ -14,7 +16,7 @@ use crate::import::nimby::{
     NimbyImportData,
 };
 use crate::import::nimby_sidecar::{self, parse_sidecar, Sidecar, SidecarReport};
-use crate::models::{Line, Project};
+use crate::models::{Line, Project, RailwayGraph};
 
 fn default_true() -> bool {
     true
@@ -253,6 +255,52 @@ fn apply_sidecar(project: &mut Project, sidecar: &Sidecar) -> OpOutcome {
     }
 }
 
+/// What each graph slot held before an import, so the slots it removed or
+/// refilled with something else can be reported for their generations.
+struct GraphSlots {
+    nodes: Vec<(usize, String)>,
+    edges: Vec<(usize, (usize, usize))>,
+}
+
+impl GraphSlots {
+    fn capture(graph: &RailwayGraph) -> Self {
+        Self {
+            nodes: graph
+                .graph
+                .node_indices()
+                .map(|node| (node.index(), graph.graph[node].display_name()))
+                .collect(),
+            edges: graph
+                .graph
+                .edge_indices()
+                .filter_map(|edge| {
+                    let (a, b) = graph.graph.edge_endpoints(edge)?;
+                    Some((edge.index(), (a.index(), b.index())))
+                })
+                .collect(),
+        }
+    }
+
+    /// Slots that are gone or hold a different node or edge now.
+    fn removed(&self, graph: &RailwayGraph) -> RemovedSlots {
+        let after = Self::capture(graph);
+        RemovedSlots {
+            nodes: changed_slots(&self.nodes, &after.nodes),
+            edges: changed_slots(&self.edges, &after.edges),
+        }
+    }
+}
+
+fn changed_slots<T: PartialEq>(before: &[(usize, T)], after: &[(usize, T)]) -> Vec<usize> {
+    let now: std::collections::HashMap<usize, &T> =
+        after.iter().map(|(slot, held)| (*slot, held)).collect();
+    before
+        .iter()
+        .filter(|(slot, held)| now.get(slot) != Some(&held))
+        .map(|(slot, _)| *slot)
+        .collect()
+}
+
 fn import_csv(
     project: &mut Project,
     text: &str,
@@ -302,14 +350,21 @@ pub(super) fn apply(
             sidecar_path,
         } => {
             let sidecar = read_sidecar(ctx, sidecar_path.as_ref())?;
-            import_nimby(project, &read_text(ctx, path)?, sidecar.as_ref(), options)
+            let text = read_text(ctx, path)?;
+            let slots = GraphSlots::capture(&project.graph);
+            let mut outcome = import_nimby(project, &text, sidecar.as_ref(), options)?;
+            outcome.removed.extend(slots.removed(&project.graph));
+            Ok(outcome)
         }
         ImportOp::ImportCsv { path, config } => import_csv(project, &read_text(ctx, path)?, config),
         ImportOp::ImportJTrainGraph { path } => import_fpl(project, &read_text(ctx, path)?),
         ImportOp::ApplySidecar { path } => {
             let sidecar =
                 parse_sidecar(&read_text(ctx, path)?).map_err(OpError::InvalidArgument)?;
-            Ok(apply_sidecar(project, &sidecar))
+            let slots = GraphSlots::capture(&project.graph);
+            let mut outcome = apply_sidecar(project, &sidecar);
+            outcome.removed.extend(slots.removed(&project.graph));
+            Ok(outcome)
         }
     }
 }
@@ -829,6 +884,44 @@ mod tests {
             "{:?}",
             outcome.warnings
         );
+    }
+
+    #[test]
+    fn apply_sidecar_reports_the_edges_it_split() {
+        let files = bergensbanen_files(BERGENSBANEN_SIDECAR);
+        let mut project = Project::empty();
+        let import = ImportOp::ImportNimby {
+            path: "export.json".to_string(),
+            options: NimbyImportOptions::default(),
+            sidecar_path: None,
+        };
+        run(&mut project, &import, &files).expect("import");
+        let before: Vec<(usize, (usize, usize))> = project
+            .graph
+            .graph
+            .edge_indices()
+            .filter_map(|e| {
+                let (a, b) = project.graph.graph.edge_endpoints(e)?;
+                Some((e.index(), (a.index(), b.index())))
+            })
+            .collect();
+        let apply = ImportOp::ApplySidecar {
+            path: "sidecar.json".to_string(),
+        };
+        let outcome = run(&mut project, &apply, &files).expect("apply sidecar");
+        let gone: Vec<usize> = before
+            .iter()
+            .filter(|(slot, ends)| {
+                let edge = EdgeIndex::new(*slot);
+                project.graph.graph.edge_endpoints(edge).map(|(a, b)| (a.index(), b.index()))
+                    != Some(*ends)
+            })
+            .map(|(slot, _)| *slot)
+            .collect();
+        assert!(!gone.is_empty(), "the sidecar inserts loops by splitting edges");
+        for slot in &gone {
+            assert!(outcome.removed.edges.contains(slot), "edge slot {slot} not reported");
+        }
     }
 
     #[test]

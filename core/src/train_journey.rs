@@ -3,7 +3,8 @@ use crate::constants::BASE_DATE;
 use chrono::{Duration, NaiveDateTime, Timelike, Weekday};
 use std::collections::HashMap;
 
-const MAX_JOURNEYS_PER_LINE: usize = 100; // Limit to prevent performance issues
+/// Most journeys per line, direction and day: one a minute.
+const MAX_JOURNEYS_PER_LINE: usize = 1440;
 
 /// Generate a train number from a format string
 /// Supports: {line} for line ID, {seq:04} for sequence number with padding

@@ -1,6 +1,7 @@
 pub mod csv;
 pub mod jtraingraph;
 pub mod nimby;
+pub mod nimby_fidelity;
 pub mod nimby_sidecar;
 pub mod shared;
 
