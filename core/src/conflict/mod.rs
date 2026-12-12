@@ -3,6 +3,8 @@ mod group;
 mod index;
 pub(crate) mod junction;
 mod meet;
+#[cfg(not(target_arch = "wasm32"))]
+mod parallel;
 mod platform;
 mod segment;
 mod types;
@@ -15,10 +17,12 @@ pub use types::{
 use index::RunIndex;
 use junction::JunctionPassage;
 use platform::PlatformOccupancy;
-use segment::CachedSegment;
+use segment::{CachedSegment, HeadwaySegment};
 
 use crate::train_journey::TrainJourney;
 use chrono::NaiveDateTime;
+use std::collections::HashMap;
+use std::ops::Range;
 
 // Conflict detection constants
 #[cfg(test)]
@@ -26,8 +30,9 @@ const STATION_MARGIN: chrono::Duration = chrono::Duration::seconds(30);
 #[cfg(test)]
 const PLATFORM_BUFFER: chrono::Duration = chrono::Duration::seconds(30);
 
-/// Bitmap for fast set intersection checks of stations, or of the (edge,
-/// direction) pairs a journey's headway segments use.
+/// Bitmap for fast set intersection checks of stations, of the station
+/// pairs a journey's segments run between, or of the (edge, direction)
+/// pairs its headway segments use.
 /// Dynamically sized based on max station index.
 /// Intersection check is O(words) bitwise ops vs `HashSet`'s O(min(n,m)) iteration.
 #[derive(Clone)]
@@ -65,9 +70,20 @@ impl StationBitmap {
     }
 }
 
+#[derive(Default)]
 struct ConflictResults {
     conflicts: Vec<Conflict>,
     station_crossings: Vec<StationCrossing>,
+    /// The most conflicts held before an invalid meet's platform
+    /// violations were dropped, the only step that removes conflicts.
+    peak: usize,
+}
+
+impl ConflictResults {
+    /// The most conflicts these results have held at once.
+    fn peak(&self) -> usize {
+        self.peak.max(self.conflicts.len())
+    }
 }
 
 /// Seconds two time ranges overlap, or 0 when they don't.
@@ -163,10 +179,7 @@ pub fn detect_line_conflicts(
 ) -> (Vec<Conflict>, Vec<StationCrossing>) {
     let total_start = std::time::Instant::now();
 
-    let mut results = ConflictResults {
-        conflicts: Vec::new(),
-        station_crossings: Vec::new(),
-    };
+    let mut results = ConflictResults::default();
 
     // Convert serializable station_indices back to NodeIndex keys for internal use
     let setup_start = std::time::Instant::now();
@@ -226,10 +239,7 @@ pub fn detect_line_conflicts_into(
     mut sink: impl FnMut(Conflict),
 ) {
     let ctx = ConflictContext::new(serializable_ctx, usize::MAX);
-    let mut results = ConflictResults {
-        conflicts: Vec::new(),
-        station_crossings: Vec::new(),
-    };
+    let mut results = ConflictResults::default();
     let mut flush = |results: &mut ConflictResults| {
         results.conflicts.drain(..).for_each(&mut sink);
         results.station_crossings.clear();
@@ -238,11 +248,122 @@ pub fn detect_line_conflicts_into(
     flush(&mut results);
 }
 
+/// What the sweep reads about one journey, built once per detection run.
+struct JourneyFacts {
+    occupancies: Vec<PlatformOccupancy>,
+    /// The stations of `occupancies`.
+    stations: StationBitmap,
+    /// Stops at platforms shorter than the train.
+    too_short: Vec<Conflict>,
+    /// Passages through flat junctions, in travel order.
+    passages: Vec<JunctionPassage>,
+    /// Segments with resolved indices and bounds.
+    segments: Vec<CachedSegment>,
+    /// The station pairs of `segments`, as [`station_pair_numbers`] numbers
+    /// them, for a fast check of whether two journeys share a section.
+    station_pairs: StationBitmap,
+    headway: Vec<HeadwaySegment>,
+    /// The (edge, direction) pairs of `headway`, for a fast check of
+    /// whether two journeys can follow each other anywhere.
+    headway_keys: StationBitmap,
+}
+
+/// The journeys in sweep order and what the sweep reads about each.
+struct SweepCache {
+    /// Start, end and index of every journey with stops, by start time.
+    order: Vec<(NaiveDateTime, NaiveDateTime, usize)>,
+    /// By journey index.
+    facts: Vec<JourneyFacts>,
+}
+
+/// The stations a segment runs between, lower index first.
+fn station_pair(cached: &CachedSegment) -> (usize, usize) {
+    let (a, b) = (cached.segment.idx_start, cached.segment.idx_end);
+    (a.min(b), a.max(b))
+}
+
+/// The station pairs of each journey's segments as small numbers, one per
+/// distinct pair, and how many distinct pairs there are.
+fn station_pair_numbers(segment_lists: &[Vec<CachedSegment>]) -> (Vec<Vec<usize>>, usize) {
+    let mut numbers: HashMap<(usize, usize), usize> = HashMap::new();
+    let per_journey = segment_lists
+        .iter()
+        .map(|segments| {
+            segments
+                .iter()
+                .map(|cached| {
+                    let next = numbers.len();
+                    *numbers.entry(station_pair(cached)).or_insert(next)
+                })
+                .collect()
+        })
+        .collect();
+    (per_journey, numbers.len())
+}
+
+/// A bitmap sized for `bound` holding `items`.
+fn bitmap(bound: usize, items: impl IntoIterator<Item = usize>) -> StationBitmap {
+    let mut bitmap = StationBitmap::new(bound);
+    items.into_iter().for_each(|item| bitmap.insert(item));
+    bitmap
+}
+
+impl SweepCache {
+    fn new(train_journeys: &[TrainJourney], ctx: &ConflictContext) -> Self {
+        let mut order: Vec<(NaiveDateTime, NaiveDateTime, usize)> = train_journeys
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, journey)| {
+                let (_, start, _) = journey.station_times.first()?;
+                let (_, _, end) = journey.station_times.last()?;
+                Some((*start, *end, idx))
+            })
+            .collect();
+        order.sort_by_key(|(start, _, _)| *start);
+
+        let max_station_idx = ctx.serializable_ctx.station_indices.len();
+        let max_headway_key = ctx
+            .serializable_ctx
+            .edge_info
+            .keys()
+            .max()
+            .map_or(0, |&edge| segment::headway_key_bound(edge));
+        let segment_lists: Vec<Vec<CachedSegment>> = train_journeys
+            .iter()
+            .map(|journey| segment::build_segment_list_with_bounds(journey, ctx))
+            .collect();
+        let (pair_numbers, pair_count) = station_pair_numbers(&segment_lists);
+
+        let facts = train_journeys
+            .iter()
+            .zip(segment_lists)
+            .zip(pair_numbers)
+            .map(|((journey, segments), pairs)| {
+                let occupancies = platform::extract_platform_occupancies(journey, ctx);
+                let headway = segment::headway_segments(&segments, ctx);
+                JourneyFacts {
+                    stations: bitmap(max_station_idx, occupancies.iter().map(|occ| occ.station_idx)),
+                    too_short: platform::too_short_conflicts(journey, &occupancies, ctx),
+                    passages: junction::extract_passages(journey, ctx),
+                    station_pairs: bitmap(pair_count, pairs),
+                    headway_keys: bitmap(
+                        max_headway_key,
+                        headway.iter().map(|follower| segment::headway_key(&segments[follower.position])),
+                    ),
+                    occupancies,
+                    segments,
+                    headway,
+                }
+            })
+            .collect();
+        Self { order, facts }
+    }
+}
+
 /// Sweep-line algorithm for detecting conflicts in large datasets.
 /// `pair_done` runs on the results after each journey's own conflicts and
-/// after each journey pair, when no later check changes what is there.
-#[inline]
-#[allow(clippy::too_many_lines)]
+/// after each journey pair, or after each piece of the sweep checked on
+/// another thread, when no later check changes what is there.
 fn detect_conflicts_sweep_line(
     train_journeys: &[TrainJourney],
     ctx: &ConflictContext,
@@ -254,204 +375,16 @@ fn detect_conflicts_sweep_line(
 
     log::debug!("Using sweep-line algorithm ({} journeys)", train_journeys.len());
 
-    let sort_start = std::time::Instant::now();
-
-    // Create sorted index array with (start_time, end_time, index)
-    let mut journey_times: Vec<(NaiveDateTime, NaiveDateTime, usize)> = train_journeys
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, journey)| {
-            if let (Some((_, start, _)), Some((_, _, end))) =
-                (journey.station_times.first(), journey.station_times.last()) {
-                Some((*start, *end, idx))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    // Sort by start time
-    journey_times.sort_by_key(|(start, _, _)| *start);
-
-    {
-        let sort_time = sort_start.elapsed();
-        log::debug!("Sort time: {sort_time:?}");
-    }
-
-    let mut comparisons = 0;
-
-    let comparison_start = std::time::Instant::now();
-
     // Pre-build all segment lookup maps and platform occupancies once
     let cache_start = std::time::Instant::now();
-
-    // Get max station index for bitmap sizing
-    let max_station_idx = ctx.serializable_ctx.station_indices.len();
-
-    // Build platform occupancies and station bitmaps for each journey
-    let platform_data: Vec<_> = train_journeys
-        .iter()
-        .map(|journey| {
-            let occupancies = platform::extract_platform_occupancies(journey, ctx);
-            // Build bitmap of stations for fast intersection check
-            let mut stations = StationBitmap::new(max_station_idx);
-            for occ in &occupancies {
-                stations.insert(occ.station_idx);
-            }
-            (occupancies, stations)
-        })
-        .collect();
-    let platform_occupancies: Vec<_> = platform_data.iter().map(|(occs, _)| occs).collect();
-    let station_bitmaps: Vec<_> = platform_data.iter().map(|(_, bm)| bm).collect();
-
-    // Stops at platforms shorter than the train, one list per journey
-    let mut too_short: Vec<Vec<Conflict>> = train_journeys
-        .iter()
-        .zip(&platform_occupancies)
-        .map(|(journey, occupancies)| platform::too_short_conflicts(journey, occupancies, ctx))
-        .collect();
-
-    // Passages through flat junctions, in travel order, one list per journey
-    let junction_passages: Vec<Vec<JunctionPassage>> = train_journeys
-        .iter()
-        .map(|journey| junction::extract_passages(journey, ctx))
-        .collect();
-
-    let max_headway_key = ctx
-        .serializable_ctx
-        .edge_info
-        .keys()
-        .max()
-        .map_or(0, |&edge| segment::headway_key_bound(edge));
-
-    // Pre-build segment lists with resolved indices and pre-computed bounds for all journeys
-    // Also build station pair sets for quick edge-sharing checks
-    let segment_data: Vec<_> = train_journeys
-        .iter()
-        .map(|journey| {
-            let segments = segment::build_segment_list_with_bounds(journey, ctx);
-            // Build set of station pairs (as sorted tuples) for fast intersection check
-            let station_pairs: std::collections::HashSet<(usize, usize)> = segments
-                .iter()
-                .map(|seg| {
-                    let a = seg.segment.idx_start;
-                    let b = seg.segment.idx_end;
-                    (a.min(b), a.max(b))
-                })
-                .collect();
-            let headway = segment::headway_segments(&segments, ctx);
-            // The (edge, direction) pairs of those, for a fast check of
-            // whether two journeys can follow each other anywhere
-            let mut headway_keys = StationBitmap::new(max_headway_key);
-            for follower in &headway {
-                headway_keys.insert(segment::headway_key(&segments[follower.position]));
-            }
-            (segments, station_pairs, (headway, headway_keys))
-        })
-        .collect();
-    let segment_lists: Vec<_> = segment_data.iter().map(|(segs, _, _)| segs).collect();
-    let station_pair_sets: Vec<_> = segment_data.iter().map(|(_, pairs, _)| pairs).collect();
-    let headway_lists: Vec<_> = segment_data.iter().map(|(_, _, (headway, _))| headway).collect();
-    let headway_key_sets: Vec<_> = segment_data.iter().map(|(_, _, (_, keys))| keys).collect();
-
+    let cache = SweepCache::new(train_journeys, ctx);
     {
         let cache_time = cache_start.elapsed();
-        log::debug!("Segment map & platform cache build time: {cache_time:?}");
+        log::debug!("Sort, segment map & platform cache build time: {cache_time:?}");
     }
 
-    let headway_reach = ctx.headway_reach;
-
-    // For each journey, only compare with journeys that could overlap in time
-    for i in 0..journey_times.len() {
-        if ctx.is_full(results) {
-            break;
-        }
-
-        let (start_i, end_i, idx_i) = journey_times[i];
-        let reach_end_i = end_i + headway_reach;
-        let room = ctx.max_conflicts - results.conflicts.len();
-        let mut own = std::mem::take(&mut too_short[idx_i]);
-        own.truncate(room);
-        results.conflicts.append(&mut own);
-        pair_done(results);
-        if ctx.is_full(results) {
-            break;
-        }
-        let journey_i = &train_journeys[idx_i];
-        let plat_occ_i = &platform_occupancies[idx_i];
-        let seg_list_i = segment_lists[idx_i];
-        let station_pairs_i = station_pair_sets[idx_i];
-        let stations_i = &station_bitmaps[idx_i];
-
-        let followers_i = (seg_list_i.as_slice(), headway_lists[idx_i].as_slice());
-        let headway_keys_i = headway_key_sets[idx_i];
-
-        // Only check journeys that start before journey_i ends, or within the
-        // headway after it, where a follower can still break the headway
-        for (start_j, end_j, idx_j) in journey_times.iter().skip(i + 1) {
-
-            // If journey j starts past that, no later journey can conflict
-            if *start_j >= reach_end_i {
-                break;
-            }
-
-            // Additional check: if journey i starts after journey j ends, skip
-            if start_i >= *end_j {
-                continue;
-            }
-
-            let journey_j = &train_journeys[*idx_j];
-            let followers_j = (segment_lists[*idx_j].as_slice(), headway_lists[*idx_j].as_slice());
-
-            let can_follow = headway_keys_i.intersects(headway_key_sets[*idx_j]);
-            if *start_j >= end_i {
-                // The journeys never run at once: only a follower within
-                // the headway can conflict.
-                if can_follow {
-                    segment::check_followers_apart(
-                        journey_i, journey_j, ctx, results, followers_i, followers_j,
-                    );
-                    pair_done(results);
-                }
-                if ctx.is_full(results) {
-                    break;
-                }
-                continue;
-            }
-
-            let stations_j = &station_bitmaps[*idx_j];
-            let station_pairs_j = station_pair_sets[*idx_j];
-
-            // Early skip: if no shared stations AND no shared station pairs, no conflicts possible
-            let shares_stations = stations_i.intersects(stations_j);
-            let shares_station_pairs = !station_pairs_i.is_disjoint(station_pairs_j);
-
-            if !shares_stations && !shares_station_pairs {
-                continue;
-            }
-
-            comparisons += 1;
-
-            let plat_occ_j = &platform_occupancies[*idx_j];
-            let seg_list_j = segment_lists[*idx_j];
-            check_journey_pair_with_all_cached(
-                journey_i, journey_j, ctx, results,
-                plat_occ_i, plat_occ_j, seg_list_i, seg_list_j,
-                (&junction_passages[idx_i], &junction_passages[*idx_j]),
-                shares_stations, shares_station_pairs,
-            );
-            if can_follow && !ctx.is_full(results) {
-                segment::check_followers_apart(
-                    journey_i, journey_j, ctx, results, followers_i, followers_j,
-                );
-            }
-            pair_done(results);
-
-            if ctx.is_full(results) {
-                break;
-            }
-        }
-    }
+    let comparison_start = std::time::Instant::now();
+    let comparisons = sweep(&cache, train_journeys, ctx, results, &mut pair_done);
 
     {
         let comparison_time = comparison_start.elapsed();
@@ -460,6 +393,192 @@ fn detect_conflicts_sweep_line(
         let naive_comparisons = n.saturating_mul(n.saturating_sub(1)) / 2;
         log::debug!("Made {comparisons} comparisons (vs {naive_comparisons} for naive O(n²))");
     }
+}
+
+/// The whole sweep, one journey after another. Returns the journey pairs
+/// compared.
+#[cfg(target_arch = "wasm32")]
+fn sweep(
+    cache: &SweepCache,
+    train_journeys: &[TrainJourney],
+    ctx: &ConflictContext,
+    results: &mut ConflictResults,
+    pair_done: &mut impl FnMut(&mut ConflictResults),
+) -> usize {
+    let positions = 0..cache.order.len();
+    sweep_range(cache, train_journeys, ctx, positions, results, pair_done)
+}
+
+/// The whole sweep, on every core for a large run. Returns the journey
+/// pairs compared.
+#[cfg(not(target_arch = "wasm32"))]
+fn sweep(
+    cache: &SweepCache,
+    train_journeys: &[TrainJourney],
+    ctx: &ConflictContext,
+    results: &mut ConflictResults,
+    pair_done: &mut impl FnMut(&mut ConflictResults),
+) -> usize {
+    let threads = parallel::threads_for(cache.order.len());
+    sweep_on_threads(threads, cache, train_journeys, ctx, results, pair_done)
+}
+
+/// The whole sweep on `threads` threads, with the results of one thread:
+/// the sweep order is cut into pieces, each checked into results of its
+/// own and appended in order. A piece checked on its own finds what the
+/// one-thread run finds there as long as the conflicts before it plus the
+/// most it holds stay under the cap; from the first piece that may reach
+/// the cap the sweep runs on one thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn sweep_on_threads(
+    threads: usize,
+    cache: &SweepCache,
+    train_journeys: &[TrainJourney],
+    ctx: &ConflictContext,
+    results: &mut ConflictResults,
+    pair_done: &mut impl FnMut(&mut ConflictResults),
+) -> usize {
+    let count = cache.order.len();
+    if threads <= 1 {
+        return sweep_range(cache, train_journeys, ctx, 0..count, results, pair_done);
+    }
+    let piece_len = count.div_ceil(threads * parallel::PIECES_PER_THREAD).max(1);
+    let piece_range = |piece: usize| piece * piece_len..((piece + 1) * piece_len).min(count);
+    let mut comparisons = 0;
+    let mut rest_from = None;
+    parallel::in_order(
+        count.div_ceil(piece_len),
+        threads,
+        |piece| {
+            let mut own = ConflictResults::default();
+            let positions = piece_range(piece);
+            let compared = sweep_range(cache, train_journeys, ctx, positions, &mut own, &mut |_| {});
+            (piece, own, compared)
+        },
+        |(piece, mut own, compared)| {
+            if results.conflicts.len().saturating_add(own.peak()) >= ctx.max_conflicts {
+                rest_from = Some(piece_range(piece).start);
+                return std::ops::ControlFlow::Break(());
+            }
+            results.conflicts.append(&mut own.conflicts);
+            results.station_crossings.append(&mut own.station_crossings);
+            pair_done(results);
+            comparisons += compared;
+            std::ops::ControlFlow::Continue(())
+        },
+    );
+    if let Some(start) = rest_from {
+        comparisons += sweep_range(cache, train_journeys, ctx, start..count, results, pair_done);
+    }
+    comparisons
+}
+
+/// Check the journeys at `positions` of the sweep order against the later
+/// journeys they can conflict with, stopping at the cap. Returns the
+/// journey pairs compared.
+fn sweep_range(
+    cache: &SweepCache,
+    train_journeys: &[TrainJourney],
+    ctx: &ConflictContext,
+    positions: Range<usize>,
+    results: &mut ConflictResults,
+    pair_done: &mut impl FnMut(&mut ConflictResults),
+) -> usize {
+    let mut comparisons = 0;
+    for i in positions {
+        if ctx.is_full(results) {
+            break;
+        }
+        let room = ctx.max_conflicts - results.conflicts.len();
+        let own = &cache.facts[cache.order[i].2].too_short;
+        results.conflicts.extend(own.iter().take(room).cloned());
+        pair_done(results);
+        if ctx.is_full(results) {
+            break;
+        }
+        comparisons += check_later_journeys(cache, train_journeys, ctx, i, results, pair_done);
+    }
+    comparisons
+}
+
+/// Check the journey at position `i` of the sweep order against every later
+/// journey that starts before it ends, or within the headway after it,
+/// where a follower can still break the headway. Returns the journey pairs
+/// compared.
+fn check_later_journeys(
+    cache: &SweepCache,
+    train_journeys: &[TrainJourney],
+    ctx: &ConflictContext,
+    i: usize,
+    results: &mut ConflictResults,
+    pair_done: &mut impl FnMut(&mut ConflictResults),
+) -> usize {
+    let (start_i, end_i, idx_i) = cache.order[i];
+    let reach_end_i = end_i + ctx.headway_reach;
+    let journey_i = &train_journeys[idx_i];
+    let facts_i = &cache.facts[idx_i];
+    let followers_i = (facts_i.segments.as_slice(), facts_i.headway.as_slice());
+    let mut comparisons = 0;
+
+    for &(start_j, end_j, idx_j) in &cache.order[i + 1..] {
+        // If journey j starts past that, no later journey can conflict
+        if start_j >= reach_end_i {
+            break;
+        }
+
+        // Additional check: if journey i starts after journey j ends, skip
+        if start_i >= end_j {
+            continue;
+        }
+
+        let journey_j = &train_journeys[idx_j];
+        let facts_j = &cache.facts[idx_j];
+        let followers_j = (facts_j.segments.as_slice(), facts_j.headway.as_slice());
+
+        let can_follow = facts_i.headway_keys.intersects(&facts_j.headway_keys);
+        if start_j >= end_i {
+            // The journeys never run at once: only a follower within
+            // the headway can conflict.
+            if can_follow {
+                segment::check_followers_apart(
+                    journey_i, journey_j, ctx, results, followers_i, followers_j,
+                );
+                pair_done(results);
+            }
+            if ctx.is_full(results) {
+                break;
+            }
+            continue;
+        }
+
+        // Early skip: if no shared stations AND no shared station pairs, no conflicts possible
+        let shares_stations = facts_i.stations.intersects(&facts_j.stations);
+        let shares_station_pairs = facts_i.station_pairs.intersects(&facts_j.station_pairs);
+
+        if !shares_stations && !shares_station_pairs {
+            continue;
+        }
+
+        comparisons += 1;
+
+        check_journey_pair_with_all_cached(
+            journey_i, journey_j, ctx, results,
+            &facts_i.occupancies, &facts_j.occupancies, &facts_i.segments, &facts_j.segments,
+            (&facts_i.passages, &facts_j.passages),
+            shares_stations, shares_station_pairs,
+        );
+        if can_follow && !ctx.is_full(results) {
+            segment::check_followers_apart(
+                journey_i, journey_j, ctx, results, followers_i, followers_j,
+            );
+        }
+        pair_done(results);
+
+        if ctx.is_full(results) {
+            break;
+        }
+    }
+    comparisons
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -485,7 +604,7 @@ fn check_journey_pair_with_all_cached(
         platform::check_platform_conflicts_cached(journey1, journey2, results, plat_occ1, plat_occ2, ctx);
 
         timing::add_duration(&timing::PLATFORM_TIME, platform_start.elapsed());
-        drop_platform_violations_at_meets(&mut results.conflicts, first_of_pair);
+        drop_platform_violations_at_meets(results, first_of_pair);
     }
 
     // Skip segment comparison if journeys share no station pairs
@@ -494,7 +613,7 @@ fn check_journey_pair_with_all_cached(
     }
 
     segment::check_segments_for_pair_cached(journey1, journey2, ctx, results, seg_list1, seg_list2);
-    drop_platform_violations_at_meets(&mut results.conflicts, first_of_pair);
+    drop_platform_violations_at_meets(results, first_of_pair);
     if ctx.is_full(results) {
         return;
     }
@@ -508,7 +627,9 @@ fn check_journey_pair_with_all_cached(
 /// invalid meet: drop the platform violations, among one pair's conflicts
 /// from `first`, at the station and platform of an invalid meet whose time
 /// falls in their occupation.
-fn drop_platform_violations_at_meets(conflicts: &mut Vec<Conflict>, first: usize) {
+fn drop_platform_violations_at_meets(results: &mut ConflictResults, first: usize) {
+    results.peak = results.peak();
+    let conflicts = &mut results.conflicts;
     let meets: Vec<(usize, Option<usize>, NaiveDateTime)> = conflicts[first..]
         .iter()
         .filter(|c| c.conflict_type == ConflictType::InvalidMeet)

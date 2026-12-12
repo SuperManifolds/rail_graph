@@ -1,5 +1,5 @@
 //! Fixtures for the meet, platform length, headway, junction, sub-block and
-//! grouping rules.
+//! grouping rules, and for the sweep on many threads against one.
 
 use super::*;
 use crate::constants::BASE_DATE;
@@ -1198,4 +1198,270 @@ fn conflicts_group_by_type_place_lines_and_directions() {
     assert!(groups
         .windows(2)
         .all(|w| w[0].first_time <= w[1].first_time));
+}
+
+/// One stopping pattern run every `interval_s` from 05:00 to 23:00: stops
+/// as (node, arrival, departure) in minutes after the start, and its legs.
+struct Pattern {
+    name: &'static str,
+    line: uuid::Uuid,
+    forward: bool,
+    stops: Vec<(NodeIndex, i64, i64)>,
+    legs: Vec<Leg>,
+    first_offset_s: i64,
+    interval_s: i64,
+}
+
+const PATTERN_FIRST: (u32, u32) = (5, 0);
+const PATTERN_DAY_S: i64 = 18 * 3600;
+/// Start of the first L1 and L1R runs, after 05:00.
+const L1_FIRST_S: i64 = 300;
+/// Start of the first R2 run: half a minute before an L1R train ends its
+/// ten-minute run at Bergen.
+const R2_FIRST_S: i64 = L1_FIRST_S + 570;
+/// Start of the first R2R run: four minutes after R2, so both stand at
+/// Trengereid together.
+const R2R_FIRST_S: i64 = R2_FIRST_S + 240;
+
+impl Pattern {
+    fn journeys(&self) -> Vec<TrainJourney> {
+        let first = at(PATTERN_FIRST.0, PATTERN_FIRST.1, 0);
+        (0..=(PATTERN_DAY_S - self.first_offset_s) / self.interval_s)
+            .map(|run| {
+                let start = first + chrono::Duration::seconds(self.first_offset_s + run * self.interval_s);
+                let time = |minutes: i64| start + chrono::Duration::minutes(minutes);
+                let stops: Vec<_> = self
+                    .stops
+                    .iter()
+                    .map(|&(node, arrival, departure)| (node, time(arrival), time(departure)))
+                    .collect();
+                let name = format!("{} {run}", self.name);
+                journey(&name, self.line, self.forward, &stops, self.legs.clone())
+            })
+            .collect()
+    }
+}
+
+/// Bergen - flat junction on double track with blocks, a double-track
+/// branch with a block to Arna, and a single-track branch over the loops of
+/// Takvam and Stanghelle and the one-platform halt Trengereid to Dale. Lines
+/// run both ways on both branches all day, so the run meets trains on
+/// single track, follows them through blocks and within the headway,
+/// crosses them at the junction and stops trains at short platforms.
+fn rule_network(interval_s: i64) -> (Vec<TrainJourney>, SerializableConflictContext) {
+    let mut graph = RailwayGraph::new();
+    let bergen = station(&mut graph, "Bergen", false, &[Some(220.0), Some(220.0)]);
+    let fork = junction(&mut graph, "Arna junction", false);
+    let arna = station(&mut graph, "Arna", false, &[Some(250.0), Some(150.0)]);
+    let takvam = station(&mut graph, "Takvam", true, &[Some(400.0), Some(400.0)]);
+    let halt = station(&mut graph, "Trengereid", false, &[Some(120.0)]);
+    let stanghelle = station(&mut graph, "Stanghelle", true, &[Some(400.0), Some(400.0)]);
+    let dale = station(&mut graph, "Dale", false, &[Some(250.0), Some(250.0)]);
+    let trunk = graph.add_track(bergen, fork, double(), Some(6.0));
+    let to_arna = graph.add_track(fork, arna, double(), Some(8.0));
+    let to_takvam = graph.add_track(fork, takvam, single(), Some(5.0));
+    let to_halt = graph.add_track(takvam, halt, single(), Some(5.0));
+    let to_stanghelle = graph.add_track(halt, stanghelle, single(), Some(5.0));
+    let to_dale = graph.add_track(stanghelle, dale, single(), Some(5.0));
+    for (edge, at_km) in [(trunk, 3.0), (to_arna, 4.0)] {
+        if let Some(segment) = graph.graph.edge_weight_mut(edge) {
+            segment.blocks = [(0, BlockDirection::Forward), (1, BlockDirection::Backward)]
+                .map(|(track, direction)| BlockBoundary { at_km, track, direction, signal_id: None })
+                .to_vec();
+        }
+    }
+    let (arna_line, dale_line) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let patterns = [
+        Pattern {
+            name: "L1",
+            line: arna_line,
+            forward: true,
+            stops: vec![(bergen, 0, 0), (fork, 4, 4), (arna, 10, 10)],
+            legs: vec![leg(trunk, 0, 0, 0), leg(to_arna, 0, 0, 1)],
+            first_offset_s: L1_FIRST_S,
+            interval_s,
+        },
+        Pattern {
+            name: "L1R",
+            line: arna_line,
+            forward: false,
+            stops: vec![(arna, 0, 0), (fork, 6, 6), (bergen, 10, 10)],
+            legs: vec![leg(to_arna, 1, 0, 0), leg(trunk, 1, 0, 1)],
+            first_offset_s: L1_FIRST_S,
+            interval_s,
+        },
+        Pattern {
+            name: "R2",
+            line: dale_line,
+            forward: true,
+            stops: vec![(bergen, 0, 0), (fork, 4, 4), (takvam, 9, 10), (halt, 15, 16), (stanghelle, 21, 22), (dale, 27, 27)],
+            legs: vec![
+                leg(trunk, 0, 1, 0),
+                leg(to_takvam, 0, 0, 0),
+                leg(to_halt, 0, 0, 0),
+                leg(to_stanghelle, 0, 0, 0),
+                leg(to_dale, 0, 0, 0),
+            ],
+            // Leaves Bergen's second platform as an L1R train arrives there.
+            first_offset_s: R2_FIRST_S,
+            interval_s: 2 * interval_s,
+        },
+        Pattern {
+            name: "R2R",
+            line: dale_line,
+            forward: false,
+            stops: vec![(dale, 0, 0), (stanghelle, 5, 6), (halt, 11, 12), (takvam, 17, 18), (fork, 23, 23), (bergen, 27, 27)],
+            legs: vec![
+                leg(to_dale, 0, 1, 1),
+                leg(to_stanghelle, 0, 1, 0),
+                leg(to_halt, 0, 0, 1),
+                leg(to_takvam, 0, 1, 0),
+                leg(trunk, 1, 0, 1),
+            ],
+            // Stands at Trengereid with an R2 train.
+            first_offset_s: R2R_FIRST_S,
+            interval_s: 2 * interval_s,
+        },
+    ];
+    let journeys = patterns.iter().flat_map(Pattern::journeys).collect();
+    let mut ctx = context(&graph);
+    ctx.train_lengths_m.insert(arna_line, LONG_TRAIN_M);
+    ctx.train_lengths_m.insert(dale_line, SHORT_TRAIN_M);
+    (journeys, ctx)
+}
+
+/// What `detect_line_conflicts` finds with the sweep on `threads` threads.
+fn detect_on_threads(
+    threads: usize,
+    journeys: &[TrainJourney],
+    serializable_ctx: &SerializableConflictContext,
+) -> (Vec<Conflict>, Vec<StationCrossing>) {
+    let ctx = ConflictContext::new(serializable_ctx, serializable_ctx.max_conflicts);
+    let cache = SweepCache::new(journeys, &ctx);
+    let mut results = ConflictResults::default();
+    sweep_on_threads(threads, &cache, journeys, &ctx, &mut results, &mut |_| {});
+    (results.conflicts, results.station_crossings)
+}
+
+/// What a sink of `detect_line_conflicts_into` receives with the sweep on
+/// `threads` threads.
+fn sink_on_threads(
+    threads: usize,
+    journeys: &[TrainJourney],
+    serializable_ctx: &SerializableConflictContext,
+) -> Vec<Conflict> {
+    let ctx = ConflictContext::new(serializable_ctx, usize::MAX);
+    let cache = SweepCache::new(journeys, &ctx);
+    let mut results = ConflictResults::default();
+    let mut received = Vec::new();
+    let mut flush = |results: &mut ConflictResults| {
+        received.append(&mut results.conflicts);
+        results.station_crossings.clear();
+    };
+    sweep_on_threads(threads, &cache, journeys, &ctx, &mut results, &mut flush);
+    flush(&mut results);
+    received
+}
+
+const SWEEP_THREADS: usize = 4;
+const RULE_INTERVAL_S: i64 = 600;
+/// Lines every three minutes: over `MIN_PARALLEL_JOURNEYS` journeys, so
+/// the public functions split the sweep on a machine with several cores.
+const CROWDED_INTERVAL_S: i64 = 180;
+
+#[test]
+fn the_sweep_on_many_threads_finds_what_one_thread_finds() {
+    let (crowded, _) = rule_network(CROWDED_INTERVAL_S);
+    assert!(crowded.len() >= parallel::MIN_PARALLEL_JOURNEYS);
+    for interval_s in [RULE_INTERVAL_S, CROWDED_INTERVAL_S] {
+        let (journeys, ctx) = rule_network(interval_s);
+        let ctx = ctx.with_max_conflicts(usize::MAX);
+        let one = detect_on_threads(1, &journeys, &ctx);
+        for kind in [
+            ConflictType::BlockViolation,
+            ConflictType::InvalidMeet,
+            ConflictType::PlatformViolation,
+            ConflictType::PlatformTooShort,
+            ConflictType::Headway,
+            ConflictType::Junction,
+        ] {
+            assert!(!of_type(&one.0, kind).is_empty(), "the fixture has a {kind:?}");
+        }
+        assert_eq!(detect_on_threads(SWEEP_THREADS, &journeys, &ctx), one);
+        assert_eq!(sink_on_threads(SWEEP_THREADS, &journeys, &ctx), one.0);
+        assert_eq!(sink_on_threads(1, &journeys, &ctx), one.0);
+        assert_eq!(detect_line_conflicts(&journeys, &ctx), one);
+        let mut received = Vec::new();
+        detect_line_conflicts_into(&journeys, &ctx, |conflict| received.push(conflict));
+        assert_eq!(received, one.0);
+    }
+}
+
+#[test]
+fn the_sweep_on_many_threads_stops_where_one_thread_stops_at_every_cap() {
+    let (journeys, ctx) = rule_network(RULE_INTERVAL_S);
+    let total = detect_on_threads(1, &journeys, &ctx.clone().with_max_conflicts(usize::MAX)).0.len();
+    for cap in 1..=total + 1 {
+        let capped = ctx.clone().with_max_conflicts(cap);
+        assert_eq!(
+            detect_on_threads(SWEEP_THREADS, &journeys, &capped),
+            detect_on_threads(1, &journeys, &capped),
+            "cap {cap}"
+        );
+    }
+}
+
+/// An eastbound train stands at Takvam (no loop, one platform) 10:00-10:04
+/// and at Trengereid from 10:10 while a shuttle from Trengereid calls at
+/// Takvam twice during the first stand and then stands at Trengereid; all
+/// `hours_earlier` than that.
+fn shuttle_meeting_twice(net: &SingleTrack, hours_earlier: i64) -> Vec<TrainJourney> {
+    let at = |h: u32, m: u32, s: u32| at(h, m, s) - chrono::Duration::hours(hours_earlier);
+    let east = journey(
+        "R40 1001",
+        uuid::Uuid::new_v4(),
+        true,
+        &[
+            (net.arna, at(9, 54, 0), at(9, 54, 0)),
+            (net.takvam, at(10, 0, 0), at(10, 4, 0)),
+            (net.trengereid, at(10, 10, 0), at(10, 20, 0)),
+        ],
+        vec![leg(net.west, 0, 0, 0), leg(net.east, 0, 0, 0)],
+    );
+    let shuttle = journey(
+        "R40 1902",
+        uuid::Uuid::new_v4(),
+        false,
+        &[
+            (net.trengereid, at(9, 59, 0), at(9, 59, 0)),
+            (net.takvam, at(10, 0, 0), at(10, 0, 20)),
+            (net.trengereid, at(10, 1, 0), at(10, 1, 20)),
+            (net.takvam, at(10, 2, 0), at(10, 2, 20)),
+            (net.trengereid, at(10, 3, 0), at(10, 15, 0)),
+        ],
+        vec![leg(net.east, 0, 0, 0); 4],
+    );
+    vec![east, shuttle]
+}
+
+#[test]
+fn a_piece_whose_meets_drop_more_than_they_add_stops_where_one_thread_stops() {
+    // Both shuttle calls are invalid meets, and each drops both platform
+    // violations at Takvam: the pair holds five conflicts before the drop
+    // and three after it. The earlier run puts conflicts before the later
+    // one's piece of the sweep.
+    let net = single_track(false, &[None]);
+    let journeys = [shuttle_meeting_twice(&net, 3), shuttle_meeting_twice(&net, 0)].concat();
+    let ctx = context(&net.graph);
+    let (all, _) = detect_on_threads(1, &journeys, &ctx);
+    assert_eq!(of_type(&all, ConflictType::InvalidMeet).len(), 4, "{all:#?}");
+    assert_eq!(of_type(&all, ConflictType::PlatformViolation).len(), 2, "{all:#?}");
+    for cap in 1..=all.len() + 2 {
+        let capped = ctx.clone().with_max_conflicts(cap);
+        assert_eq!(
+            detect_on_threads(SWEEP_THREADS, &journeys, &capped),
+            detect_on_threads(1, &journeys, &capped),
+            "cap {cap}"
+        );
+    }
 }

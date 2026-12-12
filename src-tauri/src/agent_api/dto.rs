@@ -755,6 +755,11 @@ pub struct ConflictPage<T> {
     pub next_cursor: Option<String>,
     pub rev: u64,
     pub listed: usize,
+    /// The day covered, or "week".
+    pub day: String,
+    /// Set when the call named no day: how to ask for the whole week.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
 }
 
 /// A read result and the rev it was read at, under the same lock. Pass the

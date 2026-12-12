@@ -27,6 +27,7 @@ use super::presence::Presence;
 use crate::file_access::SharedRoots;
 use crate::project_state::{ProjectState, ReadView};
 use railgraph_core::ops::same_session_revs;
+use railgraph_core::ui_actions::day_filter_name;
 
 /// Largest page any list tool returns.
 pub const MAX_PAGE_LIMIT: usize = 500;
@@ -39,6 +40,13 @@ const TIME_FORMATS: [&str; 2] = ["%H:%M:%S", "%H:%M"];
 pub const MAX_CONFLICT_CAP: usize = 200_000;
 /// `get_conflicts` runs kept for later pages and repeat calls.
 const CONFLICT_RUNS_KEPT: usize = 4;
+/// The day `get_conflicts` covers when the call names none.
+const DEFAULT_CONFLICT_DAY: Weekday = Weekday::Mon;
+/// The `day` of `get_conflicts` that covers the whole week.
+const WHOLE_WEEK: &str = "week";
+/// What a `get_conflicts` result says when the call named no day.
+const DEFAULT_DAY_NOTE: &str =
+    "Monday only, the default: pass day: \"week\" for the whole week, or another day by name.";
 
 /// Name the server reports to MCP clients.
 const SERVER_NAME: &str = "railgraph";
@@ -133,7 +141,8 @@ pub struct JourneysParams {
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct ConflictsParams {
-    /// Day of the week, for example "monday". Default: the whole week.
+    /// Day of the week, for example "monday", or "week" for the whole week.
+    /// Default: Monday.
     pub day: Option<String>,
     /// Most conflicts to list, 1 to 200000; with `group`, most groups to
     /// list. Default 9999. Totals count every match whatever the cap.
@@ -196,6 +205,19 @@ pub(super) fn respond<T: Serialize>(result: Result<T, String>) -> Result<CallToo
 fn parse_day(day: Option<&str>) -> Result<Option<Weekday>, String> {
     day.map(|d| d.parse::<Weekday>().map_err(|_| format!("unknown day '{d}'")))
         .transpose()
+}
+
+/// The day a `get_conflicts` call covers (`None` for the whole week) and
+/// its name as the result reports it.
+fn conflict_day(day: Option<&str>) -> Result<(Option<Weekday>, String), String> {
+    let Some(day) = day else {
+        return Ok((Some(DEFAULT_CONFLICT_DAY), day_filter_name(DEFAULT_CONFLICT_DAY)));
+    };
+    if day.eq_ignore_ascii_case(WHOLE_WEEK) {
+        return Ok((None, WHOLE_WEEK.to_string()));
+    }
+    let weekday = railgraph_core::ui_actions::parse_day(day)?;
+    Ok((Some(weekday), day_filter_name(weekday)))
 }
 
 fn parse_time(time: Option<&str>) -> Result<Option<NaiveTime>, String> {
@@ -463,6 +485,12 @@ struct ConflictQuery {
     page: PageRequest,
     types: Option<HashSet<String>>,
     cap: usize,
+    /// The day covered; `None` for the whole week.
+    day: Option<Weekday>,
+    /// The covered day's name, or "week".
+    day_name: String,
+    /// Set when the call named no day.
+    day_note: Option<&'static str>,
 }
 
 impl ConflictQuery {
@@ -482,7 +510,11 @@ impl ConflictQuery {
     }
 
     fn parse(params: &ConflictsParams) -> Result<Self, String> {
+        let (day, day_name) = conflict_day(params.day.as_deref())?;
         Ok(Self {
+            day,
+            day_name,
+            day_note: params.day.is_none().then_some(DEFAULT_DAY_NOTE),
             window: TimeWindow::parse(params.from.as_deref(), params.to.as_deref())?,
             page: PageRequest::parse(
                 Self::scope(params),
@@ -946,7 +978,6 @@ impl AgentServer {
         query: &ConflictQuery,
         grouped: bool,
     ) -> Result<(ConflictRun, u64, u64), String> {
-        let day = parse_day(params.day.as_deref())?;
         let read = self.detection_input(
             (params.line_ids.as_deref(), params.edge_ids.as_deref()),
             &query.page,
@@ -963,7 +994,7 @@ impl AgentServer {
             conflicts::detect_into(
                 &read.input,
                 &read.line_ids,
-                day,
+                query.day,
                 read.edges.as_deref(),
                 conflicts::JourneyOrder::Stable,
                 |conflict| {
@@ -1009,6 +1040,8 @@ impl AgentServer {
             next_cursor,
             rev,
             listed: run.listed.len(),
+            day: query.day_name,
+            note: query.day_note,
         })
     }
 
@@ -1045,6 +1078,8 @@ impl AgentServer {
             next_cursor,
             rev,
             listed: groups.len(),
+            day: query.day_name,
+            note: query.day_note,
         })
     }
 
@@ -1225,7 +1260,7 @@ impl AgentServer {
         respond(run_blocking(move || server.journeys_page(&params)).await?)
     }
 
-    #[tool(description = "Scheduling conflicts between lines, sorted by time. total and counts_by_type count every matching conflict over the whole requested period; the paged list holds up to cap of them (listed), and truncated is true when it holds fewer than total. \
+    #[tool(description = "Scheduling conflicts between lines, sorted by time. day picks the period: a day by name, or \"week\" for the whole week; without day the result covers Monday only and says so in day and note. total and counts_by_type count every matching conflict over the whole requested period; the paged list holds up to cap of them (listed), and truncated is true when it holds fewer than total. \
 Types: head_on, overtaking, block_violation (single track; per block when the section has blocks), platform_violation, \
 invalid_meet (a single-track meet at a station with no loop and under two platforms, on one platform, or on a platform shorter than a train), \
 platform_too_short (a stop at a platform shorter than the train; reported only while the check_platform_length setting is on), headway (same-direction trains on one track closer than the minimum headway, \
@@ -1730,5 +1765,42 @@ pub mod tests {
             ("0x10".into(), 180.0.into(), 600.into(), 4.into())
         );
         assert_eq!(settings["auto_layout_enabled"], true);
+    }
+
+    #[test]
+    fn get_conflicts_covers_monday_unless_asked_for_the_week() {
+        let (state, _events) = state_with_events(crowded_single_track(1));
+        let server = AgentServer::new(state, SharedRoots::default(), test_presence());
+        let on = |day: Option<&str>| ConflictsParams {
+            day: day.map(str::to_string),
+            ..ConflictsParams::default()
+        };
+        let default = server.conflicts_page(&on(None)).expect("default");
+        let monday = server.conflicts_page(&on(Some("monday"))).expect("monday");
+        let week = server.conflicts_page(&on(Some("week"))).expect("week");
+        assert_eq!(default.day, "monday");
+        assert!(default.note.is_some_and(|note| note.contains("day: \"week\"")));
+        assert_eq!(
+            (default.total, &default.counts_by_type),
+            (monday.total, &monday.counts_by_type)
+        );
+        assert!(monday.total > 0);
+        assert_eq!((monday.day.as_str(), monday.note), ("monday", None));
+        assert_eq!((week.day.as_str(), week.note), ("week", None));
+        assert!(week.total > monday.total, "the week has more than Monday");
+
+        let grouped = |day: Option<&str>| ConflictsParams {
+            group: Some(true),
+            ..on(day)
+        };
+        let default = server.conflict_groups_page(&grouped(None)).expect("default groups");
+        let monday = server.conflict_groups_page(&grouped(Some("monday"))).expect("monday groups");
+        assert_eq!(default.day, "monday");
+        assert!(default.note.is_some());
+        assert_eq!(default.conflicts, monday.conflicts);
+        assert_eq!(default.total, monday.total);
+        let week = server.conflict_groups_page(&grouped(Some("Week"))).expect("week groups");
+        assert_eq!(week.day, "week");
+        assert!(week.conflicts > monday.conflicts);
     }
 }
