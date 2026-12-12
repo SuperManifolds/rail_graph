@@ -16,6 +16,9 @@
 //!   or return auto schedule (by the change of its first departure) or a
 //!   manual departure (by the change of its time). A run whose manual
 //!   departure is gone has no departure.
+//! - A NIMBY shift chains the runs one train makes, often of several lines.
+//!   Lines are retimed one by one, so the export also reports shifts where a
+//!   run now ends after the shift's next run starts ([`ShiftBreak`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -433,6 +436,25 @@ pub struct SkippedLine {
     pub reason: String,
 }
 
+/// Two runs in a row of one NIMBY shift (one train) where the first now
+/// arrives at its last stop after the second is due at its first stop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShiftBreak {
+    pub schedule_id: String,
+    pub shift_id: String,
+    /// The earlier run's index in the shift, and its NIMBY line id.
+    pub run_index: usize,
+    pub line: String,
+    /// The next run's index in the shift, and its NIMBY line id.
+    pub next_run_index: usize,
+    pub next_line: String,
+    /// Seconds from the earlier run's arrival at its last stop to the next
+    /// run's arrival at its first stop; negative, since the shift is broken.
+    pub gap_s: i64,
+    /// The same gap as imported.
+    pub imported_gap_s: i64,
+}
+
 /// The NIMBY timetable export.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct NimbyExport {
@@ -440,6 +462,9 @@ pub struct NimbyExport {
     pub lines: BTreeMap<String, NimbyLineExport>,
     /// Lines with no NIMBY export, in project order.
     pub not_exportable: Vec<SkippedLine>,
+    /// Shifts that involve an exported line and that the changes broke, by
+    /// schedule id, shift id and run index.
+    pub broken_shifts: Vec<ShiftBreak>,
 }
 
 /// The first line of each NIMBY id, by NIMBY id.
@@ -500,7 +525,9 @@ fn line_export(
 
 /// Export `lines`, or every line when `None`. `changed` compares with the
 /// import, or with `since` (fingerprints of an earlier state) when given;
-/// a line `since` does not hold counts as changed.
+/// a line `since` does not hold counts as changed. Shift continuity is
+/// checked over every exportable line, since a shift mixes lines, and the
+/// breaks that involve a wanted line are reported.
 #[must_use]
 pub fn export(
     project: &Project,
@@ -509,23 +536,144 @@ pub fn export(
 ) -> NimbyExport {
     let owners = owners(project);
     let mut export = NimbyExport::default();
-    let wanted = project
-        .lines
-        .iter()
-        .filter(|line| lines.is_none_or(|ids| ids.contains(&line.id)));
-    for line in wanted {
+    let mut timetables: Vec<(&Line, &str, LineTimetable)> = Vec::new();
+    for line in &project.lines {
+        let wanted = lines.is_none_or(|ids| ids.contains(&line.id));
         match exported(project, line, &owners) {
             Ok((id, timetable)) => {
-                export
-                    .lines
-                    .insert(id.to_string(), line_export(line, &timetable, since));
+                if wanted {
+                    export
+                        .lines
+                        .insert(id.to_string(), line_export(line, &timetable, since));
+                }
+                timetables.push((line, id, timetable));
             }
-            Err(reason) => export.not_exportable.push(SkippedLine {
+            Err(reason) if wanted => export.not_exportable.push(SkippedLine {
                 line: ObjectId::Line(line.id).to_string(),
                 name: line.name.clone(),
                 reason: reason.to_string(),
             }),
+            Err(_) => {}
         }
     }
+    let wanted_ids: HashSet<&str> = timetables
+        .iter()
+        .filter(|(line, _, _)| lines.is_none_or(|ids| ids.contains(&line.id)))
+        .map(|&(_, id, _)| id)
+        .collect();
+    export.broken_shifts = shift_breaks(&timetables)
+        .into_iter()
+        .filter(|b| {
+            wanted_ids.contains(b.line.as_str()) || wanted_ids.contains(b.next_line.as_str())
+        })
+        .collect();
     export
+}
+
+/// A run's arrival at its first stop and at its last stop, in week seconds
+/// from its departure (the end may pass the end of the week).
+#[derive(Debug, Clone, Copy)]
+struct RunSpan {
+    start: i64,
+    end: i64,
+}
+
+impl RunSpan {
+    /// The span of a run that departs its enter stop at `departure`, timed
+    /// by `template`. `None` for a run that wraps past the line's last stop.
+    fn of(template: &[(i64, i64)], departure: i64, (enter, exit): (usize, usize)) -> Option<Self> {
+        if exit < enter {
+            return None;
+        }
+        let (enter_arrival, enter_departure) = *template.get(enter)?;
+        let (exit_arrival, _) = *template.get(exit)?;
+        Some(Self {
+            start: departure - (enter_departure - enter_arrival),
+            end: departure + (exit_arrival - enter_departure),
+        })
+    }
+
+    /// Seconds from this run's end to `next`'s start, the shorter way round
+    /// the week.
+    fn gap_to(self, next: Self) -> i64 {
+        let half_week = SECONDS_PER_WEEK / 2;
+        (next.start - self.end + half_week).rem_euclid(SECONDS_PER_WEEK) - half_week
+    }
+}
+
+/// One run of a shift: its NIMBY line, and its span now and as imported.
+struct ShiftRun<'a> {
+    index: usize,
+    line: &'a str,
+    now: Option<RunSpan>,
+    imported: RunSpan,
+}
+
+/// The runs of each shift, by (schedule id, shift id), in run order.
+fn shift_runs<'a>(
+    timetables: &'a [(&'a Line, &'a str, LineTimetable)],
+) -> BTreeMap<(&'a str, &'a str), Vec<ShiftRun<'a>>> {
+    let mut shifts: BTreeMap<(&str, &str), Vec<ShiftRun>> = BTreeMap::new();
+    for (line, id, timetable) in timetables {
+        for ((imported_departure, run), departure) in
+            line.external_departures.iter().zip(&timetable.departures)
+        {
+            let (Some(enter), Some(exit)) = (run.enter_stop_idx, run.exit_stop_idx) else {
+                continue;
+            };
+            let Some(imported) =
+                RunSpan::of(&line.external_template, *imported_departure, (enter, exit))
+            else {
+                continue;
+            };
+            let now = departure
+                .and_then(|departure| RunSpan::of(&timetable.template, departure, (enter, exit)));
+            shifts
+                .entry((run.schedule_id.as_str(), run.shift_id.as_str()))
+                .or_default()
+                .push(ShiftRun {
+                    index: run.run_index,
+                    line: id,
+                    now,
+                    imported,
+                });
+        }
+    }
+    for runs in shifts.values_mut() {
+        runs.sort_by_key(|run| run.index);
+    }
+    shifts
+}
+
+/// Consecutive runs of a shift where the first now ends after the next
+/// starts, and later than it did at import (gaps the import already had are
+/// the save's own).
+fn shift_breaks(timetables: &[(&Line, &str, LineTimetable)]) -> Vec<ShiftBreak> {
+    let mut breaks = Vec::new();
+    for ((schedule_id, shift_id), runs) in shift_runs(timetables) {
+        for pair in runs.windows(2) {
+            let [run, next] = pair else { continue };
+            if next.index != run.index + 1 {
+                continue;
+            }
+            let (Some(now), Some(next_now)) = (run.now, next.now) else {
+                continue;
+            };
+            let gap_s = now.gap_to(next_now);
+            let imported_gap_s = run.imported.gap_to(next.imported);
+            if gap_s < 0 && gap_s < imported_gap_s {
+                breaks.push(ShiftBreak {
+                    schedule_id: schedule_id.to_string(),
+                    shift_id: shift_id.to_string(),
+                    run_index: run.index,
+                    line: run.line.to_string(),
+                    next_run_index: next.index,
+                    next_line: next.line.to_string(),
+                    gap_s,
+                    imported_gap_s,
+                });
+            }
+        }
+    }
+    breaks
 }

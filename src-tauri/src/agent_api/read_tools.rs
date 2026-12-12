@@ -15,15 +15,17 @@ use rmcp::{schemars, tool, tool_handler, tool_router, ErrorData, ServerHandler};
 use serde::{Deserialize, Serialize};
 
 use super::dto::{
-    self, ConflictDto, ConflictGroupDto, ConflictPage, CrossingDto, FolderDto, HistoryEntryDto,
-    Ids, JourneyDto, LegendDto, LineDto, LineSummaryDto, NodeDto, Page, ProjectSummary,
-    SectionDto, SettingsDto, UndoHistoryDto, ViewDto,
+    self, BlockDto, ConflictDto, ConflictGroupDto, ConflictPage, CrossingDto, FolderDto,
+    HistoryEntryDto, Ids, JourneyDto, LegendDto, LineDto, LineSummaryDto, NodeDto, Page,
+    ProjectSummary, SectionDto, SettingsDto, StationSectionDto, UndoHistoryDto, ViewDto,
 };
+use railgraph_core::import::nimby_sidecar::station_sections;
 use railgraph_core::conflict::{group_conflicts, Conflict, DEFAULT_MAX_CONFLICTS};
 use crate::conflicts::{self, ConflictInput};
 use super::presence::Presence;
 use crate::file_access::SharedRoots;
 use crate::project_state::{ProjectState, ReadView};
+use railgraph_core::ops::same_session_revs;
 
 /// Largest page any list tool returns.
 pub const MAX_PAGE_LIMIT: usize = 500;
@@ -40,7 +42,12 @@ const SERVER_NAME: &str = "railgraph";
 const SERVER_INSTRUCTIONS: &str = "Rail Graph project in the running app, shared live with its owner. \
 Read tools return JSON. Graph ids look like node:12@3 and edge:57@1; the @n part is a generation that \
 changes when the object at that index changes, so re-read ids after edits. Lines, views and folders use \
-line:<uuid>, view:<uuid> and folder:<uuid>. List tools page with limit (at most 500) and cursor. \
+line:<uuid>, view:<uuid> and folder:<uuid>. Ids and revs belong to one app session: after the app restarts, \
+read them again. list_nodes, list_sections, list_station_sections, get_journeys, get_conflicts, \
+get_station_crossings and export_nimby_timetable page with limit (at most 500) and cursor and return \
+next_cursor; a cursor holds the rev it was read at and is refused once the project changes, so start again \
+without one. list_lines, list_views, list_folders, list_projects and list_trash return everything at once. \
+Write tools take expected_rev to apply only to the project as read. \
 Write tools (edit_line, edit_schedule, edit_infrastructure, edit_layout, edit_folders, edit_views, \
 edit_settings, edit_legend, import, apply_ops) apply ops atomically as one step on the undo stack the \
 owner shares; an error result means nothing changed. manage_projects opens, creates, copies and deletes \
@@ -212,46 +219,90 @@ impl TimeWindow {
     }
 }
 
-/// Offset and size of one page.
+/// Separator of a cursor's rev and offset.
+const CURSOR_SEPARATOR: char = ':';
+
+/// A page cursor: the next item's offset, at the rev its list was read at.
+pub(super) fn cursor(rev: u64, offset: usize) -> String {
+    format!("{rev}{CURSOR_SEPARATOR}{offset}")
+}
+
+/// Offset and size of one page, and the rev of the list the cursor pages.
 pub(super) struct PageRequest {
     offset: usize,
     limit: usize,
+    cursor_rev: Option<u64>,
 }
 
 impl PageRequest {
     pub(super) fn parse(limit: Option<usize>, cursor: Option<&str>) -> Result<Self, String> {
-        let limit = limit.unwrap_or(DEFAULT_PAGE_LIMIT);
+        Self::parse_with_default(limit, cursor, DEFAULT_PAGE_LIMIT)
+    }
+
+    /// Like [`Self::parse`], with `default_limit` when `limit` is not given.
+    pub(super) fn parse_with_default(
+        limit: Option<usize>,
+        cursor: Option<&str>,
+        default_limit: usize,
+    ) -> Result<Self, String> {
+        let limit = limit.unwrap_or(default_limit);
         if limit == 0 || limit > MAX_PAGE_LIMIT {
             return Err(format!("limit must be 1 to {MAX_PAGE_LIMIT}, got {limit}"));
         }
-        let offset = match cursor {
-            Some(cursor) => cursor
-                .parse()
-                .map_err(|_| format!("invalid cursor '{cursor}'"))?,
-            None => 0,
+        let Some(cursor) = cursor else {
+            return Ok(Self {
+                offset: 0,
+                limit,
+                cursor_rev: None,
+            });
         };
-        Ok(Self { offset, limit })
+        let invalid = || format!("invalid cursor '{cursor}': pass next_cursor from the previous page unchanged");
+        let (rev, offset) = cursor.split_once(CURSOR_SEPARATOR).ok_or_else(invalid)?;
+        Ok(Self {
+            offset: offset.parse().map_err(|_| invalid())?,
+            limit,
+            cursor_rev: Some(rev.parse().map_err(|_| invalid())?),
+        })
+    }
+
+    /// Whether this is the first page (no cursor given).
+    pub(super) fn is_first(&self) -> bool {
+        self.cursor_rev.is_none()
+    }
+
+    /// Refuse a cursor made at another rev than `rev`, where the list may
+    /// have shifted.
+    pub(super) fn check_rev(&self, rev: u64) -> Result<(), String> {
+        match self.cursor_rev {
+            Some(then) if !same_session_revs(then, rev) => Err(format!(
+                "the cursor is from another app session (the project is at rev {rev}): start again without a cursor"
+            )),
+            Some(then) if then != rev => Err(format!(
+                "the project changed since this list was read (rev {then}, now {rev}): start again without a cursor"
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// The page's index range within `len` items and the cursor for the
-    /// next page.
-    pub(super) fn bounds(&self, len: usize) -> (std::ops::Range<usize>, Option<String>) {
+    /// next page of the list read at `rev`.
+    pub(super) fn bounds(&self, len: usize, rev: u64) -> (std::ops::Range<usize>, Option<String>) {
         let start = self.offset.min(len);
         let end = start.saturating_add(self.limit).min(len);
-        let next = (end < len).then(|| end.to_string());
+        let next = (end < len).then(|| cursor(rev, end));
         (start..end, next)
     }
 
     /// The page's slice of `items` and the cursor for the next page.
-    fn slice<'a, T>(&self, items: &'a [T]) -> (&'a [T], Option<String>) {
-        let (range, next) = self.bounds(items.len());
+    fn slice<'a, T>(&self, items: &'a [T], rev: u64) -> (&'a [T], Option<String>) {
+        let (range, next) = self.bounds(items.len(), rev);
         (&items[range], next)
     }
 
     /// The page of `items`, with their total.
-    fn page<T>(&self, mut items: Vec<T>) -> Page<T> {
+    fn page<T>(&self, mut items: Vec<T>, rev: u64) -> Page<T> {
         let total = items.len();
-        let (range, next_cursor) = self.bounds(total);
+        let (range, next_cursor) = self.bounds(total, rev);
         Page {
             total,
             items: items.drain(range).collect(),
@@ -337,6 +388,8 @@ struct Detection {
     generations: railgraph_core::ops::IdGenerations,
     graph: railgraph_core::models::RailwayGraph,
     edges: Option<Vec<usize>>,
+    /// The rev of the project the run read.
+    rev: u64,
 }
 
 pub(super) async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, ErrorData> {
@@ -431,7 +484,19 @@ impl AgentServer {
                 distance: edge.weight().distance,
                 default_platform_from: edge.weight().default_platform_source,
                 default_platform_to: edge.weight().default_platform_target,
+                blocks: edge.weight().blocks.iter().map(BlockDto::new).collect(),
             })
+            .collect()
+    }
+
+    fn station_sections(view: &ReadView) -> Vec<StationSectionDto> {
+        let ids = Ids {
+            generations: view.generations,
+            graph: &view.project.graph,
+        };
+        station_sections(&view.project.graph)
+            .iter()
+            .map(|section| StationSectionDto::new(&ids, section.from, section.to, &section.edges))
             .collect()
     }
 
@@ -468,12 +533,14 @@ impl AgentServer {
         let day = parse_day(params.day.as_deref())?;
         let window = TimeWindow::parse(params.from.as_deref(), params.to.as_deref())?;
         let page = PageRequest::parse(params.limit, params.cursor.as_deref())?;
-        let (input, line_ids, generations) = self.state.read(|view| {
+        let (input, line_ids, generations, rev) = self.state.read(|view| {
+            page.check_rev(view.rev)?;
             let line_ids = parse_line_ids(view, params.line_ids.as_deref())?;
             Ok::<_, String>((
                 ConflictInput::from_project(view.project),
                 line_ids,
                 view.generations.clone(),
+                view.rev,
             ))
         })?;
         let lines: Vec<_> = input
@@ -493,7 +560,7 @@ impl AgentServer {
             generations: &generations,
             graph: &input.graph,
         };
-        let (items, next_cursor) = page.slice(&journeys);
+        let (items, next_cursor) = page.slice(&journeys, rev);
         Ok(Page {
             total: journeys.len(),
             items: items.iter().map(|j| JourneyDto::new(&ids, j)).collect(),
@@ -505,17 +572,19 @@ impl AgentServer {
     fn detect(
         &self,
         day: Option<&str>,
-        line_ids: Option<&[String]>,
-        edge_ids: Option<&[String]>,
+        (line_ids, edge_ids): (Option<&[String]>, Option<&[String]>),
         cap: usize,
+        page: &PageRequest,
     ) -> Result<Detection, String> {
         let day = parse_day(day)?;
-        let (input, line_ids, edges, generations) = self.state.read(|view| {
+        let (input, line_ids, edges, generations, rev) = self.state.read(|view| {
+            page.check_rev(view.rev)?;
             Ok::<_, String>((
                 ConflictInput::from_project(view.project),
                 parse_line_ids(view, line_ids)?,
                 parse_edge_ids(view, edge_ids)?,
                 view.generations.clone(),
+                view.rev,
             ))
         })?;
         let report = conflicts::detect(
@@ -531,6 +600,7 @@ impl AgentServer {
             generations,
             graph: input.graph,
             edges,
+            rev,
         })
     }
 
@@ -577,18 +647,18 @@ impl AgentServer {
         matching
     }
 
-    fn detect_for(&self, params: &ConflictsParams, cap: usize) -> Result<Detection, String> {
+    fn detect_for(&self, params: &ConflictsParams, query: &ConflictQuery, cap: usize) -> Result<Detection, String> {
         self.detect(
             params.day.as_deref(),
-            params.line_ids.as_deref(),
-            params.edge_ids.as_deref(),
+            (params.line_ids.as_deref(), params.edge_ids.as_deref()),
             cap,
+            &query.page,
         )
     }
 
     fn conflicts_page(&self, params: &ConflictsParams) -> Result<ConflictPage<ConflictDto>, String> {
         let query = ConflictQuery::parse(params)?;
-        let detection = self.detect_for(params, query.cap)?;
+        let detection = self.detect_for(params, &query, query.cap)?;
         let truncated = detection.report.conflicts.len() >= query.cap;
         let matching = Self::matching_conflicts(&detection, &query);
         let mut counts_by_type = BTreeMap::new();
@@ -601,7 +671,7 @@ impl AgentServer {
             generations: &detection.generations,
             graph: &detection.graph,
         };
-        let (items, next_cursor) = query.page.slice(&matching);
+        let (items, next_cursor) = query.page.slice(&matching, detection.rev);
         Ok(ConflictPage {
             total: matching.len(),
             truncated,
@@ -622,7 +692,7 @@ impl AgentServer {
         params: &ConflictsParams,
     ) -> Result<ConflictPage<ConflictGroupDto>, String> {
         let query = ConflictQuery::parse(params)?;
-        let detection = self.detect_for(params, MAX_CONFLICT_CAP)?;
+        let detection = self.detect_for(params, &query, MAX_CONFLICT_CAP)?;
         let matching = Self::matching_conflicts(&detection, &query);
         let mut groups = group_conflicts(matching.iter().copied());
         let truncated =
@@ -638,7 +708,7 @@ impl AgentServer {
             generations: &detection.generations,
             graph: &detection.graph,
         };
-        let (items, next_cursor) = query.page.slice(&groups);
+        let (items, next_cursor) = query.page.slice(&groups, detection.rev);
         Ok(ConflictPage {
             total: groups.len(),
             truncated,
@@ -659,12 +729,13 @@ impl AgentServer {
             report,
             generations,
             graph,
+            rev,
             ..
         } = self.detect(
             params.day.as_deref(),
-            params.line_ids.as_deref(),
-            None,
+            (params.line_ids.as_deref(), None),
             DEFAULT_MAX_CONFLICTS,
+            &page,
         )?;
         let mut matching: Vec<_> = report
             .crossings
@@ -678,7 +749,7 @@ impl AgentServer {
             generations: &generations,
             graph: &graph,
         };
-        let (items, next_cursor) = page.slice(&matching);
+        let (items, next_cursor) = page.slice(&matching, rev);
         Ok(Page {
             total: matching.len(),
             items: items
@@ -697,25 +768,29 @@ impl AgentServer {
         json_result(&self.state.read(Self::summary))
     }
 
-    #[tool(description = "List stations and junctions with ids, platforms and positions. Filter by name part, kind or passing_loop. Paged.")]
+    #[tool(description = "List stations and junctions with ids, platforms (names, plus platform_details with length_m and arrive_from), positions, NIMBY ids and, for junctions, grade_separated. Filter by name part, kind or passing_loop. Paged.")]
     async fn list_nodes(
         &self,
         Parameters(params): Parameters<ListNodesParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        respond(PageRequest::parse(params.limit, params.cursor.as_deref()).map(|page| {
-            let nodes = self.state.read(|view| Self::nodes(view, &params));
-            page.page(nodes)
+        respond(PageRequest::parse(params.limit, params.cursor.as_deref()).and_then(|page| {
+            self.state.read(|view| {
+                page.check_rev(view.rev)?;
+                Ok(page.page(Self::nodes(view, &params), view.rev))
+            })
         }))
     }
 
-    #[tool(description = "List track sections (graph edges) with ids, end nodes, track directions, distance and default platforms. Paged.")]
+    #[tool(description = "List track sections (graph edges) with ids, end nodes, track directions, distance, default platforms and block signals. A section can end at a junction or a passing loop; list_station_sections gives the station-to-station chains a NIMBY sidecar names. Paged.")]
     async fn list_sections(
         &self,
         Parameters(params): Parameters<ListSectionsParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        respond(PageRequest::parse(params.limit, params.cursor.as_deref()).map(|page| {
-            let sections = self.state.read(Self::sections);
-            page.page(sections)
+        respond(PageRequest::parse(params.limit, params.cursor.as_deref()).and_then(|page| {
+            self.state.read(|view| {
+                page.check_rev(view.rev)?;
+                Ok(page.page(Self::sections(view), view.rev))
+            })
         }))
     }
 
@@ -726,7 +801,7 @@ impl AgentServer {
         json_result(&serde_json::json!({ "lines": lines }))
     }
 
-    #[tool(description = "One line in full: schedule, routes (section ids, tracks, platforms, times) and manual departures.")]
+    #[tool(description = "One line in full: schedule, routes (section ids, tracks, platforms, times), manual departures, NIMBY line id, train length, minimum turnaround and fleet in the save.")]
     async fn get_line(
         &self,
         Parameters(params): Parameters<GetLineParams>,
@@ -746,6 +821,27 @@ impl AgentServer {
         json_result(&serde_json::json!({ "views": views }))
     }
 
+    #[tool(description = "List the station-to-station chains a NIMBY sidecar section names, the way the sidecar import matches them: each pair of stations (not passing loops, or with a NIMBY id) joined by sections through passing loops and junctions only, with the section ids in order from `from`, the summed distance and both stations' NIMBY ids. A pair whose route passes another stopping station is not listed. Paged.")]
+    async fn list_station_sections(
+        &self,
+        Parameters(params): Parameters<ListSectionsParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let page = match PageRequest::parse(params.limit, params.cursor.as_deref()) {
+            Ok(page) => page,
+            Err(message) => return respond::<()>(Err(message)),
+        };
+        let state = Arc::clone(&self.state);
+        respond(
+            run_blocking(move || {
+                state.read(|view| {
+                    page.check_rev(view.rev)?;
+                    Ok(page.page(Self::station_sections(view), view.rev))
+                })
+            })
+            .await?,
+        )
+    }
+
     #[tool(description = "List line folders with ids, parents and sort order.")]
     async fn list_folders(&self) -> Result<CallToolResult, ErrorData> {
         let folders: Vec<FolderDto> =
@@ -753,7 +849,7 @@ impl AgentServer {
         json_result(&serde_json::json!({ "folders": folders }))
     }
 
-    #[tool(description = "Project settings: track handedness, line sort mode, node distance, conflict separation and margins.")]
+    #[tool(description = "Project settings: track handedness, line sort mode, node distance, conflict separation, margins, minimum headway, junction clearance and whether new nodes are laid out automatically.")]
     async fn get_settings(&self) -> Result<CallToolResult, ErrorData> {
         json_result(&self.state.read(|view| SettingsDto::new(&view.project.settings)))
     }
@@ -1027,5 +1123,58 @@ pub mod tests {
         assert!(window.contains(at(0, 30)));
         assert!(!window.contains(at(12, 0)));
         assert!(TimeWindow::parse(Some("25:00"), None).is_err());
+    }
+
+    #[test]
+    fn read_tools_show_the_nimby_sidecar_fields() {
+        use railgraph_core::models::{BlockBoundary, BlockDirection, Junction, Junctions};
+
+        let mut project = crowded_single_track(1);
+        let arna = project.graph.get_station_index("Arna").expect("arna");
+        if let Some(station) = project.graph.graph[arna].as_station_mut() {
+            station.platforms[0].length_m = Some(220.0);
+            station.platforms[0].arrive_from = vec!["0x1".to_string()];
+        }
+        let edge = project.graph.graph.edge_indices().next().expect("edge");
+        project.graph.graph[edge].blocks = vec![BlockBoundary {
+            at_km: 4.0,
+            track: 0,
+            direction: BlockDirection::Forward,
+            signal_id: Some("3101.2".to_string()),
+        }];
+        project.graph.add_junction(Junction {
+            name: Some("Bergen fork".to_string()),
+            position: None,
+            routing_rules: Vec::new(),
+            label_position: None,
+            external_id: None,
+            grade_separated: true,
+        });
+        let line = &mut project.lines[0];
+        line.external_id = Some("0x10".to_string());
+        line.train_length_m = Some(180.0);
+        line.min_turnaround_s = Some(600);
+        line.fleet_in_save = Some(4);
+        let line_id = ObjectId::Line(line.id).to_string();
+        let (state, _events) = state_with_events(project);
+
+        let (nodes, sections, line, settings) = state.read(|view| {
+            let nodes = serde_json::to_value(AgentServer::nodes(view, &ListNodesParams::default())).expect("nodes");
+            let sections = serde_json::to_value(AgentServer::sections(view)).expect("sections");
+            let line = serde_json::to_value(AgentServer::line(view, &line_id).expect("line")).expect("line");
+            let settings = serde_json::to_value(SettingsDto::new(&view.project.settings)).expect("settings");
+            (nodes, sections, line, settings)
+        });
+        let arna = nodes.as_array().expect("nodes").iter().find(|n| n["name"] == "Arna").expect("arna");
+        assert_eq!(arna["platform_details"][0], serde_json::json!({"name": arna["platforms"][0], "length_m": 220.0, "arrive_from": ["0x1"]}));
+        assert!(arna.get("grade_separated").is_none(), "stations have no grade_separated");
+        let fork = nodes.as_array().expect("nodes").iter().find(|n| n["kind"] == "junction").expect("junction");
+        assert_eq!(fork["grade_separated"], true);
+        assert_eq!(sections[0]["blocks"], serde_json::json!([{"at_km": 4.0, "track": 0, "direction": "forward", "signal_id": "3101.2"}]));
+        assert_eq!(
+            (line["external_id"].clone(), line["train_length_m"].clone(), line["min_turnaround_s"].clone(), line["fleet_in_save"].clone()),
+            ("0x10".into(), 180.0.into(), 600.into(), 4.into())
+        );
+        assert_eq!(settings["auto_layout_enabled"], true);
     }
 }

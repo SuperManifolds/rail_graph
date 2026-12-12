@@ -121,7 +121,7 @@ impl AgentServer {
         ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<ManageProjectsParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.commit_as_agent(&ctx, vec![Op::Project(params.op)], None)
+        self.commit_as_agent(&ctx, vec![Op::Project(params.op)], None, None)
             .await
     }
 
@@ -140,7 +140,8 @@ impl AgentServer {
             id,
             path: params.path,
         };
-        self.commit_as_agent(&ctx, vec![Op::Project(op)], None).await
+        self.commit_as_agent(&ctx, vec![Op::Project(op)], None, None)
+            .await
     }
 
     #[tool(description = "Put a deleted project back among the saved projects. Returns its project id.")]
@@ -152,6 +153,7 @@ impl AgentServer {
         let op = ProjectOp::RestoreFromTrash {
             entry: params.entry,
         };
-        self.commit_as_agent(&ctx, vec![Op::Project(op)], None).await
+        self.commit_as_agent(&ctx, vec![Op::Project(op)], None, None)
+            .await
     }
 }

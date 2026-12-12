@@ -40,7 +40,7 @@ const WRITE_TOOLS: [&str; 15] = [
     "redo",
 ];
 const UI_TOOLS: [&str; 3] = ["get_ui_state", "ui_action", "agent_status"];
-const READ_TOOLS: [&str; 18] = [
+const READ_TOOLS: [&str; 19] = [
     "get_project_summary",
     "list_nodes",
     "list_sections",
@@ -54,12 +54,18 @@ const READ_TOOLS: [&str; 18] = [
     "get_journeys",
     "get_conflicts",
     "get_station_crossings",
+    "list_station_sections",
     "list_projects",
     "list_trash",
     "analyze_csv",
     "solve_timetable",
     "export_nimby_timetable",
 ];
+
+/// Stop a test server and wait for its listener to close.
+fn stop(handle: server::ServerHandle) {
+    tauri::async_runtime::block_on(handle.stop_and_wait());
+}
 
 /// Presence over a fake app with one focused main window, `main`.
 fn presence() -> (Arc<FakeHost>, Arc<Presence>) {
@@ -197,7 +203,7 @@ fn server_requires_token_rejects_browsers_and_serves_read_tools() {
     assert_eq!(content["sections"], 2);
     assert_eq!(content["lines"], 1);
 
-    handle.stop();
+    stop(handle);
 }
 
 /// A `tools/call` request with the client's name in `_meta`, as stateless MCP
@@ -267,7 +273,7 @@ fn edit_line_commits_one_agent_undo_entry() {
         Some(1)
     );
 
-    handle.stop();
+    stop(handle);
 }
 
 #[test]
@@ -324,7 +330,7 @@ fn edit_infrastructure_round_trips_and_stale_ids_fail() {
     assert_eq!(labels.len(), 3, "history: {history}");
     assert!(labels.iter().any(|label| label == "agent: Rename Arna"));
 
-    handle.stop();
+    stop(handle);
 }
 
 #[test]
@@ -398,7 +404,7 @@ fn edit_folders_round_trips_and_file_tools_need_a_root() {
     assert_eq!(undo.len(), 3, "history: {history}");
     assert_eq!(undo[2]["label"], "agent: Add Vossebanen folder");
 
-    handle.stop();
+    stop(handle);
 }
 
 #[test]
@@ -480,16 +486,27 @@ fn ui_tools_reach_windows_and_feed_the_activity_log() {
     let page = &paged["result"]["structuredContent"];
     assert_eq!(page["total"], 3, "nodes: {paged}");
     assert_eq!(page["items"].as_array().map(Vec::len), Some(2));
-    assert_eq!(page["next_cursor"], "2");
+    assert_eq!(page["next_cursor"], "0:2", "the cursor holds the rev");
     let sections = call(47, "list_sections", serde_json::json!({"limit": 5}));
     assert_eq!(sections["result"]["structuredContent"]["total"], 2, "sections: {sections}");
     assert!(sections["result"]["structuredContent"]["next_cursor"].is_null());
+    let chains = call(48, "list_station_sections", serde_json::json!({"limit": 1}));
+    let chains = &chains["result"]["structuredContent"];
+    assert_eq!(chains["total"], 2, "Bergen - Arna and Arna - Voss: {chains}");
+    assert_eq!((chains["items"][0]["from_name"].clone(), chains["items"][0]["to_name"].clone()), ("Bergen".into(), "Arna".into()));
+    assert_eq!(chains["items"][0]["distance_km"], 8.0);
+    let rename = serde_json::json!({"group": "settings", "op": "SetStationMargin", "seconds": 45});
+    let renamed = call(49, "apply_ops", serde_json::json!({"ops": [rename], "label": "Margin"}));
+    assert_eq!(renamed["result"]["isError"], false, "apply: {renamed}");
+    let old_cursor = call(50, "list_nodes", serde_json::json!({"limit": 2, "cursor": "0:2"}));
+    assert_eq!(old_cursor["result"]["isError"], true, "a cursor from before a change: {old_cursor}");
+    assert!(old_cursor["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("start again"));
 
     let kinds: Vec<ActivityKind> = presence.activity().iter().map(|entry| entry.kind).collect();
-    assert_eq!(kinds, [ActivityKind::UiAction, ActivityKind::Status]);
+    assert_eq!(kinds, [ActivityKind::UiAction, ActivityKind::Status, ActivityKind::Commit]);
     assert_eq!(presence.activity()[1].source, "agent:railgraph-test");
 
-    handle.stop();
+    stop(handle);
 }
 
 #[test]
@@ -550,7 +567,7 @@ fn agent_commits_and_project_file_ops_show_in_the_activity_log() {
     assert_eq!(last.message, "ProjectOp::DeleteProject");
     assert_eq!(last.touched, vec![copy]);
 
-    handle.stop();
+    stop(handle);
 }
 
 #[test]
@@ -603,7 +620,7 @@ fn import_tool_reads_a_sidecar_only_inside_the_file_roots() {
     let refused = call(63, outside_apply);
     assert_eq!(refused["result"]["isError"], true, "apply outside the roots: {refused}");
 
-    handle.stop();
+    stop(handle);
     std::fs::remove_dir_all(&base).ok();
 }
 
@@ -648,7 +665,7 @@ fn get_conflicts_groups_and_caps_over_http() {
     let refused = call(42, serde_json::json!({"cap": 0}));
     assert_eq!(refused["result"]["isError"], true, "refused: {refused}");
 
-    handle.stop();
+    stop(handle);
 }
 
 /// Two hourly lines Bergen - Arna - Voss on single track, both leaving each
@@ -699,12 +716,17 @@ fn solve_timetable_proposes_ops_that_apply_ops_takes() {
     let project = clashing_single_track_lines();
     let line_ids: Vec<String> = project.lines.iter().map(|l| format!("line:{}", l.id)).collect();
     let (state, _events) = state_with_events(project);
-    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, TOKEN)).expect("start");
+    let handle = tauri::async_runtime::block_on(server::start(Arc::clone(&state), SharedRoots::default(), presence().1, 0, TOKEN)).expect("start");
     let (auth_name, auth_value) = authorized();
     let auth = [(auth_name, auth_value.as_str())];
     let call = |id, name, arguments: serde_json::Value| {
         json(&post(handle.addr, &tool_call(id, name, &arguments), &auth))
     };
+    let running = state.try_begin_solve().expect("no solve runs yet");
+    let busy = call(69, "solve_timetable", serde_json::json!({"line_ids": line_ids, "time_limit_s": 20}));
+    assert_eq!(busy["result"]["isError"], true, "a second solve: {busy}");
+    assert!(busy["result"]["content"][0]["text"].as_str().unwrap_or_default().starts_with("busy"));
+    drop(running);
     let conflicts = |id| {
         let found = call(id, "get_conflicts", serde_json::json!({"line_ids": line_ids, "cap": 1000}));
         found["result"]["structuredContent"]["total"].as_u64().expect("total")
@@ -726,14 +748,25 @@ fn solve_timetable_proposes_ops_that_apply_ops_takes() {
     let history = call(72, "get_undo_history", serde_json::json!({}));
     assert_eq!(history["result"]["structuredContent"]["undo"].as_array().map(Vec::len), Some(0), "solving applies nothing");
 
-    let applied = call(73, "apply_ops", serde_json::json!({"ops": ops, "label": "Solved timetable"}));
+    assert_eq!(content["unchanged"], false);
+    let solved_at = content["rev"].as_u64().expect("the rev it solved at");
+    let apply = serde_json::json!({"ops": ops, "label": "Solved timetable", "expected_rev": solved_at});
+    let applied = call(73, "apply_ops", apply.clone());
     assert_eq!(applied["result"]["isError"], false, "apply: {applied}");
     assert_eq!(conflicts(74), 0);
+    let twice = call(76, "apply_ops", apply);
+    assert_eq!(twice["result"]["isError"], true, "the same proposal again: {twice}");
+    assert!(twice["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("not the expected rev"));
+
+    let again = call(77, "solve_timetable", serde_json::json!({"line_ids": line_ids, "time_limit_s": 20}));
+    let again = &again["result"]["structuredContent"];
+    assert_eq!((again["unchanged"].clone(), again["ops"].as_array().map(Vec::len)), (true.into(), Some(0)), "solve: {again}");
+    assert!(again["note"].as_str().is_some_and(|note| note.contains("nothing to apply")), "solve: {again}");
 
     let unknown = call(75, "solve_timetable", serde_json::json!({"line_ids": ["line:00000000-0000-0000-0000-000000000000"]}));
     assert_eq!(unknown["result"]["isError"], true, "unknown line: {unknown}");
 
-    handle.stop();
+    stop(handle);
 }
 
 #[test]
@@ -806,12 +839,34 @@ fn export_nimby_timetable_returns_changes_since_the_import_or_a_rev() {
 
     let first_page = export(86, serde_json::json!({"limit": 1}));
     assert_eq!(first_page["lines"].as_object().map(serde_json::Map::len), Some(1));
-    assert_eq!(first_page["next_cursor"], "1");
-    let second_page = export(87, serde_json::json!({"limit": 1, "cursor": "1"}));
+    let cursor = format!("{shifted_rev}:1");
+    assert_eq!(first_page["next_cursor"], cursor.as_str());
+    assert_eq!(first_page["broken_shifts_total"], 0, "a 240 s shift keeps every shift");
+    let second_page = export(87, serde_json::json!({"limit": 1, "cursor": cursor}));
     assert!(second_page["lines"].get("0x11").is_some());
+
+    let other_session = call(89, "export_nimby_timetable", serde_json::json!({"since_rev": railgraph_core::ops::first_rev(7)}));
+    assert_eq!(other_session["result"]["isError"], true, "since_rev from another session: {other_session}");
+    assert!(other_session["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("another app session"));
 
     let one = export(88, serde_json::json!({"line_ids": [r40]}));
     assert_eq!(one["total"], 1);
 
-    handle.stop();
+    stop(handle);
+}
+
+#[test]
+fn a_stopped_server_frees_its_port_for_a_restart_at_once() {
+    let (state, _events) = state_with_events(fixture());
+    let start = |port| {
+        tauri::async_runtime::block_on(server::start(Arc::clone(&state), SharedRoots::default(), presence().1, port, TOKEN))
+    };
+    let first = start(0).expect("start");
+    let port = first.addr.port();
+    let in_use = start(port).map(|handle| handle.addr);
+    assert!(in_use.is_err_and(|e| e.contains(&format!("127.0.0.1:{port}"))), "a taken port is an error");
+    stop(first);
+    let second = start(port).expect("the same port binds again right after the stop");
+    assert_eq!(second.addr.port(), port);
+    stop(second);
 }

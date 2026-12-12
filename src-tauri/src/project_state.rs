@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -14,14 +15,16 @@ use base64::Engine;
 use railgraph_core::export::nimby::{self, Fingerprint};
 use railgraph_core::models::{Project, UndoEntry, UndoManager, ViewportState, WindowLayout};
 use railgraph_core::ops::{
-    self, imported, new_project, run_commit_hooks, saved_as, with_default_view, ApplyCtx, FieldSet,
-    FileSource, GenerationsDelta, HookBaseline, IdGenerations, ObjectId, Op, OpError, OpOutcome,
-    ProjectData, ProjectField, ProjectOp, Source,
+    self, first_rev, imported, new_project, run_commit_hooks, same_session_revs, saved_as,
+    with_default_view, ApplyCtx, FieldSet, FileSource, GenerationsDelta, HookBaseline,
+    IdGenerations, ObjectId, Op, OpError, OpOutcome, ProjectData, ProjectField, ProjectOp, Source,
+    MAX_SESSION_EPOCH,
 };
 use serde::Serialize;
+use tokio_util::sync::CancellationToken;
 
 use crate::file_access::FileAccess;
-use crate::library::{unix_now, ProjectLibrary};
+use crate::library::{unix_now, write_atomically, ProjectLibrary};
 
 /// Tauri event name for every project change.
 pub const PROJECT_CHANGED_EVENT: &str = "project-changed";
@@ -118,6 +121,12 @@ impl ExportHistory {
     /// # Errors
     /// When `rev` is after `current`, or older than the oldest kept change.
     pub fn at(&self, rev: u64, current: u64) -> Result<ExportFingerprints, String> {
+        if !same_session_revs(rev, current) {
+            return Err(format!(
+                "since_rev {rev} is from another app session (the project is at rev {current}): \
+                 export without since_rev to compare with the import"
+            ));
+        }
         if rev > current {
             return Err(format!(
                 "since_rev {rev} is ahead of the project, which is at rev {current}"
@@ -154,6 +163,8 @@ struct Inner {
     rev: u64,
     generations: IdGenerations,
     export_history: ExportHistory,
+    /// The rev at which the open project was opened; every replace moves it.
+    opened_rev: u64,
 }
 
 struct PendingSave {
@@ -171,7 +182,7 @@ struct Saver {
 
 fn write_project_file(dir: &std::path::Path, save: &PendingSave) {
     let path = dir.join(format!("{}.rgproject", save.id));
-    if let Err(e) = std::fs::write(&path, &save.bytes) {
+    if let Err(e) = write_atomically(&path, &save.bytes) {
         log::error!("Failed to save project {}: {e}", save.id);
     }
 }
@@ -245,6 +256,60 @@ pub struct ProjectState {
     events: mpsc::Sender<ProjectChanged>,
     saver: Saver,
     library: Option<ProjectLibrary>,
+    /// Set while a timetable solve runs; one runs at a time.
+    solving: Arc<AtomicBool>,
+}
+
+/// What a commit checks before it changes the project.
+#[derive(Debug, Clone, Default)]
+pub struct CommitGuard {
+    /// The rev the caller read the project at; the commit fails with
+    /// `StaleRev` when the project has moved on.
+    pub expected_rev: Option<u64>,
+    /// Cancelled when the caller no longer wants the result (an MCP request
+    /// that was cancelled, or a server that stopped); a heavy commit then
+    /// applies nothing.
+    pub cancel: Option<CancellationToken>,
+}
+
+impl CommitGuard {
+    /// Fail when the project is not at the expected rev.
+    fn check_rev(&self, current: u64) -> Result<(), OpError> {
+        match self.expected_rev {
+            Some(expected) if expected != current => Err(OpError::StaleRev { expected, current }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Fail when the caller cancelled.
+    fn check_cancelled(&self) -> Result<(), OpError> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(OpError::Aborted(
+                "the request was cancelled or the agent API stopped before the change was applied"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Holds the solve slot while a solve runs; dropping it frees the slot.
+pub struct SolveSlot(Arc<AtomicBool>);
+
+impl Drop for SolveSlot {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// A random epoch for this app session, so revs and ids from another
+/// session are recognised.
+fn random_session_epoch() -> u32 {
+    rand::random_range(1..MAX_SESSION_EPOCH)
 }
 
 fn encode_field(project: &Project, field: ProjectField) -> Result<Vec<u8>, String> {
@@ -270,7 +335,9 @@ fn encode_fields(project: &Project, fields: FieldSet) -> Result<BTreeMap<String,
         .collect()
 }
 
-/// Apply `ops` in order through `ctx`, fold their outcomes, then run the
+/// Apply `ops` in order through `ctx` (an op naming a node or edge an earlier
+/// op of the batch removed or replaced fails as stale), fold their outcomes,
+/// then run the
 /// commit hooks (topology relayout, view regeneration, sort-index init) so
 /// their changes join the same commit. Stops at the first error, leaving
 /// `project` partly changed; callers restore or discard it.
@@ -279,10 +346,7 @@ fn encode_fields(project: &Project, fields: FieldSet) -> Result<BTreeMap<String,
 /// The first op error.
 pub fn apply_all(project: &mut Project, ctx: &ApplyCtx, ops: &[Op]) -> Result<OpOutcome, OpError> {
     let baseline = HookBaseline::of(project);
-    let mut outcome = OpOutcome::default();
-    for op in ops {
-        outcome.merge(ops::apply(project, op, ctx)?);
-    }
+    let mut outcome = ops::apply_batch(project, ops, ctx)?;
     let baseline = if outcome.laid_out {
         baseline.keeping_layout()
     } else {
@@ -340,19 +404,42 @@ pub fn is_heavy(op: &Op) -> bool {
     )
 }
 
+/// Fail when the project opened at `opened_rev` is no longer the open one.
+fn check_same_project(opened_rev: u64, now_opened_rev: u64) -> Result<(), OpError> {
+    if opened_rev == now_opened_rev {
+        return Ok(());
+    }
+    Err(OpError::Aborted(
+        "another project was opened while the op ran".to_string(),
+    ))
+}
+
 enum HistoryStep {
     Undo,
     Redo,
 }
 
 impl ProjectState {
-    /// Create the state and start its emitter thread, which hands every
-    /// `project-changed` payload to `sink` in rev order. `library` holds the
-    /// project files; `None` disables saving and project-file ops.
+    /// Create the state for a new app session and start its emitter thread,
+    /// which hands every `project-changed` payload to `sink` in rev order.
+    /// `library` holds the project files; `None` disables saving and
+    /// project-file ops. The session gets a random epoch: revs start at its
+    /// first rev and ids carry its generations.
     pub fn new(
         project: Project,
         sink: impl Fn(ProjectChanged) + Send + 'static,
         library: Option<ProjectLibrary>,
+    ) -> Arc<Self> {
+        Self::in_session(project, sink, library, random_session_epoch())
+    }
+
+    /// Like [`Self::new`], in the session with `epoch` (below
+    /// `MAX_SESSION_EPOCH`).
+    pub fn in_session(
+        project: Project,
+        sink: impl Fn(ProjectChanged) + Send + 'static,
+        library: Option<ProjectLibrary>,
+        epoch: u32,
     ) -> Arc<Self> {
         let (events, receiver) = mpsc::channel::<ProjectChanged>();
         std::thread::Builder::new()
@@ -365,19 +452,36 @@ impl ProjectState {
             .expect("spawn project event thread");
         let save_dir = library.as_ref().map(|library| library.projects_dir().to_path_buf());
         let project = with_default_view(project);
-        let export_history = ExportHistory::starting_at(0, &project);
+        let generations = IdGenerations::for_session(epoch);
+        let rev = first_rev(generations.epoch());
+        let export_history = ExportHistory::starting_at(rev, &project);
         Arc::new(Self {
             inner: Mutex::new(Inner {
                 project,
                 undo: UndoManager::default(),
-                rev: 0,
-                generations: IdGenerations::default(),
+                rev,
+                generations,
                 export_history,
+                opened_rev: rev,
             }),
             events,
             saver: Saver::new(save_dir),
             library,
+            solving: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Take the solve slot, or `None` while another solve holds it.
+    pub fn try_begin_solve(&self) -> Option<SolveSlot> {
+        self.solving
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| SolveSlot(Arc::clone(&self.solving)))
+    }
+
+    /// Write any pending save now, for example when the app quits.
+    pub fn flush_saves(&self) {
+        self.saver.flush();
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -490,8 +594,25 @@ impl ProjectState {
         label: &str,
         ops: &[Op],
     ) -> Result<CommitResult, OpError> {
-        let mut guard = self.lock();
-        let inner = &mut *guard;
+        self.commit_guarded(source, label, ops, &CommitGuard::default())
+    }
+
+    /// [`Self::commit`], after checking `guard` under the lock.
+    ///
+    /// # Errors
+    /// `StaleRev` or `Aborted` from the guard, or the first op error, after
+    /// the project has been restored.
+    pub fn commit_guarded(
+        &self,
+        source: &Source,
+        label: &str,
+        ops: &[Op],
+        guard: &CommitGuard,
+    ) -> Result<CommitResult, OpError> {
+        let mut locked = self.lock();
+        let inner = &mut *locked;
+        guard.check_cancelled()?;
+        guard.check_rev(inner.rev)?;
         let before = ProjectData::capture(&inner.project, FieldSet::all());
         let ctx = ApplyCtx {
             generations: &inner.generations,
@@ -511,32 +632,34 @@ impl ProjectState {
             .map_err(OpError::Internal)
     }
 
-    /// Apply `ops` as one change labelled `label`, like [`Self::commit`].
-    /// Heavy ops run on a clone in a blocking task, outside the lock, and
-    /// read their files through `files`. A project op runs on its own.
+    /// Apply `ops` as one change labelled `label`, like [`Self::commit`],
+    /// in a blocking task so the commit and its hooks never hold up the
+    /// caller's thread. Heavy ops run on a clone outside the lock and read
+    /// their files through `files`. A project op runs on its own. `guard`
+    /// is checked before anything changes.
     ///
     /// # Errors
-    /// The first op error, `Busy`, or `Internal` when the task fails.
+    /// The first op error, `Busy`, `StaleRev`, `Aborted`, or `Internal` when
+    /// the task fails.
     pub async fn commit_ops(
         self: Arc<Self>,
         source: Source,
         label: String,
         ops: Vec<Op>,
         files: FileAccess,
+        guard: CommitGuard,
     ) -> Result<CommitResult, OpError> {
-        if let Some(project_op) = single_project_op(&ops)? {
-            let project_op = project_op.clone();
-            return tauri::async_runtime::spawn_blocking(move || {
-                self.run_project_op(&source, &project_op, &files)
-            })
-            .await
-            .map_err(|e| OpError::Internal(format!("task failed: {e}")))?;
-        }
-        if !ops.iter().any(is_heavy) {
-            return self.commit(&source, &label, &ops);
-        }
+        let project_op = single_project_op(&ops)?.cloned();
         tauri::async_runtime::spawn_blocking(move || {
-            self.commit_on_clone(&source, &label, &files, |project, ctx| {
+            if let Some(project_op) = project_op {
+                guard.check_cancelled()?;
+                guard.check_rev(self.read(|view| view.rev))?;
+                return self.run_project_op(&source, &project_op, &files);
+            }
+            if !ops.iter().any(is_heavy) {
+                return self.commit_guarded(&source, &label, &ops, &guard);
+            }
+            self.commit_on_clone(&source, &label, &files, &guard, |project, ctx| {
                 apply_all(project, ctx, &ops)
             })
         })
@@ -546,21 +669,28 @@ impl ProjectState {
 
     /// Run a heavy change on a clone of the project without holding the lock,
     /// then swap the changed fields in if nothing else committed meanwhile.
-    /// After `HEAVY_ATTEMPTS` lost races this returns `Busy`. Call it from a
-    /// blocking task.
+    /// After `HEAVY_ATTEMPTS` lost races this returns `Busy`. It applies
+    /// nothing, without a retry, when another project was opened meanwhile,
+    /// when `guard` was cancelled, or when it expects a rev the project left.
+    /// Call it from a blocking task.
     ///
     /// # Errors
-    /// The error from `apply`, or `Busy`.
+    /// The error from `apply`, `Busy`, `Aborted` or `StaleRev`.
     pub fn commit_on_clone(
         &self,
         source: &Source,
         label: &str,
         files: &FileAccess,
+        guard: &CommitGuard,
         apply: impl Fn(&mut Project, &ApplyCtx) -> Result<OpOutcome, OpError>,
     ) -> Result<CommitResult, OpError> {
+        let opened_rev = self.lock().opened_rev;
         for _ in 0..HEAVY_ATTEMPTS {
             let (start_rev, mut working, generations) = {
                 let inner = self.lock();
+                guard.check_cancelled()?;
+                guard.check_rev(inner.rev)?;
+                check_same_project(opened_rev, inner.opened_rev)?;
                 (inner.rev, inner.project.clone(), inner.generations.clone())
             };
             let outcome = apply(
@@ -571,7 +701,10 @@ impl ProjectState {
                 },
             )?;
             let mut inner = self.lock();
+            guard.check_cancelled()?;
+            check_same_project(opened_rev, inner.opened_rev)?;
             if inner.rev != start_rev {
+                guard.check_rev(inner.rev)?;
                 continue;
             }
             if outcome.changed.is_empty() {
@@ -666,10 +799,19 @@ impl ProjectState {
     /// # Errors
     /// When the new project cannot be serialized for the event.
     pub fn replace(&self, source: &Source, project: Project) -> Result<u64, String> {
+        let mut inner = self.lock();
+        self.replace_locked(&mut inner, source, project)
+    }
+
+    /// [`Self::replace`] with the lock already held.
+    fn replace_locked(
+        &self,
+        inner: &mut Inner,
+        source: &Source,
+        project: Project,
+    ) -> Result<u64, String> {
         let project = with_default_view(project);
         let bytes = project.serialize_to_bytes()?;
-        let mut guard = self.lock();
-        let inner = &mut *guard;
         self.saver.flush();
         let old = std::mem::replace(&mut inner.project, project);
         inner.undo.clear();
@@ -677,6 +819,7 @@ impl ProjectState {
             .generations
             .observe_replace(&old.graph, &inner.project.graph);
         inner.rev += 1;
+        inner.opened_rev = inner.rev;
         inner.export_history = ExportHistory::starting_at(inner.rev, &inner.project);
         let mut fields = BTreeMap::new();
         fields.insert(
@@ -720,13 +863,25 @@ impl ProjectState {
 
     /// Save `project`, open it in place of the current one (kind `replace`,
     /// undo cleared) and remember it as the current project.
-    fn open(&self, source: &Source, project: Project, save: bool) -> Result<CommitResult, OpError> {
+    fn open(&self, source: &Source, project: Project) -> Result<CommitResult, OpError> {
         let library = self.library()?;
+        library.write(&project).map_err(OpError::Internal)?;
+        let mut inner = self.lock();
+        self.open_locked(&mut inner, library, source, project)
+    }
+
+    /// Open `project` with the lock held and remember it as the current one.
+    fn open_locked(
+        &self,
+        inner: &mut Inner,
+        library: &ProjectLibrary,
+        source: &Source,
+        project: Project,
+    ) -> Result<CommitResult, OpError> {
         let id = project.metadata.id.clone();
-        if save {
-            library.write(&project).map_err(OpError::Internal)?;
-        }
-        let rev = self.replace(source, project).map_err(OpError::Internal)?;
+        let rev = self
+            .replace_locked(inner, source, project)
+            .map_err(OpError::Internal)?;
         library.set_current_id(&id).map_err(OpError::Internal)?;
         Ok(CommitResult {
             rev,
@@ -734,6 +889,39 @@ impl ProjectState {
             touched: Vec::new(),
             warnings: Vec::new(),
         })
+    }
+
+    /// Open the saved project `id`. The pending save is written first, and
+    /// the open project reopens from memory, so a load never brings back an
+    /// older file. The lock is held throughout, so a delete of `id` cannot
+    /// interleave.
+    fn load(
+        &self,
+        library: &ProjectLibrary,
+        source: &Source,
+        id: &str,
+    ) -> Result<CommitResult, OpError> {
+        let mut inner = self.lock();
+        self.saver.flush();
+        let project = if inner.project.metadata.id == id {
+            inner.project.clone()
+        } else {
+            library.read(id).map_err(OpError::NotFound)?
+        };
+        self.open_locked(&mut inner, library, source, project)
+    }
+
+    /// Move the saved project `id` to the trash, unless it is open. The lock
+    /// is held throughout, so a load of `id` cannot interleave.
+    fn delete(&self, library: &ProjectLibrary, id: &str) -> Result<(), OpError> {
+        let inner = self.lock();
+        if inner.project.metadata.id == id {
+            return Err(OpError::InvalidArgument(
+                "the open project can't be deleted; open another project first".to_string(),
+            ));
+        }
+        library.trash(id, unix_now()).map_err(OpError::NotFound)?;
+        Ok(())
     }
 
     /// The result of a file-level op, which leaves the open project alone.
@@ -761,15 +949,12 @@ impl ProjectState {
     ) -> Result<CommitResult, OpError> {
         let library = self.library()?;
         match op {
-            ProjectOp::New { name } => self.open(source, new_project(project_name(name)?), true),
-            ProjectOp::Load { id } => {
-                let project = library.read(id).map_err(OpError::NotFound)?;
-                self.open(source, project, false)
-            }
+            ProjectOp::New { name } => self.open(source, new_project(project_name(name)?)),
+            ProjectOp::Load { id } => self.load(library, source, id),
             ProjectOp::SaveAs { name } => {
                 let name = project_name(name)?;
                 let copy = self.read(|view| saved_as(view.project, name));
-                self.open(source, copy, true)
+                self.open(source, copy)
             }
             ProjectOp::Duplicate { id, name } => {
                 let name = project_name(name)?;
@@ -797,12 +982,7 @@ impl ProjectState {
                 Ok(self.file_result(Vec::new(), vec![project_object(id)?]))
             }
             ProjectOp::DeleteProject { id } => {
-                if self.open_project_id() == *id {
-                    return Err(OpError::InvalidArgument(
-                        "the open project can't be deleted; open another project first".to_string(),
-                    ));
-                }
-                library.trash(id, unix_now()).map_err(OpError::NotFound)?;
+                self.delete(library, id)?;
                 Ok(self.file_result(Vec::new(), vec![project_object(id)?]))
             }
             ProjectOp::RestoreFromTrash { entry } => {
@@ -848,18 +1028,22 @@ pub(crate) mod tests {
     use railgraph_core::ops::{FolderOp, ImportOp, InfraOp, LegendOp, LineOp, Placement, SettingsOp};
 
     const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Session epoch of test states, so revs start at 0 and ids at
+    /// generation 0.
+    const TEST_EPOCH: u32 = 0;
 
     /// A state whose events go to a channel instead of windows.
     pub(crate) fn state_with_events(
         project: Project,
     ) -> (Arc<ProjectState>, mpsc::Receiver<ProjectChanged>) {
         let (sender, receiver) = mpsc::channel();
-        let state = ProjectState::new(
+        let state = ProjectState::in_session(
             project,
             move |event| {
                 let _ = sender.send(event);
             },
             None,
+            TEST_EPOCH,
         );
         (state, receiver)
     }
@@ -932,6 +1116,7 @@ pub(crate) mod tests {
             "Batch".to_string(),
             ops.clone(),
             FileAccess::Owner,
+            CommitGuard::default(),
         ))
         .expect_err("must fail");
         assert!(matches!(error, OpError::InvalidArgument(_)));
@@ -1146,7 +1331,7 @@ pub(crate) mod tests {
         let (state, _events) = state_with_events(Project::empty());
         let attempts = std::sync::atomic::AtomicUsize::new(0);
         let interfering = Arc::clone(&state);
-        let result = state.commit_on_clone(&window(), "Heavy", &FileAccess::Owner, |project, _| {
+        let result = state.commit_on_clone(&window(), "Heavy", &FileAccess::Owner, &CommitGuard::default(), |project, _| {
             if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 interfering
                     .commit(&window(), "Meanwhile", &[margin(60)])
@@ -1163,7 +1348,7 @@ pub(crate) mod tests {
         });
 
         let always = Arc::clone(&state);
-        let busy = state.commit_on_clone(&window(), "Heavy", &FileAccess::Owner, |_, _| {
+        let busy = state.commit_on_clone(&window(), "Heavy", &FileAccess::Owner, &CommitGuard::default(), |_, _| {
             always
                 .commit(&window(), "Meanwhile", &[margin(61)])
                 .expect("commit");
@@ -1466,6 +1651,7 @@ pub(crate) mod tests {
             "Auto layout".to_string(),
             ops,
             FileAccess::Owner,
+            CommitGuard::default(),
         ))
         .expect("layout");
         assert_eq!(result.rev, 1);
@@ -1481,18 +1667,19 @@ pub(crate) mod tests {
         let library = ProjectLibrary::open(&temp.dir).expect("library");
         temp.library.write(&project).expect("save");
         let (sender, receiver) = mpsc::channel();
-        let state = ProjectState::new(
+        let state = ProjectState::in_session(
             project,
             move |event| {
                 let _ = sender.send(event);
             },
             Some(library),
+            TEST_EPOCH,
         );
         (state, receiver, temp)
     }
 
     fn run(state: &Arc<ProjectState>, source: Source, op: Op, files: FileAccess) -> Result<CommitResult, OpError> {
-        tauri::async_runtime::block_on(Arc::clone(state).commit_ops(source, "Project".to_string(), vec![op], files))
+        tauri::async_runtime::block_on(Arc::clone(state).commit_ops(source, "Project".to_string(), vec![op], files, CommitGuard::default()))
     }
 
     fn project_op(op: ProjectOp) -> Op {
@@ -1714,5 +1901,161 @@ pub(crate) mod tests {
         assert!(fingerprint_at(&state, opened - 1, r40).is_err(), "revs before the project was opened");
         let reopened_r40 = nimby_line(&state, "0x10");
         assert!(fingerprint_at(&state, opened, reopened_r40).expect("opened").is_some());
+    }
+
+    /// M1: an id an earlier op of the batch freed and another op refilled.
+    #[test]
+    fn a_batch_naming_a_slot_it_freed_and_refilled_fails_as_stale() {
+        let (state, events) = state_with_events(positioned_corridor());
+        let arna = node_id(&state, "Arna");
+        let ops = [
+            Op::Infra(InfraOp::DeleteStation { node: arna }),
+            add_station("Dale", None),
+            Op::Infra(InfraOp::EditStation {
+                node: arna,
+                field: railgraph_core::ops::StationField::Name("Renamed".to_string()),
+            }),
+        ];
+        let error = state.commit(&window(), "Batch", &ops).expect_err("stale");
+        assert!(matches!(error, OpError::StaleId(_)), "got {error:?}");
+        state.read(|view| {
+            assert!(view.project.graph.get_station_index("Arna").is_some(), "rolled back");
+            assert!(view.project.graph.get_station_index("Dale").is_none());
+            assert_eq!(view.rev, 0);
+        });
+        assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+
+    /// M2: loading the open project keeps a change whose save is pending.
+    #[test]
+    fn loading_the_open_project_keeps_its_pending_change() {
+        let first = Project::new_with_name("Vestlandet".to_string());
+        let id = first.metadata.id.clone();
+        let (state, _events, temp) = state_with_library(first);
+        state.commit(&window(), "Set margin", &[margin(45)]).expect("commit");
+        run(&state, window(), project_op(ProjectOp::Load { id: id.clone() }), FileAccess::Owner)
+            .expect("load");
+        assert_eq!(margin_seconds(&state), 45, "the open project reloads from memory");
+        let saved = temp.library.read(&id).expect("saved");
+        assert_eq!(saved.settings.station_margin.num_seconds(), 45, "the pending save was written first");
+        state.read(|view| assert!(!view.undo.can_undo()));
+    }
+
+    /// M7: revs and ids carry the session epoch.
+    #[test]
+    fn revs_and_ids_from_another_session_are_refused() {
+        let (earlier, _earlier_events) = state_with_events(positioned_corridor());
+        let earlier = {
+            let old_arna = node_id(&earlier, "Arna");
+            let old_rev = earlier.read(|view| view.rev);
+            (old_arna, old_rev)
+        };
+        let later = ProjectState::in_session(positioned_corridor(), |_| {}, None, 7);
+        let (old_arna, old_rev) = earlier;
+        let new_rev = later.read(|view| view.rev);
+        assert_eq!(new_rev, ops::first_rev(7));
+
+        let rename = |node| Op::Infra(InfraOp::EditStation {
+            node,
+            field: railgraph_core::ops::StationField::Name("Arna stasjon".to_string()),
+        });
+        let error = later.commit(&window(), "Rename", &[rename(old_arna)]).expect_err("other session");
+        assert!(matches!(error, OpError::OtherSession(_)), "got {error:?}");
+        assert!(error.to_string().contains("another app session"), "{error}");
+        later.commit(&window(), "Rename", &[rename(node_id(&later, "Arna"))]).expect("current id");
+
+        let since = later.read(|view| view.export_history.at(old_rev, view.rev).map(|_| ()));
+        assert!(since.is_err_and(|e| e.contains("another app session")));
+        let guard = CommitGuard { expected_rev: Some(old_rev), cancel: None };
+        let error = later.commit_guarded(&window(), "Margin", &[margin(45)], &guard).expect_err("stale rev");
+        assert!(error.to_string().contains("another app session"), "{error}");
+    }
+
+    /// M12: a commit that expects a rev the project left changes nothing.
+    #[test]
+    fn a_commit_expecting_an_old_rev_changes_nothing() {
+        let (state, _events) = state_with_events(Project::empty());
+        let read_at = state.read(|view| view.rev);
+        let guard = CommitGuard { expected_rev: Some(read_at), cancel: None };
+        state.commit_guarded(&window(), "Margin", &[margin(45)], &guard).expect("at the expected rev");
+        let error = state.commit_guarded(&window(), "Margin", &[margin(60)], &guard).expect_err("stale");
+        assert_eq!(error, OpError::StaleRev { expected: read_at, current: read_at + 1 });
+        assert_eq!(margin_seconds(&state), 45);
+    }
+
+    /// M10: a heavy commit whose project was replaced while it ran fails
+    /// without a retry and leaves the new project alone.
+    #[test]
+    fn a_heavy_commit_fails_when_another_project_opens_meanwhile() {
+        let (state, _events) = state_with_events(Project::empty());
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let replacing = Arc::clone(&state);
+        let result = state.commit_on_clone(&window(), "Import", &FileAccess::Owner, &CommitGuard::default(), |project, _| {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            replacing
+                .replace(&window(), Project::new_with_name("Bybanen".to_string()))
+                .expect("replace");
+            project.settings.station_margin = chrono::Duration::seconds(77);
+            Ok(OpOutcome::changed(FieldSet::SETTINGS))
+        });
+        assert!(matches!(result, Err(OpError::Aborted(_))), "got {result:?}");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1, "no retry on the new project");
+        assert_eq!(open_name(&state), "Bybanen");
+        assert_eq!(margin_seconds(&state), 30);
+    }
+
+    /// M11: a heavy commit whose request was cancelled applies nothing.
+    #[test]
+    fn a_cancelled_heavy_commit_applies_nothing() {
+        let (state, _events) = state_with_events(Project::empty());
+        let cancel = CancellationToken::new();
+        let guard = CommitGuard { expected_rev: None, cancel: Some(cancel.clone()) };
+        let result = state.commit_on_clone(&window(), "Import", &FileAccess::Owner, &guard, |project, _| {
+            cancel.cancel();
+            project.settings.station_margin = chrono::Duration::seconds(77);
+            Ok(OpOutcome::changed(FieldSet::SETTINGS))
+        });
+        assert!(matches!(result, Err(OpError::Aborted(_))), "got {result:?}");
+        assert_eq!(margin_seconds(&state), 30);
+        state.read(|view| assert_eq!(view.rev, 0));
+        let ops = vec![Op::Layout(railgraph_core::ops::LayoutOp::AutoLayout {
+            scope: railgraph_core::ops::LayoutScope::All,
+        })];
+        let cancelled = tauri::async_runtime::block_on(Arc::clone(&state).commit_ops(
+            window(),
+            "Layout".to_string(),
+            ops,
+            FileAccess::Owner,
+            guard,
+        ));
+        assert!(matches!(cancelled, Err(OpError::Aborted(_))), "got {cancelled:?}");
+    }
+
+    /// M11: one solve at a time.
+    #[test]
+    fn only_one_solve_holds_the_slot() {
+        let (state, _events) = state_with_events(Project::empty());
+        let slot = state.try_begin_solve().expect("free");
+        assert!(state.try_begin_solve().is_none(), "a second solve is busy");
+        drop(slot);
+        assert!(state.try_begin_solve().is_some(), "free again once the first ends");
+    }
+
+    /// L4: a pending save is written on demand, through a temporary file.
+    #[test]
+    fn flushing_writes_the_pending_save_and_leaves_no_temporary_file() {
+        let project = Project::new_with_name("Vestlandet".to_string());
+        let id = project.metadata.id.clone();
+        let (state, _events, temp) = state_with_library(project);
+        state.commit(&window(), "Set margin", &[margin(45)]).expect("commit");
+        state.flush_saves();
+        let saved = temp.library.read(&id).expect("saved");
+        assert_eq!(saved.settings.station_margin.num_seconds(), 45);
+        let leftovers: Vec<_> = std::fs::read_dir(temp.library.projects_dir())
+            .expect("projects dir")
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }

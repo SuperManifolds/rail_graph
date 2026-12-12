@@ -31,6 +31,42 @@ pub struct TrashEntry {
     pub deleted_at: String,
 }
 
+/// Suffix of the temporary file a write goes to before it replaces the
+/// target.
+const TEMP_SUFFIX: &str = "tmp";
+
+/// Numbers temporary files, so writes in flight never share one.
+static TEMP_FILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Write `bytes` to `path` atomically: to a temporary file beside it, synced,
+/// then renamed over `path`, so a crash or a full disk never leaves a
+/// half-written file in its place.
+///
+/// # Errors
+/// When the temporary file cannot be written or renamed; it is removed.
+pub fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| std::io::Error::other(format!("{} has no file name", path.display())))?;
+    let number = TEMP_FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = path.with_file_name(format!(
+        "{name}.{}.{number}.{TEMP_SUFFIX}",
+        std::process::id()
+    ));
+    let written = std::fs::File::create(&temp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
+    let result = written.and_then(|()| std::fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 /// Seconds since the Unix epoch.
 #[must_use]
 pub fn unix_now() -> u64 {
@@ -167,7 +203,7 @@ impl ProjectLibrary {
     /// When the project cannot be serialized or written.
     pub fn write(&self, project: &Project) -> Result<(), String> {
         let bytes = project.serialize_to_bytes()?;
-        std::fs::write(self.project_path(&project.metadata.id)?, bytes)
+        write_atomically(&self.project_path(&project.metadata.id)?, &bytes)
             .map_err(|e| format!("Failed to write project: {e}"))
     }
 

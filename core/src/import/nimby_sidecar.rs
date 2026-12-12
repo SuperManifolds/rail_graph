@@ -388,6 +388,71 @@ pub fn find_chain(
     None
 }
 
+/// Whether a sidecar section may start or end at `node`: a station that is
+/// not a passing loop, or any station with a NIMBY id.
+fn is_section_end(graph: &RailwayGraph, node: NodeIndex) -> bool {
+    graph.graph[node]
+        .as_station()
+        .is_some_and(|station| !station.passing_loop || station.external_id.is_some())
+}
+
+/// A pair of stations that `find_chain` joins, the way the sidecar importer
+/// matches a section: the edges from `from` to `to`, each with whether it
+/// runs source -> target in that direction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StationSection {
+    pub from: NodeIndex,
+    pub to: NodeIndex,
+    pub edges: Vec<(EdgeIndex, bool)>,
+}
+
+/// The section ends reachable from `from` through passing loops and
+/// junctions only, with a higher index than `from`.
+fn section_ends_from(graph: &RailwayGraph, from: NodeIndex) -> Vec<NodeIndex> {
+    let mut ends = Vec::new();
+    let mut seen = HashSet::from([from]);
+    let mut queue = VecDeque::from([from]);
+    while let Some(node) = queue.pop_front() {
+        for next in graph.graph.neighbors_undirected(node) {
+            if !seen.insert(next) {
+                continue;
+            }
+            if is_section_end(graph, next) && next.index() > from.index() {
+                ends.push(next);
+            }
+            if is_chain_node(graph, next) {
+                queue.push_back(next);
+            }
+        }
+    }
+    ends.sort_unstable();
+    ends
+}
+
+/// Every station pair a sidecar section can name, in node index order: each
+/// pair joined by a chain of edges through passing loops and junctions only,
+/// with the chain `find_chain` picks. Ends are stations that are not passing
+/// loops, or that have a NIMBY id.
+#[must_use]
+pub fn station_sections(graph: &RailwayGraph) -> Vec<StationSection> {
+    let mut starts: Vec<NodeIndex> = graph
+        .graph
+        .node_indices()
+        .filter(|&node| is_section_end(graph, node))
+        .collect();
+    starts.sort_unstable();
+    starts
+        .into_iter()
+        .flat_map(|from| {
+            section_ends_from(graph, from)
+                .into_iter()
+                .filter_map(move |to| {
+                    find_chain(graph, from, to).map(|edges| StationSection { from, to, edges })
+                })
+        })
+        .collect()
+}
+
 fn walk_back(
     came_from: &HashMap<NodeIndex, (NodeIndex, EdgeIndex, bool)>,
     from: NodeIndex,
@@ -1234,5 +1299,50 @@ mod tests {
         let other = REVERSED_SIDECAR.replace("nimby-railgraph-sidecar", "railgraph-layout");
         assert!(parse_sidecar(&other).is_err_and(|e| e.contains("railgraph-layout")));
         assert!(parse_sidecar("[]").is_err());
+    }
+
+    #[test]
+    fn station_sections_join_stations_through_loops_and_junctions_only() {
+        let mut project = Project::empty();
+        let bergen = add_station(&mut project, "Bergen", "0x1", 0.0);
+        let arna = add_station(&mut project, "Arna", "0x2", 200.0);
+        let dale = add_station(&mut project, "Dale", "0x3", 400.0);
+        let voss = add_station(&mut project, "Voss", "0x4", 400.0);
+        let passing = project.graph.graph.add_node(Node::Station(StationNode {
+            name: "Ulriken".to_string(),
+            position: Some((100.0, 0.0)),
+            passing_loop: true,
+            platforms: loop_platforms(&[], 2, None),
+            label_position: None,
+            external_id: None,
+        }));
+        let fork = project.graph.add_junction(Junction {
+            name: None,
+            position: None,
+            routing_rules: Vec::new(),
+            label_position: None,
+            external_id: None,
+            grade_separated: false,
+        });
+        let single = || create_tracks_with_count(1, TrackHandedness::RightHand);
+        let bergen_loop = project
+            .graph
+            .add_track(bergen, passing, single(), Some(4.0));
+        let loop_arna = project.graph.add_track(passing, arna, single(), Some(4.0));
+        let arna_fork = project.graph.add_track(arna, fork, single(), Some(10.0));
+        let dale_fork = project.graph.add_track(dale, fork, single(), Some(20.0));
+        let fork_voss = project.graph.add_track(fork, voss, single(), Some(30.0));
+
+        let section = |from, to, edges| StationSection { from, to, edges };
+        assert_eq!(
+            station_sections(&project.graph),
+            vec![
+                section(bergen, arna, vec![(bergen_loop, true), (loop_arna, true)]),
+                section(arna, dale, vec![(arna_fork, true), (dale_fork, false)]),
+                section(arna, voss, vec![(arna_fork, true), (fork_voss, true)]),
+                section(dale, voss, vec![(dale_fork, true), (fork_voss, true)]),
+            ],
+            "Bergen - Dale passes the stopping station Arna, so it is no section"
+        );
     }
 }

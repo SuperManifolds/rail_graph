@@ -19,7 +19,7 @@ use rmcp::{schemars, tool, tool_router, ErrorData, RoleServer};
 use serde::{Deserialize, Serialize};
 
 use super::read_tools::{json_result, respond, tool_error, AgentServer};
-use crate::project_state::CommitResult;
+use crate::project_state::{CommitGuard, CommitResult};
 
 /// Prefix of every undo label an agent commit gets.
 const AGENT_LABEL_PREFIX: &str = "agent: ";
@@ -34,6 +34,9 @@ pub struct EditLineParams {
     pub ops: Vec<LineOp>,
     /// What the step does, for the undo history. Default: the op names.
     pub label: Option<String>,
+    /// Fail without changing anything unless the project is at this rev
+    /// (the `rev` a read or an earlier commit returned).
+    pub expected_rev: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -42,6 +45,9 @@ pub struct EditScheduleParams {
     pub ops: Vec<ScheduleOp>,
     /// What the step does, for the undo history. Default: the op names.
     pub label: Option<String>,
+    /// Fail without changing anything unless the project is at this rev
+    /// (the `rev` a read or an earlier commit returned).
+    pub expected_rev: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -50,6 +56,9 @@ pub struct EditInfrastructureParams {
     pub ops: Vec<InfraOp>,
     /// What the step does, for the undo history. Default: the op names.
     pub label: Option<String>,
+    /// Fail without changing anything unless the project is at this rev
+    /// (the `rev` a read or an earlier commit returned).
+    pub expected_rev: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -58,6 +67,9 @@ pub struct EditLayoutParams {
     pub ops: Vec<LayoutOp>,
     /// What the step does, for the undo history. Default: the op names.
     pub label: Option<String>,
+    /// Fail without changing anything unless the project is at this rev
+    /// (the `rev` a read or an earlier commit returned).
+    pub expected_rev: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -66,6 +78,9 @@ pub struct EditFoldersParams {
     pub ops: Vec<FolderOp>,
     /// What the step does, for the undo history. Default: the op names.
     pub label: Option<String>,
+    /// Fail without changing anything unless the project is at this rev
+    /// (the `rev` a read or an earlier commit returned).
+    pub expected_rev: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -74,6 +89,9 @@ pub struct EditViewsParams {
     pub ops: Vec<ViewOp>,
     /// What the step does, for the undo history. Default: the op names.
     pub label: Option<String>,
+    /// Fail without changing anything unless the project is at this rev
+    /// (the `rev` a read or an earlier commit returned).
+    pub expected_rev: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -82,6 +100,9 @@ pub struct EditSettingsParams {
     pub ops: Vec<SettingsOp>,
     /// What the step does, for the undo history. Default: the op names.
     pub label: Option<String>,
+    /// Fail without changing anything unless the project is at this rev
+    /// (the `rev` a read or an earlier commit returned).
+    pub expected_rev: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -90,6 +111,9 @@ pub struct EditLegendParams {
     pub ops: Vec<LegendOp>,
     /// What the step does, for the activity history. Default: the op names.
     pub label: Option<String>,
+    /// Fail without changing anything unless the project is at this rev
+    /// (the `rev` a read or an earlier commit returned).
+    pub expected_rev: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -98,6 +122,9 @@ pub struct ImportParams {
     pub op: ImportOp,
     /// What the step does, for the undo history. Default: the op name.
     pub label: Option<String>,
+    /// Fail without changing anything unless the project is at this rev
+    /// (the `rev` a read or an earlier commit returned).
+    pub expected_rev: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -106,6 +133,9 @@ pub struct ApplyOpsParams {
     pub ops: Vec<Op>,
     /// What the step does, for the undo history.
     pub label: String,
+    /// Fail without changing anything unless the project is at this rev
+    /// (the `rev` a read or an earlier commit returned).
+    pub expected_rev: Option<u64>,
 }
 
 /// The client name for a source label: letters, digits, `-`, `_` and `.`.
@@ -167,11 +197,15 @@ fn agent_label(label: Option<String>, ops: &[Op]) -> String {
 }
 
 impl AgentServer {
+    /// Commit `ops` as the agent. Nothing changes when the project is not
+    /// at `expected_rev`, or when the request is cancelled (or the server
+    /// stops) before a heavy op's result is swapped in.
     pub(super) async fn commit_as_agent(
         &self,
         ctx: &RequestContext<RoleServer>,
         ops: Vec<Op>,
         label: Option<String>,
+        expected_rev: Option<u64>,
     ) -> Result<CallToolResult, ErrorData> {
         if ops.is_empty() {
             return Ok(tool_error("ops is empty: pass at least one op"));
@@ -179,8 +213,18 @@ impl AgentServer {
         let label = agent_label(label, &ops);
         let source = agent_source(ctx);
         let kind = activity_kind(&ops);
+        let guard = CommitGuard {
+            expected_rev,
+            cancel: Some(ctx.ct.clone()),
+        };
         let result = Arc::clone(&self.state)
-            .commit_ops(source.clone(), label.clone(), ops, self.roots.access())
+            .commit_ops(
+                source.clone(),
+                label.clone(),
+                ops,
+                self.roots.access(),
+                guard,
+            )
             .await;
         match result {
             Ok(result) => {
@@ -221,7 +265,8 @@ impl AgentServer {
         Parameters(params): Parameters<EditLineParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let ops = params.ops.into_iter().map(Op::Line).collect();
-        self.commit_as_agent(&ctx, ops, params.label).await
+        self.commit_as_agent(&ctx, ops, params.label, params.expected_rev)
+            .await
     }
 
     #[tool(
@@ -233,7 +278,8 @@ impl AgentServer {
         Parameters(params): Parameters<EditScheduleParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let ops = params.ops.into_iter().map(Op::Schedule).collect();
-        self.commit_as_agent(&ctx, ops, params.label).await
+        self.commit_as_agent(&ctx, ops, params.label, params.expected_rev)
+            .await
     }
 
     #[tool(
@@ -245,7 +291,8 @@ impl AgentServer {
         Parameters(params): Parameters<EditInfrastructureParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let ops = params.ops.into_iter().map(Op::Infra).collect();
-        self.commit_as_agent(&ctx, ops, params.label).await
+        self.commit_as_agent(&ctx, ops, params.label, params.expected_rev)
+            .await
     }
 
     #[tool(
@@ -257,7 +304,8 @@ impl AgentServer {
         Parameters(params): Parameters<EditLayoutParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let ops = params.ops.into_iter().map(Op::Layout).collect();
-        self.commit_as_agent(&ctx, ops, params.label).await
+        self.commit_as_agent(&ctx, ops, params.label, params.expected_rev)
+            .await
     }
 
     #[tool(
@@ -269,7 +317,8 @@ impl AgentServer {
         Parameters(params): Parameters<EditFoldersParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let ops = params.ops.into_iter().map(Op::Folder).collect();
-        self.commit_as_agent(&ctx, ops, params.label).await
+        self.commit_as_agent(&ctx, ops, params.label, params.expected_rev)
+            .await
     }
 
     #[tool(
@@ -281,7 +330,8 @@ impl AgentServer {
         Parameters(params): Parameters<EditViewsParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let ops = params.ops.into_iter().map(Op::View).collect();
-        self.commit_as_agent(&ctx, ops, params.label).await
+        self.commit_as_agent(&ctx, ops, params.label, params.expected_rev)
+            .await
     }
 
     #[tool(
@@ -293,7 +343,8 @@ impl AgentServer {
         Parameters(params): Parameters<EditSettingsParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let ops = params.ops.into_iter().map(Op::Settings).collect();
-        self.commit_as_agent(&ctx, ops, params.label).await
+        self.commit_as_agent(&ctx, ops, params.label, params.expected_rev)
+            .await
     }
 
     #[tool(
@@ -305,7 +356,8 @@ impl AgentServer {
         Parameters(params): Parameters<EditLegendParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let ops = params.ops.into_iter().map(Op::Legend).collect();
-        self.commit_as_agent(&ctx, ops, params.label).await
+        self.commit_as_agent(&ctx, ops, params.label, params.expected_rev)
+            .await
     }
 
     #[tool(
@@ -316,8 +368,13 @@ impl AgentServer {
         ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<ImportParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.commit_as_agent(&ctx, vec![Op::Import(params.op)], params.label)
-            .await
+        self.commit_as_agent(
+            &ctx,
+            vec![Op::Import(params.op)],
+            params.label,
+            params.expected_rev,
+        )
+        .await
     }
 
     #[tool(
@@ -342,7 +399,7 @@ impl AgentServer {
         ctx: RequestContext<RoleServer>,
         Parameters(params): Parameters<ApplyOpsParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.commit_as_agent(&ctx, params.ops, Some(params.label))
+        self.commit_as_agent(&ctx, params.ops, Some(params.label), params.expected_rev)
             .await
     }
 }

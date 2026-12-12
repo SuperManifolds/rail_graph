@@ -14,7 +14,7 @@ use rmcp::{schemars, tool, tool_router, ErrorData};
 use serde::{Deserialize, Serialize};
 
 use super::dto::{self, Ids};
-use super::read_tools::{respond, run_blocking, AgentServer};
+use super::read_tools::{respond, run_blocking, tool_error, AgentServer};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SolveTimetableParams {
@@ -85,6 +85,36 @@ struct SolveTimetableResult {
     current_slack_s: f64,
     slack_s: f64,
     stats: ModelStats,
+    /// The rev the proposal was solved at. Pass it to `apply_ops` as
+    /// `expected_rev`, so the ops apply only to the timetable they were
+    /// solved for.
+    rev: u64,
+    /// True when the proposal is the starting timetable: `ops` is empty.
+    unchanged: bool,
+    /// What an unchanged proposal means, and what to try next.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'static str>,
+}
+
+/// Note for a proposal that left the time limit with nothing better found.
+const NO_IMPROVEMENT_NOTE: &str = "no improvement found within time_limit_s: the proposal is the \
+starting timetable. Retry with a longer time_limit_s (at most 600) or wider bounds.";
+/// Note for a proven-infeasible proposal that keeps the starting timetable.
+const INFEASIBLE_UNCHANGED_NOTE: &str = "the starting timetable already has the least slack \
+these bounds allow: widen the bounds.";
+/// Note for a proposal that keeps a starting timetable that breaks no rule.
+const ALREADY_SOUND_NOTE: &str = "the starting timetable already keeps every rule: nothing to apply.";
+/// Tool error while another solve runs.
+const SOLVE_BUSY: &str = "busy: another solve_timetable call is still running (one runs at a \
+time); wait for its result, then try again";
+
+/// What an unchanged proposal of `status` means.
+fn unchanged_note(status: SolveStatus) -> &'static str {
+    match status {
+        SolveStatus::Unresolved => NO_IMPROVEMENT_NOTE,
+        SolveStatus::Infeasible => INFEASIBLE_UNCHANGED_NOTE,
+        SolveStatus::Optimal | SolveStatus::Feasible => ALREADY_SOUND_NOTE,
+    }
 }
 
 fn line_id(line: uuid::Uuid) -> String {
@@ -166,12 +196,21 @@ fn fleet_dto(project: &Project, need: &FleetNeed) -> FleetDto {
     }
 }
 
-fn result_dto(project: &Project, generations: &IdGenerations, proposal: Proposal) -> SolveTimetableResult {
+fn result_dto(
+    project: &Project,
+    generations: &IdGenerations,
+    rev: u64,
+    proposal: Proposal,
+) -> SolveTimetableResult {
     let ids = Ids {
         generations,
         graph: &project.graph,
     };
+    let unchanged = proposal.ops.is_empty();
     SolveTimetableResult {
+        rev,
+        unchanged,
+        note: unchanged.then(|| unchanged_note(proposal.status)),
         status: proposal.status,
         period_s: proposal.period_s,
         objective: proposal.objective,
@@ -188,25 +227,47 @@ fn result_dto(project: &Project, generations: &IdGenerations, proposal: Proposal
 #[tool_router(router = solver_tool_router, vis = "pub(super)")]
 impl AgentServer {
     #[tool(
-        description = "Propose a conflict-free periodic timetable for lines with auto schedules (PESP solver). Per line and direction it picks a departure shift, extra dwell at stops and running-time supplements per leg, within the bounds, so that single-track, headway, block, platform, junction and meet rules hold between every pair of trains, and each line turns at its termini in at least its minimum turnaround. Applies nothing: returns status (optimal, feasible = time limit hit with every rule holding, infeasible = proven impossible within the bounds, unresolved = time limit hit with rules still broken), ops (ShiftLine, SetWaitTime, SetSegmentDuration) to pass unchanged to apply_ops as one step, fleet per line (ceil(cycle / headway), the cycle including layovers), and unresolved: the rules the timetable still breaks, with place, lines, directions and seconds of slack. With infeasible or unresolved, ops are the least-slack compromise. Limit: it solves the base periodic pattern only; peak extras, night thinning and manual departures are not optimised, and lines in manual schedule mode are refused. After applying a proposal, run get_conflicts over the whole week to validate."
+        description = "Propose a conflict-free periodic timetable for lines with auto schedules (PESP solver). Per line and direction it picks a departure shift, extra dwell at stops and running-time supplements per leg, within the bounds, so that single-track, headway, block, platform, junction and meet rules hold between every pair of trains, and each line turns at its termini in at least its minimum turnaround. Applies nothing: returns status (optimal, feasible = time limit hit with every rule holding, infeasible = proven impossible within the bounds, unresolved = time limit hit with rules still broken), ops (ShiftLine, SetWaitTime, SetSegmentDuration) to pass unchanged to apply_ops as one step with expected_rev set to the returned rev (so they never apply twice or over a timetable that changed meanwhile), unchanged (true when ops is empty: the proposal is the starting timetable; with unresolved that means no improvement was found within time_limit_s, so retry with a longer limit) with a note, fleet per line (ceil(cycle / headway), the cycle including layovers), and unresolved: the rules the timetable still breaks, with place, lines, directions and seconds of slack. With infeasible or unresolved, ops are the least-slack compromise. Limit: it solves the base periodic pattern only; peak extras, night thinning and manual departures are not optimised, and lines in manual schedule mode are refused. One solve runs at a time: a second call while one runs returns a busy error. After applying a proposal, run get_conflicts over the whole week to validate."
     )]
     async fn solve_timetable(
         &self,
         Parameters(params): Parameters<SolveTimetableParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        let Some(slot) = self.state.try_begin_solve() else {
+            return Ok(tool_error(SOLVE_BUSY));
+        };
         let read = self.state.read(|view| {
-            request(view.project, params)
-                .map(|request| (view.project.clone(), view.generations.clone(), request))
+            request(view.project, params).map(|request| {
+                (
+                    view.project.clone(),
+                    view.generations.clone(),
+                    view.rev,
+                    request,
+                )
+            })
         });
-        let (project, generations, request) = match read {
+        let (project, generations, rev, request) = match read {
             Ok(read) => read,
             Err(message) => return respond::<()>(Err(message)),
         };
         let result = run_blocking(move || {
             let proposal = solver::solve(&project, &request);
-            proposal.map(|p| result_dto(&project, &generations, p))
+            drop(slot);
+            proposal.map(|p| result_dto(&project, &generations, rev, p))
         })
         .await?;
         respond(result.map_err(|e| e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unchanged_unresolved_proposal_says_to_retry_with_a_longer_limit() {
+        assert!(unchanged_note(SolveStatus::Unresolved).contains("longer time_limit_s"));
+        assert!(unchanged_note(SolveStatus::Infeasible).contains("widen the bounds"));
+        assert!(unchanged_note(SolveStatus::Optimal).contains("nothing to apply"));
     }
 }

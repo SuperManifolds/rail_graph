@@ -59,6 +59,13 @@ pub struct ExternalRunRef {
     pub schedule_id: String,
     pub shift_id: String,
     pub run_index: usize,
+    /// The NIMBY stop index the run enters the line at. `None` for lines
+    /// imported before it was recorded.
+    #[serde(default)]
+    pub enter_stop_idx: Option<usize>,
+    /// The NIMBY stop index the run leaves the line at.
+    #[serde(default)]
+    pub exit_stop_idx: Option<usize>,
 }
 
 /// Where the import put a NIMBY run when it was not the forward auto

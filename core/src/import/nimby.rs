@@ -2931,6 +2931,8 @@ fn collect_runs_for_line<'a>(
             schedule_id: schedule.id.clone(),
             shift_id: shift.id.clone(),
             run_index,
+            enter_stop_idx: Some(run.enter_stop_idx),
+            exit_stop_idx: Some(run.exit_stop_idx),
         };
         let departure = run.arrival_departure.get(1).copied().unwrap_or(0);
         let local_departure = apply_tz_delta(departure, schedule.tz_delta_s);
@@ -3708,6 +3710,8 @@ mod tests {
             schedule_id: "0x6000000000001".to_string(),
             shift_id: "0x1dc1e0d".to_string(),
             run_index: 0,
+            enter_stop_idx: None,
+            exit_stop_idx: None,
         };
         for hour in 0..=3 {
             schedule.add_departure(base + hour * 3600, &run_ref);

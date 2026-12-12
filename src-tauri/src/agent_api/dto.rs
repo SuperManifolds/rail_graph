@@ -6,8 +6,8 @@ use chrono::{NaiveDateTime, Weekday};
 use petgraph::stable_graph::{EdgeIndex, NodeIndex};
 use railgraph_core::conflict::{Conflict, ConflictGroup, ConflictType, StationCrossing};
 use railgraph_core::models::{
-    DaysOfWeek, GraphView, Legend, Line, LineFolder, ManualDeparture, Node, ProjectSettings, RailwayGraph,
-    RouteSegment, TrackDirection,
+    BlockBoundary, BlockDirection, DaysOfWeek, GraphView, Legend, Line, LineFolder,
+    ManualDeparture, Node, Platform, ProjectSettings, RailwayGraph, RouteSegment, TrackDirection,
 };
 use railgraph_core::ops::{IdGenerations, ObjectId};
 use railgraph_core::train_journey::TrainJourney;
@@ -79,6 +79,27 @@ pub struct ProjectSummary {
     pub can_redo: bool,
 }
 
+/// A platform with what the NIMBY sidecar records about it.
+#[derive(Debug, Serialize)]
+pub struct PlatformDto {
+    pub name: String,
+    /// Usable length in metres, when known.
+    pub length_m: Option<f64>,
+    /// NIMBY ids of the neighbour stations trains may arrive from; empty
+    /// means from either side.
+    pub arrive_from: Vec<String>,
+}
+
+impl PlatformDto {
+    fn new(platform: &Platform) -> Self {
+        Self {
+            name: platform.name.clone(),
+            length_m: platform.length_m,
+            arrive_from: platform.arrive_from.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct NodeDto {
     pub id: String,
@@ -88,6 +109,12 @@ pub struct NodeDto {
     pub platforms: Vec<String>,
     pub position: Option<(f64, f64)>,
     pub external_id: Option<String>,
+    /// The platforms in `platforms` order, with lengths and arrival sides.
+    pub platform_details: Vec<PlatformDto>,
+    /// Junctions only: whether movements cross on different levels, so the
+    /// junction rule does not apply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grade_separated: Option<bool>,
 }
 
 impl NodeDto {
@@ -102,6 +129,8 @@ impl NodeDto {
                 platforms: station.platforms.iter().map(|p| p.name.clone()).collect(),
                 position: station.position,
                 external_id: station.external_id.clone(),
+                platform_details: station.platforms.iter().map(PlatformDto::new).collect(),
+                grade_separated: None,
             },
             Node::Junction(junction) => Self {
                 id,
@@ -111,6 +140,8 @@ impl NodeDto {
                 platforms: Vec::new(),
                 position: junction.position,
                 external_id: junction.external_id.clone(),
+                platform_details: Vec::new(),
+                grade_separated: Some(junction.grade_separated),
             },
         }
     }
@@ -128,6 +159,37 @@ pub struct SectionDto {
     pub distance: Option<f64>,
     pub default_platform_from: Option<usize>,
     pub default_platform_to: Option<usize>,
+    /// Block signals on the section's tracks; empty when the whole section
+    /// is one block per track.
+    pub blocks: Vec<BlockDto>,
+}
+
+/// A block boundary on one track of a section.
+#[derive(Debug, Serialize)]
+pub struct BlockDto {
+    /// Distance from the section's `from` node, in km.
+    pub at_km: f64,
+    /// Index into the section's tracks.
+    pub track: usize,
+    /// `forward` (from to to), `backward` or `both`.
+    pub direction: &'static str,
+    /// NIMBY signal id, when known.
+    pub signal_id: Option<String>,
+}
+
+impl BlockDto {
+    pub fn new(block: &BlockBoundary) -> Self {
+        Self {
+            at_km: block.at_km,
+            track: block.track,
+            direction: match block.direction {
+                BlockDirection::Forward => "forward",
+                BlockDirection::Backward => "backward",
+                BlockDirection::Both => "both",
+            },
+            signal_id: block.signal_id.clone(),
+        }
+    }
 }
 
 pub fn track_direction(direction: TrackDirection) -> &'static str {
@@ -290,6 +352,14 @@ pub struct LineDto {
     pub forward_route: Vec<SegmentDto>,
     pub return_route: Vec<SegmentDto>,
     pub manual_departures: Vec<ManualDepartureDto>,
+    /// The NIMBY line id, for lines imported from NIMBY Rails.
+    pub external_id: Option<String>,
+    /// Train length in metres, checked against platform lengths.
+    pub train_length_m: Option<f64>,
+    /// Shortest terminus turnaround in seconds, for the solver.
+    pub min_turnaround_s: Option<i64>,
+    /// Trains the NIMBY save runs on the line.
+    pub fleet_in_save: Option<u32>,
 }
 
 impl LineDto {
@@ -338,6 +408,10 @@ impl LineDto {
                 .iter()
                 .map(|d| ManualDepartureDto::new(ids, d))
                 .collect(),
+            external_id: line.external_id.clone(),
+            train_length_m: line.train_length_m,
+            min_turnaround_s: line.min_turnaround_s,
+            fleet_in_save: line.fleet_in_save,
         }
     }
 }
@@ -405,6 +479,8 @@ pub struct SettingsDto {
     pub ignore_same_direction_platform_conflicts: bool,
     pub minimum_headway_s: i64,
     pub junction_clearance_s: i64,
+    /// Whether new nodes without a position are laid out automatically.
+    pub auto_layout_enabled: bool,
 }
 
 impl SettingsDto {
@@ -419,6 +495,7 @@ impl SettingsDto {
                 .ignore_same_direction_platform_conflicts,
             minimum_headway_s: duration_s(settings.minimum_headway),
             junction_clearance_s: duration_s(settings.junction_clearance),
+            auto_layout_enabled: settings.auto_layout_enabled,
         }
     }
 }
@@ -609,6 +686,51 @@ impl CrossingDto {
                 .map(|&n| ids.node(n)),
             journey1: crossing.journey1_id.clone(),
             journey2: crossing.journey2_id.clone(),
+        }
+    }
+}
+
+/// A chain of sections between two stations through passing loops and
+/// junctions only: what one sidecar section names.
+#[derive(Debug, Serialize)]
+pub struct StationSectionDto {
+    pub from: String,
+    pub to: String,
+    pub from_name: String,
+    pub to_name: String,
+    /// NIMBY station ids, which the sidecar's `from` and `to` take.
+    pub from_external_id: Option<String>,
+    pub to_external_id: Option<String>,
+    /// Section ids (edges) in order from `from` to `to`.
+    pub edges: Vec<String>,
+    /// Sum of the sections' distances in km; null when one has none.
+    pub distance_km: Option<f64>,
+}
+
+impl StationSectionDto {
+    pub fn new(ids: &Ids, from: NodeIndex, to: NodeIndex, edges: &[(EdgeIndex, bool)]) -> Self {
+        let external_id = |node: NodeIndex| {
+            ids.graph
+                .graph
+                .node_weight(node)
+                .and_then(Node::as_station)
+                .and_then(|station| station.external_id.clone())
+        };
+        Self {
+            from: ids.node(from),
+            to: ids.node(to),
+            from_name: ids.node_name(from),
+            to_name: ids.node_name(to),
+            from_external_id: external_id(from),
+            to_external_id: external_id(to),
+            edges: edges
+                .iter()
+                .map(|(edge, _)| ids.edge(edge.index()))
+                .collect(),
+            distance_km: edges
+                .iter()
+                .map(|(edge, _)| ids.graph.graph.edge_weight(*edge).and_then(|e| e.distance))
+                .sum(),
         }
     }
 }

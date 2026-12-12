@@ -257,6 +257,16 @@ fn main() {
             agent_api::agent_file_roots_add,
             agent_api::agent_file_roots_remove,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if !matches!(event, tauri::RunEvent::Exit) {
+                return;
+            }
+            // A change committed in the last debounce window before quit
+            // still reaches the disk.
+            if let Some(state) = app.try_state::<AppState>() {
+                state.project.flush_saves();
+            }
+        });
 }

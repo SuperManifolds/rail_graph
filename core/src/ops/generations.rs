@@ -13,12 +13,38 @@ use serde::{Deserialize, Serialize};
 use super::{ObjectId, OpError};
 use crate::models::RailwayGraph;
 
+/// Generations one app session may hand out per index; each session's
+/// generations start at its epoch times this.
+pub const GENERATION_EPOCH_STRIDE: u32 = 1_000_000;
+/// Session epochs are below this, so every generation fits in a `u32`.
+pub const MAX_SESSION_EPOCH: u32 = u32::MAX / GENERATION_EPOCH_STRIDE;
+/// Revs one app session may reach; each session's revs start at its epoch
+/// times this, so a rev kept from another session is recognised.
+pub const REV_EPOCH_STRIDE: u64 = 1_000_000_000;
+
+/// The first rev of the app session with `epoch`.
+#[must_use]
+pub fn first_rev(epoch: u32) -> u64 {
+    u64::from(epoch) * REV_EPOCH_STRIDE
+}
+
+/// Whether two revs come from the same app session.
+#[must_use]
+pub fn same_session_revs(a: u64, b: u64) -> bool {
+    a / REV_EPOCH_STRIDE == b / REV_EPOCH_STRIDE
+}
+
 /// Generation counters, one per node index and one per edge index. Not
-/// persisted: a fresh app session starts every index at 0.
+/// persisted: a fresh app session starts every index at its epoch's first
+/// generation, `epoch * GENERATION_EPOCH_STRIDE`, so an id kept from another
+/// session is refused instead of naming whatever sits at its index now.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdGenerations {
     nodes: Vec<u32>,
     edges: Vec<u32>,
+    /// The app session's epoch, below `MAX_SESSION_EPOCH`.
+    #[serde(default)]
+    epoch: u32,
 }
 
 /// The generations that changed in one commit, as `(index, generation)` pairs.
@@ -35,13 +61,13 @@ impl GenerationsDelta {
     }
 }
 
-fn get(counters: &[u32], index: usize) -> u32 {
-    counters.get(index).copied().unwrap_or(0)
+fn get(counters: &[u32], index: usize, base: u32) -> u32 {
+    counters.get(index).copied().unwrap_or(base)
 }
 
-fn bump(counters: &mut Vec<u32>, index: usize, changed: &mut Vec<(u32, u32)>) {
+fn bump(counters: &mut Vec<u32>, index: usize, base: u32, changed: &mut Vec<(u32, u32)>) {
     if counters.len() <= index {
-        counters.resize(index + 1, 0);
+        counters.resize(index + 1, base);
     }
     counters[index] += 1;
     changed.push((to_u32(index), counters[index]));
@@ -101,14 +127,41 @@ fn edge_bound(a: &RailwayGraph, b: &RailwayGraph) -> usize {
 }
 
 impl IdGenerations {
+    /// Fresh counters for the app session with `epoch`, which must be below
+    /// `MAX_SESSION_EPOCH` (larger values are clamped to fit).
+    #[must_use]
+    pub fn for_session(epoch: u32) -> Self {
+        Self {
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            epoch: epoch.min(MAX_SESSION_EPOCH - 1),
+        }
+    }
+
+    /// The app session's epoch.
+    #[must_use]
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    /// The generation of an index nothing has bumped this session.
+    fn base(&self) -> u32 {
+        self.epoch * GENERATION_EPOCH_STRIDE
+    }
+
+    /// Whether `generation` was handed out by this session.
+    fn in_session(&self, generation: u32) -> bool {
+        generation / GENERATION_EPOCH_STRIDE == self.epoch
+    }
+
     #[must_use]
     pub fn node_generation(&self, index: usize) -> u32 {
-        get(&self.nodes, index)
+        get(&self.nodes, index, self.base())
     }
 
     #[must_use]
     pub fn edge_generation(&self, index: usize) -> u32 {
-        get(&self.edges, index)
+        get(&self.edges, index, self.base())
     }
 
     #[must_use]
@@ -135,12 +188,16 @@ impl IdGenerations {
     /// Resolve a node id against `graph`.
     ///
     /// # Errors
-    /// `StaleId` when the generation is old, `NotFound` when no node sits at
-    /// the index, `InvalidArgument` when `id` is not a node id.
+    /// `OtherSession` when the id comes from another app session, `StaleId`
+    /// when the generation is old, `NotFound` when no node sits at the index,
+    /// `InvalidArgument` when `id` is not a node id.
     pub fn resolve_node(&self, graph: &RailwayGraph, id: &ObjectId) -> Result<NodeIndex, OpError> {
         let ObjectId::Node(index, generation) = *id else {
             return Err(OpError::InvalidArgument(format!("{id} is not a node id")));
         };
+        if !self.in_session(generation) {
+            return Err(OpError::OtherSession(id.to_string()));
+        }
         let index = index as usize;
         if self.node_generation(index) != generation {
             return Err(OpError::StaleId(id.to_string()));
@@ -154,12 +211,16 @@ impl IdGenerations {
     /// Resolve an edge id against `graph`.
     ///
     /// # Errors
-    /// `StaleId` when the generation is old, `NotFound` when no edge sits at
-    /// the index, `InvalidArgument` when `id` is not an edge id.
+    /// `OtherSession` when the id comes from another app session, `StaleId`
+    /// when the generation is old, `NotFound` when no edge sits at the index,
+    /// `InvalidArgument` when `id` is not an edge id.
     pub fn resolve_edge(&self, graph: &RailwayGraph, id: &ObjectId) -> Result<EdgeIndex, OpError> {
         let ObjectId::Edge(index, generation) = *id else {
             return Err(OpError::InvalidArgument(format!("{id} is not an edge id")));
         };
+        if !self.in_session(generation) {
+            return Err(OpError::OtherSession(id.to_string()));
+        }
         let index = index as usize;
         if self.edge_generation(index) != generation {
             return Err(OpError::StaleId(id.to_string()));
@@ -183,12 +244,13 @@ impl IdGenerations {
         after: &RailwayGraph,
         renamed: &[(NodeIndex, String)],
     ) -> GenerationsDelta {
+        let base = self.base();
         let mut delta = GenerationsDelta::default();
         for index in 0..node_bound(before, after) {
             let old = node_identity(before, index);
             let new = node_identity(after, index);
             if old != new && !is_rename(&old, &new, index, renamed) {
-                bump(&mut self.nodes, index, &mut delta.nodes);
+                bump(&mut self.nodes, index, base, &mut delta.nodes);
             }
         }
         let bumped_nodes: std::collections::HashSet<usize> = delta
@@ -203,7 +265,7 @@ impl IdGenerations {
                 bumped_nodes.contains(&a.index()) || bumped_nodes.contains(&b.index())
             });
             if old != new || endpoint_bumped {
-                bump(&mut self.edges, index, &mut delta.edges);
+                bump(&mut self.edges, index, base, &mut delta.edges);
             }
         }
         delta
@@ -219,6 +281,7 @@ impl IdGenerations {
         restored: &RailwayGraph,
         snapshot: &Self,
     ) -> GenerationsDelta {
+        let base = self.base();
         let mut delta = GenerationsDelta::default();
         for index in 0..node_bound(current, restored) {
             let now = has_node(current, index);
@@ -226,7 +289,7 @@ impl IdGenerations {
             let same =
                 now && then && snapshot.node_generation(index) == self.node_generation(index);
             if (now || then) && !same {
-                bump(&mut self.nodes, index, &mut delta.nodes);
+                bump(&mut self.nodes, index, base, &mut delta.nodes);
             }
         }
         for index in 0..edge_bound(current, restored) {
@@ -236,7 +299,7 @@ impl IdGenerations {
                 && now == then
                 && snapshot.edge_generation(index) == self.edge_generation(index);
             if (now.is_some() || then.is_some()) && !same {
-                bump(&mut self.edges, index, &mut delta.edges);
+                bump(&mut self.edges, index, base, &mut delta.edges);
             }
         }
         delta
@@ -250,15 +313,16 @@ impl IdGenerations {
         before: &RailwayGraph,
         after: &RailwayGraph,
     ) -> GenerationsDelta {
+        let base = self.base();
         let mut delta = GenerationsDelta::default();
         for index in 0..node_bound(before, after) {
             if has_node(before, index) || has_node(after, index) {
-                bump(&mut self.nodes, index, &mut delta.nodes);
+                bump(&mut self.nodes, index, base, &mut delta.nodes);
             }
         }
         for index in 0..edge_bound(before, after) {
             if edge_endpoints(before, index).is_some() || edge_endpoints(after, index).is_some() {
-                bump(&mut self.edges, index, &mut delta.edges);
+                bump(&mut self.edges, index, base, &mut delta.edges);
             }
         }
         delta
@@ -266,18 +330,19 @@ impl IdGenerations {
 
     /// Apply a delta received from the backend.
     pub fn apply_delta(&mut self, delta: &GenerationsDelta) {
+        let base = self.base();
         for &(index, generation) in &delta.nodes {
-            set(&mut self.nodes, index as usize, generation);
+            set(&mut self.nodes, index as usize, base, generation);
         }
         for &(index, generation) in &delta.edges {
-            set(&mut self.edges, index as usize, generation);
+            set(&mut self.edges, index as usize, base, generation);
         }
     }
 }
 
-fn set(counters: &mut Vec<u32>, index: usize, generation: u32) {
+fn set(counters: &mut Vec<u32>, index: usize, base: u32, generation: u32) {
     if counters.len() <= index {
-        counters.resize(index + 1, 0);
+        counters.resize(index + 1, base);
     }
     counters[index] = generation;
 }
@@ -482,5 +547,41 @@ mod tests {
             generations.resolve_node(&graph, &ObjectId::Node(99, 0)),
             Err(OpError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn ids_from_another_session_are_refused_as_such() {
+        let (graph, [a, b, _]) = three_stations();
+        let earlier = IdGenerations::for_session(3);
+        let now = IdGenerations::for_session(5);
+        let old_a = earlier.node_id(a);
+        let old_edge = earlier.edge_id(graph.graph.edge_indices().next().expect("edge"));
+        assert_eq!(old_a, ObjectId::Node(0, 3 * GENERATION_EPOCH_STRIDE));
+        assert!(matches!(
+            now.resolve_node(&graph, &old_a),
+            Err(OpError::OtherSession(_))
+        ));
+        assert!(matches!(
+            now.resolve_edge(&graph, &old_edge),
+            Err(OpError::OtherSession(_))
+        ));
+        assert_eq!(now.resolve_node(&graph, &now.node_id(b)), Ok(b));
+
+        let mut bumped = now.clone();
+        let mut after = graph.clone();
+        after.delete_station(b);
+        let delta = bumped.observe_commit(&graph, &after, &[]);
+        assert!(delta
+            .nodes
+            .iter()
+            .all(|&(_, generation)| generation / GENERATION_EPOCH_STRIDE == 5));
+        let mut window = IdGenerations::for_session(5);
+        window.apply_delta(&delta);
+        assert_eq!(
+            window, bumped,
+            "a window replays the delta to the same table"
+        );
+        assert!(same_session_revs(first_rev(5) + 7, first_rev(5)));
+        assert!(!same_session_revs(first_rev(3) + 7, first_rev(5) + 7));
     }
 }

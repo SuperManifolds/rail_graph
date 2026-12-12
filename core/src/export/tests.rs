@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use super::nimby::{export, fingerprints, NimbyExport, NimbyLineExport};
+use super::nimby::{export, fingerprints, NimbyExport, NimbyLineExport, ShiftBreak};
 use crate::import::nimby::{parse_nimby_json, NimbyImportData};
 use crate::models::{Line, Node, Project, RailwayGraph, ScheduleMode, Stations};
 use crate::ops::{
@@ -128,6 +128,10 @@ fn unmodified_nsb_lines_export_the_nimby_templates_and_runs() {
     let started = Instant::now();
     let export = export(project, None, None);
     let elapsed = started.elapsed();
+    assert!(
+        export.broken_shifts.is_empty(),
+        "the import keeps every shift"
+    );
     let bytes = serde_json::to_vec(&export).expect("serializes").len();
     eprintln!(
         "NSB export: {} lines, {} not exportable, {bytes} bytes of JSON, {:.0} ms",
@@ -338,6 +342,40 @@ fn shifting_only_the_return_moves_the_return_half_of_the_template() {
     for (stop, &(arrival, departure)) in base.iter().enumerate().skip(6) {
         assert_eq!(exported.template[stop], (arrival + 300, departure + 300));
     }
+}
+
+#[test]
+fn a_run_that_now_ends_after_the_next_run_of_its_shift_starts_breaks_the_shift() {
+    let mut project = bergensbanen();
+    assert!(export(&project, None, None).broken_shifts.is_empty());
+    let line = r40(&project).id;
+    // Shift 0x1dc1e0e runs R40 Bergen - Myrdal - Bergen, arriving 36540,
+    // then Bergen - Arna from 37200: 660 s to turn. 300 s more on the return
+    // half leaves 360 s; 700 s more overruns by 40 s.
+    shift(&mut project, line, Some(RouteDirection::Return), 300);
+    assert!(export(&project, None, None).broken_shifts.is_empty());
+    shift(&mut project, line, Some(RouteDirection::Return), 400);
+    let exported = export(&project, None, None);
+    assert_eq!(
+        exported.broken_shifts,
+        vec![ShiftBreak {
+            schedule_id: "0x6000000010001".to_string(),
+            shift_id: "0x1dc1e0e".to_string(),
+            run_index: 0,
+            line: "0x10".to_string(),
+            next_run_index: 1,
+            next_line: "0x10".to_string(),
+            gap_s: -40,
+            imported_gap_s: 660,
+        }]
+    );
+    let flam_only: HashSet<uuid::Uuid> = HashSet::from([line_by_nimby_id(&project, "0x11").id]);
+    assert!(
+        export(&project, Some(&flam_only), None)
+            .broken_shifts
+            .is_empty(),
+        "breaks are reported with the lines they involve"
+    );
 }
 
 #[test]

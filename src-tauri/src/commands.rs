@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use railgraph_core::import::csv::{analyze_csv, CsvImportConfig};
 use railgraph_core::import::nimby::{parse_nimby_json, NimbyImportData};
@@ -12,15 +13,28 @@ use tauri_plugin_opener::OpenerExt;
 use crate::conflicts::{self, ConflictInput};
 use crate::file_access::FileAccess;
 use crate::library::TrashEntry;
-use crate::project_state::CommitResult;
+use crate::project_state::{CommitGuard, CommitResult, ProjectState};
 
 // --- Storage Commands ---
+
+/// Run `f` on the project state in a blocking task, so a command that
+/// waits for the project lock (held through a commit and its hooks) or reads
+/// files never holds up the main thread.
+async fn on_project_state<T: Send + 'static>(
+    state: &crate::AppState,
+    f: impl FnOnce(&ProjectState) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let project = Arc::clone(&state.project);
+    tauri::async_runtime::spawn_blocking(move || f(&project))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
 
 /// List all saved projects.
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
-pub fn list_projects(state: tauri::State<'_, crate::AppState>) -> Result<Vec<ProjectMetadata>, String> {
-    state.project.library().map_err(|e| e.to_string())?.list()
+pub async fn list_projects(state: tauri::State<'_, crate::AppState>) -> Result<Vec<ProjectMetadata>, String> {
+    on_project_state(&state, |project| project.library().map_err(|e| e.to_string())?.list()).await
 }
 
 /// Projects in the trash, newest first.
@@ -174,8 +188,9 @@ pub async fn detect_conflicts(
 /// bytes, the generations as `MessagePack`, then the versioned project bytes.
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
-pub fn load_project_state(state: tauri::State<'_, crate::AppState>) -> Result<Response, String> {
-    let (rev, generations, project_bytes) = state.project.snapshot_bytes()?;
+pub async fn load_project_state(state: tauri::State<'_, crate::AppState>) -> Result<Response, String> {
+    let (rev, generations, project_bytes) =
+        on_project_state(&state, ProjectState::snapshot_bytes).await?;
     let generations = rmp_serde::to_vec(&generations)
         .map_err(|e| format!("Failed to serialize id generations: {e}"))?;
     let generations_len = u64::try_from(generations.len())
@@ -203,8 +218,8 @@ pub async fn apply_ops(
     label: String,
 ) -> Result<CommitResult, String> {
     let source = Source::parse(window.label());
-    std::sync::Arc::clone(&state.project)
-        .commit_ops(source, label, ops, FileAccess::Owner)
+    Arc::clone(&state.project)
+        .commit_ops(source, label, ops, FileAccess::Owner, CommitGuard::default())
         .await
         .map_err(|e| e.to_string())
 }
@@ -213,27 +228,29 @@ pub async fn apply_ops(
 /// nothing to undo.
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
-pub fn undo(
+pub async fn undo(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<Option<String>, String> {
-    state.project.undo(&Source::parse(window.label()))
+    let source = Source::parse(window.label());
+    on_project_state(&state, move |project| project.undo(&source)).await
 }
 
 /// Redo the newest undone change. Returns its label, or `None`.
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
-pub fn redo(
+pub async fn redo(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<Option<String>, String> {
-    state.project.redo(&Source::parse(window.label()))
+    let source = Source::parse(window.label());
+    on_project_state(&state, move |project| project.redo(&source)).await
 }
 
 /// Save per-window metadata (viewport states, window layouts) into the project.
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
-pub fn save_window_metadata(
+pub async fn save_window_metadata(
     state: tauri::State<'_, crate::AppState>,
     window_layouts: String,
     viewport_states: String,
@@ -244,8 +261,11 @@ pub fn save_window_metadata(
     let viewports: HashMap<String, railgraph_core::models::ViewportState> =
         serde_json::from_str(&viewport_states)
             .map_err(|e| format!("Deserialize viewports: {e}"))?;
-    state.project.update_window_metadata(layouts, &viewports);
-    Ok(())
+    on_project_state(&state, move |project| {
+        project.update_window_metadata(layouts, &viewports);
+        Ok(())
+    })
+    .await
 }
 
 // --- Presence and app actions ---

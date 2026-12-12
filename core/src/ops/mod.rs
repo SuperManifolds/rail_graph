@@ -4,6 +4,7 @@
 //! `docs/agent-api/actions.md`). The backend applies ops through one sequencer,
 //! so the UI and the agent API share the same code path.
 
+mod batch;
 mod data;
 mod folder;
 mod generations;
@@ -23,9 +24,13 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+pub use batch::apply_batch;
 pub use data::{FieldSet, ProjectData, ProjectField};
 pub use folder::{FolderOp, Placement};
-pub use generations::{GenerationsDelta, IdGenerations};
+pub use generations::{
+    first_rev, same_session_revs, GenerationsDelta, IdGenerations, GENERATION_EPOCH_STRIDE,
+    MAX_SESSION_EPOCH, REV_EPOCH_STRIDE,
+};
 pub use hooks::{run_commit_hooks, HookBaseline, HOOKS};
 pub use id::{ObjectId, ObjectIdParseError};
 pub use import::{ImportOp, NimbyImportOptions};
@@ -240,6 +245,17 @@ pub enum OpError {
     Busy,
     /// The backend could not finish the commit.
     Internal(String),
+    /// The caller expected the project at another rev: it changed since the
+    /// caller read it, or the rev comes from another app session.
+    StaleRev {
+        expected: u64,
+        current: u64,
+    },
+    /// The id was read in another app session.
+    OtherSession(String),
+    /// Nothing was applied, for the reason given (for example the request
+    /// was cancelled, or another project was opened while the op ran).
+    Aborted(String),
 }
 
 impl fmt::Display for OpError {
@@ -252,6 +268,19 @@ impl fmt::Display for OpError {
             Self::InvalidArgument(message) => write!(f, "invalid argument: {message}"),
             Self::Busy => f.write_str("the project changed while the op ran; retry"),
             Self::Internal(message) => write!(f, "internal error: {message}"),
+            Self::StaleRev { expected, current } if !same_session_revs(*expected, *current) => write!(
+                f,
+                "rev {expected} is from another app session (the project is at rev {current}): read the project again"
+            ),
+            Self::StaleRev { expected, current } => write!(
+                f,
+                "the project is at rev {current}, not the expected rev {expected}: it changed since it was read; read it again and retry"
+            ),
+            Self::OtherSession(id) => write!(
+                f,
+                "{id} is from another app session (the app restarted since it was read): read the current ids"
+            ),
+            Self::Aborted(reason) => write!(f, "nothing was applied: {reason}"),
         }
     }
 }

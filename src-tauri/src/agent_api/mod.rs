@@ -47,6 +47,10 @@ pub struct AgentApi {
     running: Mutex<Option<server::ServerHandle>>,
     menu_item: Mutex<Option<CheckMenuItem<Wry>>>,
     file_roots: SharedRoots,
+    /// Held while the server starts or stops, so those never overlap.
+    lifecycle: tauri::async_runtime::Mutex<()>,
+    /// Why the last start failed, until a start succeeds or the API stops.
+    last_error: Mutex<Option<String>>,
 }
 
 /// What Settings shows about the agent API.
@@ -147,26 +151,55 @@ impl AgentApi {
         lock(&self.running).is_some()
     }
 
-    fn stop(&self) {
-        if let Some(handle) = lock(&self.running).take() {
-            handle.stop();
-            log::info!("Agent API stopped");
-        }
+    /// The port the running server listens on.
+    fn running_port(&self) -> Option<u16> {
+        lock(&self.running)
+            .as_ref()
+            .map(|handle| handle.addr.port())
     }
 
+    /// Stop the server and wait until its listener is closed.
+    async fn stop(&self) {
+        let handle = lock(&self.running).take();
+        if let Some(handle) = handle {
+            handle.stop_and_wait().await;
+            log::info!("Agent API stopped");
+        }
+        *lock(&self.last_error) = None;
+    }
+
+    /// Start the server on the stored port. Nothing happens when it already
+    /// runs there; on another port it stops first and waits for the old
+    /// listener to close. A failure is kept for the status.
     async fn start(&self, app: &AppHandle) -> Result<(), String> {
-        self.stop();
-        let token = stored_token(app)?;
-        let handle = server::start(
-            project_state(app),
-            self.file_roots.clone(),
-            Arc::clone(&app.state::<crate::AppState>().presence),
-            stored_port(app),
-            &token,
-        )
-        .await?;
-        *lock(&self.running) = Some(handle);
-        Ok(())
+        let port = stored_port(app);
+        if self.running_port() == Some(port) {
+            return Ok(());
+        }
+        self.stop().await;
+        let started = match stored_token(app) {
+            Ok(token) => {
+                server::start(
+                    project_state(app),
+                    self.file_roots.clone(),
+                    Arc::clone(&app.state::<crate::AppState>().presence),
+                    port,
+                    &token,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        match started {
+            Ok(handle) => {
+                *lock(&self.running) = Some(handle);
+                Ok(())
+            }
+            Err(e) => {
+                *lock(&self.last_error) = Some(e.clone());
+                Err(e)
+            }
+        }
     }
 
     fn status(&self, app: &AppHandle, error: Option<String>) -> AgentApiStatus {
@@ -180,19 +213,21 @@ impl AgentApi {
                 || endpoint_url(port),
                 |addr| format!("http://{addr}{}", server::MCP_PATH),
             ),
-            error,
+            error: error.or_else(|| lock(&self.last_error).clone()),
         }
     }
 
     /// Turn the server on or off and remember the choice. A failed start is
     /// reported in the status and leaves the API off.
     async fn set_enabled(&self, app: &AppHandle, enabled: bool) -> AgentApiStatus {
+        let lifecycle = self.lifecycle.lock().await;
         let result = if enabled {
             self.start(app).await
         } else {
-            self.stop();
+            self.stop().await;
             Ok(())
         };
+        drop(lifecycle);
         let error = result.err();
         let stored = enabled && error.is_none();
         let save_error = save_store_value(app, ENABLED_KEY, serde_json::Value::Bool(stored)).err();
@@ -201,7 +236,8 @@ impl AgentApi {
     }
 }
 
-/// Start the server at launch when the owner left it enabled.
+/// Start the server at launch when the owner left it enabled. A failure
+/// (for example the port in use) stays in the status Settings shows.
 pub fn start_if_enabled(app: &AppHandle) {
     if !stored_enabled(app) {
         return;
@@ -209,9 +245,11 @@ pub fn start_if_enabled(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let api = &app.state::<crate::AppState>().agent_api;
+        let lifecycle = api.lifecycle.lock().await;
         if let Err(e) = api.start(&app).await {
             log::error!("Agent API did not start: {e}");
         }
+        drop(lifecycle);
         api.sync_menu();
     });
 }

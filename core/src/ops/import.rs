@@ -609,17 +609,19 @@ mod tests {
             r40.return_route.last().and_then(|s| s.external_stop_idx),
             Some(10)
         );
-        let run_ref = |shift: &str, run_index| ExternalRunRef {
+        let run_ref = |shift: &str, run_index, (enter, exit)| ExternalRunRef {
             schedule_id: "0x6000000010001".to_string(),
             shift_id: shift.to_string(),
             run_index,
+            enter_stop_idx: Some(enter),
+            exit_stop_idx: Some(exit),
         };
         assert_eq!(
             r40.external_departures,
             vec![
-                (21_660, run_ref("0x1dc1e0d", 0)),
-                (25_260, run_ref("0x1dc1e0e", 0)),
-                (37_260, run_ref("0x1dc1e0e", 1)),
+                (21_660, run_ref("0x1dc1e0d", 0, (0, 10))),
+                (25_260, run_ref("0x1dc1e0e", 0, (0, 10))),
+                (37_260, run_ref("0x1dc1e0e", 1, (0, 1))),
             ]
         );
         let partial = r40
@@ -627,7 +629,7 @@ mod tests {
             .iter()
             .find(|departure| departure.train_number.as_deref() == Some("R40 02"))
             .expect("the Bergen - Arna short run is a manual departure");
-        assert_eq!(partial.external_ref, Some(run_ref("0x1dc1e0e", 1)));
+        assert_eq!(partial.external_ref, Some(run_ref("0x1dc1e0e", 1, (0, 1))));
         assert_eq!(line(&project, "0x11").external_departures.len(), 2);
     }
 

@@ -1,7 +1,11 @@
 //! The MCP HTTP server: streamable HTTP on 127.0.0.1 behind a bearer token.
 
+use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
 
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
@@ -15,16 +19,32 @@ use crate::project_state::ProjectState;
 
 /// Path of the MCP endpoint.
 pub const MCP_PATH: &str = "/mcp";
+/// Longest wait for a stopped server to close its listener.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A running server. Dropping the handle does not stop it; call [`Self::stop`].
+/// A running server. Dropping the handle does not stop it; call
+/// [`Self::stop_and_wait`].
 pub struct ServerHandle {
     cancel: CancellationToken,
     pub addr: SocketAddr,
+    task: tauri::async_runtime::JoinHandle<()>,
 }
 
 impl ServerHandle {
-    pub fn stop(&self) {
+    /// Stop the server and wait until it has closed its listener, so its
+    /// port can be bound again, or until `STOP_TIMEOUT` has passed.
+    pub async fn stop_and_wait(self) {
         self.cancel.cancel();
+        let mut task = self.task;
+        let mut timeout = tauri::async_runtime::spawn_blocking(|| std::thread::sleep(STOP_TIMEOUT));
+        std::future::poll_fn(|cx| {
+            let stopped = Pin::new(&mut task).poll(cx).is_ready();
+            if stopped || Pin::new(&mut timeout).poll(cx).is_ready() {
+                return Poll::Ready(());
+            }
+            Poll::Pending
+        })
+        .await;
     }
 }
 
@@ -83,7 +103,7 @@ pub async fn start(
     let cancel = CancellationToken::new();
     let app = router(state, roots, presence, token, &cancel);
     let shutdown = cancel.clone();
-    tauri::async_runtime::spawn(async move {
+    let task = tauri::async_runtime::spawn(async move {
         let result = axum::serve(listener, app)
             .with_graceful_shutdown(async move { shutdown.cancelled_owned().await })
             .await;
@@ -92,5 +112,5 @@ pub async fn start(
         }
     });
     log::info!("Agent API listening on http://{addr}{MCP_PATH}");
-    Ok(ServerHandle { cancel, addr })
+    Ok(ServerHandle { cancel, addr, task })
 }
