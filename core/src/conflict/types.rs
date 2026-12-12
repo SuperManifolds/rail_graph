@@ -326,7 +326,8 @@ pub struct SerializableConflictContext {
     #[serde(default)]
     pub train_lengths_m: HashMap<uuid::Uuid, f64>,
     /// Display indices of junctions next to an edge with two or more
-    /// tracks: trains can pass there.
+    /// tracks: trains can pass there when one of them arrives over or
+    /// departs onto such an edge.
     #[serde(default)]
     pub passing_junctions: HashSet<usize>,
     /// For each junction by display index, the direction of each of its

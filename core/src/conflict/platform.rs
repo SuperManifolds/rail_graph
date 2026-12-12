@@ -219,6 +219,14 @@ fn check_dwell_meet(
         occ1.station_idx,
         (journey1.line_id, occ1.platform_idx),
         (journey2.line_id, occ2.platform_idx),
+        [
+            occ1.arrival_edge_index,
+            occ1.departure_edge_index,
+            occ2.arrival_edge_index,
+            occ2.departure_edge_index,
+        ]
+        .into_iter()
+        .flatten(),
     ) else {
         return;
     };

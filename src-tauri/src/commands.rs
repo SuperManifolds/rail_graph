@@ -4,7 +4,7 @@ use std::sync::Arc;
 use railgraph_core::import::csv::{analyze_csv, CsvImportConfig};
 use railgraph_core::import::nimby::{parse_nimby_json, NimbyImportData};
 use railgraph_core::models::ProjectMetadata;
-use railgraph_core::ops::{FileSource, Op, Source};
+use railgraph_core::ops::{FileSource, IdGenerations, Op, Source};
 use railgraph_core::ui_actions::{ActivityEntry, UiState, ISSUE_TRACKER_URL};
 use tauri::ipc::Response;
 use tauri_plugin_dialog::DialogExt;
@@ -26,6 +26,21 @@ async fn on_project_state<T: Send + 'static>(
 ) -> Result<T, String> {
     let project = Arc::clone(&state.project);
     tauri::async_runtime::spawn_blocking(move || f(&project))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+/// Run `f` on the project state in a blocking task after every call queued
+/// on `state.ordered_calls` before it, so these calls keep the order they
+/// came in.
+async fn in_call_order<T: Send + 'static>(
+    state: &crate::AppState,
+    f: impl FnOnce(&ProjectState) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let project = Arc::clone(&state.project);
+    state
+        .ordered_calls
+        .enqueue(move || f(&project))
         .await
         .map_err(|e| format!("Task join error: {e}"))?
 }
@@ -191,7 +206,18 @@ pub async fn detect_conflicts(
 pub async fn load_project_state(state: tauri::State<'_, crate::AppState>) -> Result<Response, String> {
     let (rev, generations, project_bytes) =
         on_project_state(&state, ProjectState::snapshot_bytes).await?;
-    let generations = rmp_serde::to_vec(&generations)
+    Ok(Response::new(startup_payload(rev, &generations, &project_bytes)?))
+}
+
+/// The start-up payload `load_project_state` sends: the rev as 8
+/// little-endian bytes, the length of the id generations as 8 little-endian
+/// bytes, the generations as `MessagePack`, then the versioned project bytes.
+fn startup_payload(
+    rev: u64,
+    generations: &IdGenerations,
+    project_bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    let generations = rmp_serde::to_vec(generations)
         .map_err(|e| format!("Failed to serialize id generations: {e}"))?;
     let generations_len = u64::try_from(generations.len())
         .map_err(|_| "Id generations too large".to_string())?;
@@ -201,8 +227,8 @@ pub async fn load_project_state(state: tauri::State<'_, crate::AppState>) -> Res
     bytes.extend_from_slice(&rev.to_le_bytes());
     bytes.extend_from_slice(&generations_len.to_le_bytes());
     bytes.extend_from_slice(&generations);
-    bytes.extend_from_slice(&project_bytes);
-    Ok(Response::new(bytes))
+    bytes.extend_from_slice(project_bytes);
+    Ok(bytes)
 }
 
 /// Apply a batch of ops atomically as one undo step labelled `label`, with
@@ -224,8 +250,8 @@ pub async fn apply_ops(
         .map_err(|e| e.to_string())
 }
 
-/// Undo the newest change. Returns its label, or `None` when there is
-/// nothing to undo.
+/// Undo the newest change, after earlier undo, redo and metadata calls.
+/// Returns its label, or `None` when there is nothing to undo.
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 pub async fn undo(
@@ -233,10 +259,11 @@ pub async fn undo(
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<Option<String>, String> {
     let source = Source::parse(window.label());
-    on_project_state(&state, move |project| project.undo(&source)).await
+    in_call_order(&state, move |project| project.undo(&source)).await
 }
 
-/// Redo the newest undone change. Returns its label, or `None`.
+/// Redo the newest undone change, after earlier undo, redo and metadata
+/// calls. Returns its label, or `None`.
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 pub async fn redo(
@@ -244,10 +271,11 @@ pub async fn redo(
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<Option<String>, String> {
     let source = Source::parse(window.label());
-    on_project_state(&state, move |project| project.redo(&source)).await
+    in_call_order(&state, move |project| project.redo(&source)).await
 }
 
-/// Save per-window metadata (viewport states, window layouts) into the project.
+/// Save per-window metadata (viewport states, window layouts) into the
+/// project, after earlier undo, redo and metadata calls.
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 pub async fn save_window_metadata(
@@ -261,7 +289,7 @@ pub async fn save_window_metadata(
     let viewports: HashMap<String, railgraph_core::models::ViewportState> =
         serde_json::from_str(&viewport_states)
             .map_err(|e| format!("Deserialize viewports: {e}"))?;
-    on_project_state(&state, move |project| {
+    in_call_order(&state, move |project| {
         project.update_window_metadata(layouts, &viewports);
         Ok(())
     })
@@ -303,4 +331,75 @@ pub fn open_issue_tracker(app: tauri::AppHandle) -> Result<(), String> {
     app.opener()
         .open_url(ISSUE_TRACKER_URL, None::<&str>)
         .map_err(|e| format!("Could not open the issue tracker: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project_state::tests::{rev, state_with_events};
+    use railgraph_core::models::{Project, Stations, Track, TrackDirection, Tracks};
+    use railgraph_core::ops::{InfraOp, ObjectId};
+
+    const U64_BYTES: usize = std::mem::size_of::<u64>();
+
+    /// Split a start-up payload the way a window does.
+    fn decode(payload: &[u8]) -> (u64, IdGenerations, Project) {
+        let (rev, rest) = payload.split_at(U64_BYTES);
+        let (len, rest) = rest.split_at(U64_BYTES);
+        let len = u64::from_le_bytes(len.try_into().expect("8 bytes"));
+        let len = usize::try_from(len).expect("length");
+        let (generations, project) = rest.split_at(len);
+        (
+            u64::from_le_bytes(rev.try_into().expect("8 bytes")),
+            rmp_serde::from_slice(generations).expect("generations"),
+            Project::from_bytes(project).expect("project"),
+        )
+    }
+
+    #[test]
+    fn a_window_builds_ids_the_backend_resolves_from_the_startup_payload() {
+        let mut project = Project::empty();
+        let bergen = project.graph.add_or_get_station("Bergen".to_string());
+        let arna = project.graph.add_or_get_station("Arna".to_string());
+        // Voss sits past every slot the commit bumps, so its generation comes
+        // from the session epoch alone.
+        let voss = project.graph.add_or_get_station("Voss".to_string());
+        let single = || {
+            vec![Track {
+                direction: TrackDirection::Bidirectional,
+            }]
+        };
+        project.graph.add_track(bergen, arna, single(), Some(8.0));
+        project.graph.add_track(arna, voss, single(), Some(60.0));
+        let (state, _events) = state_with_events(project);
+        // Replace Arna so its slot has a generation of its own.
+        let old_arna = state.read(|view| view.generations.node_id(arna));
+        let ops = [
+            Op::Infra(InfraOp::DeleteStation { node: old_arna }),
+            Op::Infra(InfraOp::AddStation {
+                name: "Arna".to_string(),
+                passing_loop: false,
+                platforms: Vec::new(),
+                position: None,
+                connect_to: None,
+                split_edge: None,
+            }),
+        ];
+        let source = Source::Window("main".to_string());
+        state.commit(&source, "Replace Arna", &ops).expect("commit");
+
+        let (backend_rev, generations, bytes) = state.snapshot_bytes().expect("snapshot");
+        let payload = startup_payload(backend_rev, &generations, &bytes).expect("payload");
+        let (window_rev, window_generations, window_project) = decode(&payload);
+        assert_eq!(window_rev, rev(1));
+        let arna_now = window_project.graph.get_station_index("Arna").expect("arna");
+        assert_ne!(window_generations.node_id(arna_now), old_arna);
+        for node in window_project.graph.graph.node_indices() {
+            let id = window_generations.node_id(node);
+            let resolved =
+                state.read(|view| view.generations.resolve_node(&view.project.graph, &id));
+            assert_eq!(resolved, Ok(node), "{id} from the window's table");
+            assert!(matches!(id, ObjectId::Node(_, generation) if generation > 0));
+        }
+    }
 }

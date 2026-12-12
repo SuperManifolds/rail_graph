@@ -133,7 +133,7 @@ pub fn apply_batch(
 mod tests {
     use super::*;
     use crate::models::{Stations, Track, TrackDirection, Tracks};
-    use crate::ops::{IdGenerations, InfraOp, StationField};
+    use crate::ops::{DistanceChange, IdGenerations, InfraOp, StationField};
 
     fn single_track() -> Vec<Track> {
         vec![Track {
@@ -219,5 +219,45 @@ mod tests {
         assert!(project.graph.graph[renamed]
             .as_station()
             .is_some_and(|s| s.passing_loop));
+    }
+
+    #[test]
+    fn an_edge_freed_and_refilled_earlier_in_the_batch_is_stale() {
+        let mut project = two_stations();
+        let generations = IdGenerations::default();
+        let ctx = ApplyCtx {
+            generations: &generations,
+            files: None,
+        };
+        let bergen = project.graph.get_station_index("Bergen").expect("bergen");
+        let arna = project.graph.get_station_index("Arna").expect("arna");
+        let index = project.graph.graph.find_edge(bergen, arna).expect("edge");
+        let edge = generations.edge_id(index);
+        let ops = [
+            Op::Infra(InfraOp::DeleteTrack { edge }),
+            Op::Infra(InfraOp::AddTrack {
+                a: generations.node_id(bergen),
+                b: generations.node_id(arna),
+                tracks: 1,
+                distance: Some(8.0),
+            }),
+            Op::Infra(InfraOp::EditTrack {
+                edge,
+                tracks: None,
+                distance: Some(DistanceChange::Km(9.5)),
+            }),
+        ];
+        let error = apply_batch(&mut project, &ops, &ctx).expect_err("stale");
+        assert!(
+            matches!(&error, OpError::StaleId(id) if id.starts_with(&edge.to_string())),
+            "{error}"
+        );
+        let refilled = project
+            .graph
+            .graph
+            .find_edge(bergen, arna)
+            .expect("new edge");
+        assert_eq!(refilled, index, "the new edge took the old slot");
+        assert_eq!(project.graph.graph[refilled].distance, Some(8.0));
     }
 }

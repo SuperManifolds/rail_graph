@@ -4,7 +4,7 @@ use petgraph::stable_graph::{EdgeIndex, NodeIndex};
 use serde::{Deserialize, Serialize};
 
 use super::line::resolve_station;
-use super::{ApplyCtx, FieldSet, ObjectId, OpError, OpOutcome};
+use super::{ApplyCtx, FieldSet, ObjectId, OpError, OpOutcome, RemovedSlots};
 use crate::import::create_tracks_with_count;
 use crate::models::{
     BlockBoundary, EdgeSplit, Junction, Junctions, Platform, Project, RailwayGraph, Stations,
@@ -293,8 +293,11 @@ pub(super) fn apply(
         } => set_track_default_platform(project, ctx, edge, *end, *platform),
         InfraOp::DeleteStation { node } => {
             let index = resolve_station(project, ctx, node)?;
-            delete_node(project, index);
-            Ok(graph_and_lines_changed(vec![*node]))
+            let removed = delete_node(project, index);
+            Ok(OpOutcome {
+                removed,
+                ..graph_and_lines_changed(vec![*node])
+            })
         }
         InfraOp::EditTrack {
             edge,
@@ -826,11 +829,16 @@ fn set_track_default_platform(
 }
 
 /// Delete a node with a bypass where it has one track in and one out, and
-/// move line routes onto the bypass.
-fn delete_node(project: &mut Project, node: NodeIndex) {
+/// move line routes onto the bypass. Returns the node's slot and the slots
+/// of the edges removed with it.
+fn delete_node(project: &mut Project, node: NodeIndex) -> RemovedSlots {
     let (removed_edges, bypass) = project.graph.delete_station(node);
     for line in &mut project.lines {
         line.update_route_after_deletion(&removed_edges, &bypass);
+    }
+    RemovedSlots {
+        nodes: vec![node.index()],
+        edges: removed_edges,
     }
 }
 
@@ -844,7 +852,13 @@ fn delete_junction(
     for line in &mut project.lines {
         line.update_route_after_deletion(&removed_edges, &bypass);
     }
-    Ok(graph_and_lines_changed(vec![*id]))
+    Ok(OpOutcome {
+        removed: RemovedSlots {
+            nodes: vec![node.index()],
+            edges: removed_edges,
+        },
+        ..graph_and_lines_changed(vec![*id])
+    })
 }
 
 fn delete_nodes(
@@ -853,12 +867,16 @@ fn delete_nodes(
     ids: &[ObjectId],
 ) -> Result<OpOutcome, OpError> {
     let nodes = resolve_nodes(project, ctx, ids)?;
+    let mut removed = RemovedSlots::default();
     for node in nodes {
         if project.graph.graph.contains_node(node) {
-            delete_node(project, node);
+            removed.extend(delete_node(project, node));
         }
     }
-    Ok(graph_and_lines_changed(ids.to_vec()))
+    Ok(OpOutcome {
+        removed,
+        ..graph_and_lines_changed(ids.to_vec())
+    })
 }
 
 /// Give an edge new tracks and fix line track indices that no longer fit.
@@ -913,7 +931,13 @@ fn delete_track(
         line.return_route
             .retain(|segment| segment.edge_index != edge_index);
     }
-    Ok(graph_and_lines_changed(vec![*id]))
+    Ok(OpOutcome {
+        removed: RemovedSlots {
+            nodes: Vec::new(),
+            edges: vec![edge_index],
+        },
+        ..graph_and_lines_changed(vec![*id])
+    })
 }
 
 fn edit_junction(
@@ -1394,6 +1418,59 @@ mod tests {
             ),
             Err(OpError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn insert_junction_splits_run_times_by_its_fraction_both_ways() {
+        let mut project = fixture();
+        let (arna, voss) = (
+            project.graph.get_station_index("Arna").expect("arna"),
+            project.graph.get_station_index("Voss").expect("voss"),
+        );
+        let arna_voss = edge_between(&project, "Arna", "Voss").index();
+        let line = &mut project.lines[0];
+        line.sync_routes = false;
+        line.return_route.clear();
+        assert!(line.create_route_between_stations(
+            voss,
+            project.graph.get_station_index("Bergen").expect("bergen"),
+            &project.graph,
+            crate::models::RouteDirection::Return,
+            project.settings.track_handedness,
+        ));
+        let run_time = chrono::Duration::minutes(40);
+        for segment in line.forward_route.iter_mut().chain(&mut line.return_route) {
+            if segment.edge_index == arna_voss {
+                segment.duration = Some(run_time);
+            }
+        }
+        let outcome = run!(
+            &mut project,
+            &InfraOp::InsertJunctionOnEdge {
+                edge: edge_id(&project, "Arna", "Voss"),
+                at: 0.25,
+                connect_to: None,
+            },
+        )
+        .expect("insert");
+        let ObjectId::Node(index, _) = outcome.created[0] else {
+            panic!("junction id");
+        };
+        let junction = NodeIndex::new(index as usize);
+        let graph = &project.graph.graph;
+        let near = graph.find_edge(arna, junction).expect("Arna half").index();
+        let far = graph.find_edge(junction, voss).expect("Voss half").index();
+        let duration = |route: &[crate::models::RouteSegment], edge: usize| {
+            route
+                .iter()
+                .find(|segment| segment.edge_index == edge)
+                .and_then(|segment| segment.duration)
+        };
+        let line = r10(&project);
+        for route in [&line.forward_route, &line.return_route] {
+            assert_eq!(duration(route, near), Some(chrono::Duration::minutes(10)));
+            assert_eq!(duration(route, far), Some(chrono::Duration::minutes(30)));
+        }
     }
 
     #[test]

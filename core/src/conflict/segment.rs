@@ -611,6 +611,21 @@ fn platform_at(journey: &TrainJourney, cached: &CachedSegment, station_idx: usiz
     })
 }
 
+/// The edges a train uses at the station at one end of its segment: the
+/// segment's own edge and the edge of the journey's segment on the other
+/// side of that station, if any.
+fn edges_at(journey: &TrainJourney, cached: &CachedSegment, station_idx: usize) -> [Option<usize>; 2] {
+    let neighbour = if cached.segment.idx_end == station_idx {
+        cached.segment_idx.checked_add(1)
+    } else {
+        cached.segment_idx.checked_sub(1)
+    };
+    let other = neighbour
+        .and_then(|segment_idx| journey.segments.get(segment_idx))
+        .map(|segment| segment.edge_index);
+    [Some(cached.edge_index), other]
+}
+
 /// Two trains crossing at a station on single track: an invalid meet when
 /// the station cannot hold both of them.
 fn check_crossing_meet(
@@ -627,6 +642,10 @@ fn check_crossing_meet(
         meet.station_idx,
         (journey1.line_id, platform_at(journey1, cached1, meet.station_idx)),
         (journey2.line_id, platform_at(journey2, cached2, meet.station_idx)),
+        edges_at(journey1, cached1, meet.station_idx)
+            .into_iter()
+            .chain(edges_at(journey2, cached2, meet.station_idx))
+            .flatten(),
     ) else {
         return;
     };

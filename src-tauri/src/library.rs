@@ -67,6 +67,35 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// The id of the process that wrote a temporary file `write_atomically`
+/// named, or `None` for any other name.
+fn temp_file_writer(name: &str) -> Option<u32> {
+    let stem = name.strip_suffix(TEMP_SUFFIX)?.strip_suffix('.')?;
+    let mut parts = stem.rsplitn(3, '.');
+    parts.next()?.parse::<u64>().ok()?;
+    let pid = parts.next()?.parse().ok()?;
+    parts.next().filter(|target| !target.is_empty())?;
+    Some(pid)
+}
+
+/// Remove the temporary files in `dir` that writes of other processes left
+/// behind when they stopped between writing and renaming. Returns how many
+/// were removed.
+fn remove_stale_temp_files(dir: &Path) -> Result<usize, String> {
+    let own = std::process::id();
+    let mut removed = 0;
+    for name in file_names(dir)? {
+        if temp_file_writer(&name).is_none_or(|pid| pid == own) {
+            continue;
+        }
+        match std::fs::remove_file(dir.join(&name)) {
+            Ok(()) => removed += 1,
+            Err(e) => log::warn!("Could not remove the leftover file {name}: {e}"),
+        }
+    }
+    Ok(removed)
+}
+
 /// Seconds since the Unix epoch.
 #[must_use]
 pub fn unix_now() -> u64 {
@@ -124,10 +153,12 @@ pub struct ProjectLibrary {
 }
 
 impl ProjectLibrary {
-    /// The library under `data_dir`, creating its folders.
+    /// The library under `data_dir`, creating its folders. Temporary files
+    /// that earlier processes left in the projects folder when they stopped
+    /// in the middle of a write are removed.
     ///
     /// # Errors
-    /// When the folders cannot be created.
+    /// When the folders cannot be created or the projects folder read.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
         let library = Self {
             projects: data_dir.join(PROJECTS_DIR),
@@ -137,6 +168,10 @@ impl ProjectLibrary {
         for dir in [&library.projects, &library.trash] {
             std::fs::create_dir_all(dir)
                 .map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+        }
+        let removed = remove_stale_temp_files(&library.projects)?;
+        if removed > 0 {
+            log::info!("Removed {removed} temporary files left by interrupted saves");
         }
         Ok(library)
     }
@@ -400,6 +435,61 @@ pub(crate) mod tests {
             .map(|entry| entry.name)
             .collect();
         assert_eq!(names, vec!["Recent".to_string(), "Edge".to_string()]);
+    }
+
+    /// A process id no test process has: the largest a `u32` holds.
+    const OTHER_PROCESS: u32 = u32::MAX;
+
+    #[test]
+    fn opening_the_library_removes_temporary_files_other_processes_left() {
+        let temp = TempLibrary::new();
+        let project = saved(&temp.library, "Vossebanen");
+        let target = temp
+            .library
+            .project_path(&project.metadata.id)
+            .expect("path");
+        let name = target.file_name().and_then(|n| n.to_str()).expect("name");
+        let projects = temp.library.projects_dir();
+        let crashed = projects.join(format!("{name}.{OTHER_PROCESS}.3.{TEMP_SUFFIX}"));
+        let in_flight = projects.join(format!("{name}.{}.4.{TEMP_SUFFIX}", std::process::id()));
+        let unrelated = projects.join(format!("notes.{TEMP_SUFFIX}"));
+        for path in [&crashed, &in_flight, &unrelated] {
+            std::fs::write(path, b"partial").expect("temp file");
+        }
+
+        let reopened = ProjectLibrary::open(&temp.dir).expect("reopen");
+        assert!(!crashed.exists(), "another process's leftover is removed");
+        assert!(in_flight.exists(), "this process's write in flight stays");
+        assert!(unrelated.exists(), "files the library did not write stay");
+        assert_eq!(reopened.list().expect("list").len(), 1);
+    }
+
+    #[test]
+    fn an_atomic_write_replaces_the_whole_target_and_leaves_no_temporary_file() {
+        let temp = TempLibrary::new();
+        let target = temp.library.projects_dir().join("timetable.json");
+        write_atomically(&target, b"a longer first version").expect("first");
+        write_atomically(&target, b"short").expect("second");
+        assert_eq!(std::fs::read(&target).expect("read"), b"short");
+        let names = file_names(temp.library.projects_dir()).expect("names");
+        assert_eq!(names, vec!["timetable.json".to_string()]);
+    }
+
+    #[test]
+    fn a_failed_atomic_write_leaves_the_target_and_no_temporary_file() {
+        let temp = TempLibrary::new();
+        // A rename onto a folder that holds a file fails.
+        let target = temp.library.projects_dir().join("occupied");
+        std::fs::create_dir(&target).expect("folder");
+        std::fs::write(target.join("kept.txt"), b"kept").expect("file");
+        assert!(write_atomically(&target, b"new bytes").is_err());
+        assert!(target.is_dir());
+        assert_eq!(
+            std::fs::read(target.join("kept.txt")).expect("read"),
+            b"kept"
+        );
+        let names = file_names(temp.library.projects_dir()).expect("names");
+        assert_eq!(names, vec!["occupied".to_string()]);
     }
 
     #[test]

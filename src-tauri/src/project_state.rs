@@ -479,6 +479,12 @@ impl ProjectState {
             .map(|_| SolveSlot(Arc::clone(&self.solving)))
     }
 
+    /// Whether a solve holds the slot, without taking it.
+    #[cfg(test)]
+    pub fn is_solving(&self) -> bool {
+        self.solving.load(Ordering::SeqCst)
+    }
+
     /// Write any pending save now, for example when the app quits.
     pub fn flush_saves(&self) {
         self.saver.flush();
@@ -544,9 +550,12 @@ impl ProjectState {
                 .graph
                 .as_ref()
                 .map_or_else(GenerationsDelta::default, |old| {
-                    inner
-                        .generations
-                        .observe_commit(old, &inner.project.graph, &outcome.renamed)
+                    inner.generations.observe_commit(
+                        old,
+                        &inner.project.graph,
+                        &outcome.renamed,
+                        &outcome.removed,
+                    )
                 });
         let current = |ids: Vec<ObjectId>| -> Vec<ObjectId> {
             ids.into_iter()
@@ -1030,9 +1039,16 @@ pub(crate) mod tests {
     };
 
     const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
-    /// Session epoch of test states, so revs start at 0 and ids at
-    /// generation 0.
-    const TEST_EPOCH: u32 = 0;
+    /// Session epoch of test states. It is not 0, so a test that loses the
+    /// epoch somewhere sees ids and revs from another session.
+    pub(crate) const TEST_EPOCH: u32 = 7;
+    /// Session epoch of a state that stands for the app after a restart.
+    const LATER_EPOCH: u32 = 8;
+
+    /// The rev `steps` commits after a test state was created.
+    pub(crate) fn rev(steps: u64) -> u64 {
+        first_rev(TEST_EPOCH) + steps
+    }
 
     /// A state whose events go to a channel instead of windows.
     pub(crate) fn state_with_events(
@@ -1074,10 +1090,10 @@ pub(crate) mod tests {
         let result = state
             .commit(&window(), "Set margin", &[margin(45)])
             .expect("commit");
-        assert_eq!(result.rev, 1);
+        assert_eq!(result.rev, rev(1));
         assert_eq!(margin_seconds(&state), 45);
         let event = events.recv_timeout(EVENT_TIMEOUT).expect("event");
-        assert_eq!(event.rev, 1);
+        assert_eq!(event.rev, rev(1));
         assert_eq!(event.kind, ChangeKind::Op);
         assert_eq!(event.label, "Set margin");
         assert_eq!(event.fields.keys().collect::<Vec<_>>(), vec!["settings"]);
@@ -1098,7 +1114,7 @@ pub(crate) mod tests {
         assert_eq!(margin_seconds(&state), 30);
         state.read(|view| {
             assert!(view.project.legend.show_conflicts);
-            assert_eq!(view.rev, 0);
+            assert_eq!(view.rev, rev(0));
             assert!(!view.undo.can_undo());
         });
         assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
@@ -1151,7 +1167,7 @@ pub(crate) mod tests {
         let revs: Vec<u64> = (0..200)
             .map(|_| events.recv_timeout(EVENT_TIMEOUT).expect("event").rev)
             .collect();
-        assert_eq!(revs, (1..=200).collect::<Vec<u64>>());
+        assert_eq!(revs, (1..=200).map(rev).collect::<Vec<u64>>());
     }
 
     #[test]
@@ -1182,9 +1198,9 @@ pub(crate) mod tests {
         assert_eq!(
             labels,
             vec![
-                (1, "Set margin".to_string(), ChangeKind::Op),
-                (2, "Undo: Set margin".to_string(), ChangeKind::Op),
-                (3, "Redo: Set margin".to_string(), ChangeKind::Op),
+                (rev(1), "Set margin".to_string(), ChangeKind::Op),
+                (rev(2), "Undo: Set margin".to_string(), ChangeKind::Op),
+                (rev(3), "Redo: Set margin".to_string(), ChangeKind::Op),
             ]
         );
     }
@@ -1538,10 +1554,10 @@ pub(crate) mod tests {
         let result = state
             .commit(&window(), "Add stations", &ops)
             .expect("commit");
-        assert_eq!(result.rev, 1);
+        assert_eq!(result.rev, rev(1));
 
         let event = events.recv_timeout(EVENT_TIMEOUT).expect("event");
-        assert_eq!(event.rev, 1);
+        assert_eq!(event.rev, rev(1));
         assert!(event.fields.contains_key("graph"));
         assert!(
             event.fields.contains_key("views"),
@@ -1653,6 +1669,88 @@ pub(crate) mod tests {
         assert_eq!(node_id(&state, "Arna"), arna);
     }
 
+    fn resolves_node(state: &ProjectState, id: &ObjectId) -> Result<(), OpError> {
+        state.read(|view| {
+            view.generations
+                .resolve_node(&view.project.graph, id)
+                .map(|_| ())
+        })
+    }
+
+    fn resolves_edge(state: &ProjectState, id: &ObjectId) -> Result<(), OpError> {
+        state.read(|view| {
+            view.generations
+                .resolve_edge(&view.project.graph, id)
+                .map(|_| ())
+        })
+    }
+
+    #[test]
+    fn a_station_deleted_and_added_again_in_one_commit_gets_a_new_id() {
+        let (state, _events) = state_with_events(positioned_corridor());
+        let arna = node_id(&state, "Arna");
+        let ops = [
+            Op::Infra(InfraOp::DeleteStation { node: arna }),
+            add_station("Arna", None),
+        ];
+        state
+            .commit(&window(), "Replace Arna", &ops)
+            .expect("commit");
+        let new_arna = node_id(&state, "Arna");
+        let (ObjectId::Node(old_slot, _), ObjectId::Node(new_slot, _)) = (arna, new_arna) else {
+            panic!("node ids");
+        };
+        assert_eq!(new_slot, old_slot, "the new Arna refills the old slot");
+        assert_ne!(new_arna, arna);
+        assert!(matches!(
+            resolves_node(&state, &arna),
+            Err(OpError::StaleId(_))
+        ));
+        assert_eq!(resolves_node(&state, &new_arna), Ok(()));
+    }
+
+    #[test]
+    fn an_edge_deleted_and_added_again_in_one_commit_gets_a_new_id() {
+        let (state, _events) = state_with_events(positioned_corridor());
+        let (bergen, arna) = (node_id(&state, "Bergen"), node_id(&state, "Arna"));
+        let edge = state.read(|view| {
+            let graph = &view.project.graph;
+            let index = graph
+                .graph
+                .find_edge(
+                    graph.get_station_index("Bergen").expect("bergen"),
+                    graph.get_station_index("Arna").expect("arna"),
+                )
+                .expect("edge");
+            view.generations.edge_id(index)
+        });
+        let ops = [
+            Op::Infra(InfraOp::DeleteTrack { edge }),
+            Op::Infra(InfraOp::AddTrack {
+                a: bergen,
+                b: arna,
+                tracks: 1,
+                distance: Some(8.0),
+            }),
+        ];
+        let result = state
+            .commit(&window(), "Replace the track", &ops)
+            .expect("commit");
+        let ObjectId::Edge(old_slot, _) = edge else {
+            panic!("edge id");
+        };
+        assert!(
+            matches!(result.created.as_slice(), [ObjectId::Edge(slot, _)] if *slot == old_slot),
+            "the new edge refills the old slot: {:?}",
+            result.created
+        );
+        assert!(matches!(
+            resolves_edge(&state, &edge),
+            Err(OpError::StaleId(_))
+        ));
+        assert_eq!(resolves_edge(&state, &result.created[0]), Ok(()));
+    }
+
     #[test]
     fn auto_layout_runs_on_a_clone_as_one_commit() {
         let mut project = positioned_corridor();
@@ -1673,7 +1771,7 @@ pub(crate) mod tests {
             CommitGuard::default(),
         ))
         .expect("layout");
-        assert_eq!(result.rev, 1);
+        assert_eq!(result.rev, rev(1));
         state.read(|view| {
             assert!(view.project.graph.get_station_position(finse).is_some());
             assert_eq!(view.undo.undo_entries().count(), 1);
@@ -2005,6 +2103,49 @@ pub(crate) mod tests {
         state.read(|view| assert!(!view.undo.can_undo()));
     }
 
+    /// The owner's NSB network as NIMBY Rails exports it.
+    const NSB_EXPORT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../timetable.json");
+    /// The most an NSB import commit may take in a debug build: imported,
+    /// laid out by the import and given its Main Line, about 5 s on the
+    /// owner's Mac.
+    const NSB_IMPORT_BUDGET: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn an_nsb_import_commit_sets_the_main_line_within_its_budget() {
+        let (state, _events) = state_with_events(new_project("NSB"));
+        let import = Op::Import(ImportOp::ImportNimby {
+            path: NSB_EXPORT.to_string(),
+            options: railgraph_core::ops::NimbyImportOptions::default(),
+            sidecar_path: None,
+        });
+        let committing = Arc::clone(&state);
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = tauri::async_runtime::block_on(committing.commit_ops(
+                window(),
+                "Import NSB".to_string(),
+                vec![import],
+                FileAccess::Owner,
+                CommitGuard::default(),
+            ));
+            let _ = sender.send((result, started.elapsed()));
+        });
+        let (result, elapsed) = receiver
+            .recv_timeout(NSB_IMPORT_BUDGET)
+            .unwrap_or_else(|_| panic!("the import commit took over {NSB_IMPORT_BUDGET:?}"));
+        eprintln!("NSB import commit: {elapsed:?}");
+        assert_eq!(result.expect("NSB imports").rev, rev(1));
+        state.read(|view| {
+            let main_line = &view.project.views[0];
+            assert_eq!(main_line.name, railgraph_core::models::MAIN_LINE_VIEW_NAME);
+            assert!(main_line.station_range.is_some(), "the Main Line is set");
+            assert!(main_line
+                .calculate_path(&view.project.graph)
+                .is_some_and(|path| path.len() > 2));
+        });
+    }
+
     const BERGENSBANEN_EXPORT: &str =
         include_str!("../../core/tests/fixtures/nimby_bergensbanen_export.json");
 
@@ -2062,8 +2203,8 @@ pub(crate) mod tests {
     fn export_history_answers_earlier_revs_until_evicted_or_replaced() {
         let (state, _events) = state_with_events(bergensbanen());
         let r40 = nimby_line(&state, "0x10");
-        let imported = fingerprint_at(&state, 0, r40)
-            .expect("rev 0")
+        let imported = fingerprint_at(&state, rev(0), r40)
+            .expect("the first rev")
             .expect("R40 exports");
 
         let shift = Op::Line(LineOp::ShiftLine {
@@ -2143,7 +2284,7 @@ pub(crate) mod tests {
                 "rolled back"
             );
             assert!(view.project.graph.get_station_index("Dale").is_none());
-            assert_eq!(view.rev, 0);
+            assert_eq!(view.rev, rev(0));
         });
         assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
     }
@@ -2187,10 +2328,10 @@ pub(crate) mod tests {
             let old_rev = earlier.read(|view| view.rev);
             (old_arna, old_rev)
         };
-        let later = ProjectState::in_session(positioned_corridor(), |_| {}, None, 7);
+        let later = ProjectState::in_session(positioned_corridor(), |_| {}, None, LATER_EPOCH);
         let (old_arna, old_rev) = earlier;
         let new_rev = later.read(|view| view.rev);
-        assert_eq!(new_rev, ops::first_rev(7));
+        assert_eq!(new_rev, ops::first_rev(LATER_EPOCH));
 
         let rename = |node| {
             Op::Infra(InfraOp::EditStation {
@@ -2242,6 +2383,89 @@ pub(crate) mod tests {
             }
         );
         assert_eq!(margin_seconds(&state), 45);
+    }
+
+    /// A heavy commit that expects a rev the project already left applies
+    /// nothing and never computes.
+    #[test]
+    fn a_heavy_commit_expecting_an_old_rev_never_applies() {
+        let (state, _events) = state_with_events(Project::empty());
+        let read_at = state.read(|view| view.rev);
+        state
+            .commit(&window(), "Margin", &[margin(45)])
+            .expect("commit");
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let guard = CommitGuard {
+            expected_rev: Some(read_at),
+            cancel: None,
+        };
+        let result = state.commit_on_clone(
+            &window(),
+            "Import",
+            &FileAccess::Owner,
+            &guard,
+            |project, _| {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                project.legend.show_line_blocks = true;
+                Ok(OpOutcome::changed(FieldSet::LEGEND))
+            },
+        );
+        assert_eq!(
+            result,
+            Err(OpError::StaleRev {
+                expected: read_at,
+                current: rev(1)
+            })
+        );
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        state.read(|view| {
+            assert!(!view.project.legend.show_line_blocks);
+            assert_eq!(view.rev, rev(1));
+        });
+    }
+
+    /// A heavy commit that expects the rev it started at, while another
+    /// commit lands during its apply, fails at once instead of retrying.
+    #[test]
+    fn a_heavy_commit_expecting_a_rev_loses_a_race_without_a_retry() {
+        let (state, _events) = state_with_events(Project::empty());
+        let read_at = state.read(|view| view.rev);
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let interfering = Arc::clone(&state);
+        let guard = CommitGuard {
+            expected_rev: Some(read_at),
+            cancel: None,
+        };
+        let result = state.commit_on_clone(
+            &window(),
+            "Import",
+            &FileAccess::Owner,
+            &guard,
+            |project, _| {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                interfering
+                    .commit(&window(), "Meanwhile", &[margin(60)])
+                    .expect("commit");
+                project.legend.show_line_blocks = true;
+                Ok(OpOutcome::changed(FieldSet::LEGEND))
+            },
+        );
+        assert_eq!(
+            result,
+            Err(OpError::StaleRev {
+                expected: read_at,
+                current: rev(1)
+            })
+        );
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        state.read(|view| {
+            assert!(
+                !view.project.legend.show_line_blocks,
+                "the heavy change is not applied"
+            );
+            assert_eq!(view.project.settings.station_margin.num_seconds(), 60);
+            assert_eq!(view.rev, rev(1));
+        });
     }
 
     /// M10: a heavy commit whose project was replaced while it ran fails
@@ -2297,7 +2521,7 @@ pub(crate) mod tests {
         );
         assert!(matches!(result, Err(OpError::Aborted(_))), "got {result:?}");
         assert_eq!(margin_seconds(&state), 30);
-        state.read(|view| assert_eq!(view.rev, 0));
+        state.read(|view| assert_eq!(view.rev, rev(0)));
         let ops = vec![Op::Layout(railgraph_core::ops::LayoutOp::AutoLayout {
             scope: railgraph_core::ops::LayoutScope::All,
         })];

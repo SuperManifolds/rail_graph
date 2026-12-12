@@ -28,8 +28,8 @@ pub use batch::apply_batch;
 pub use data::{FieldSet, ProjectData, ProjectField};
 pub use folder::{FolderOp, Placement};
 pub use generations::{
-    first_rev, same_session_revs, GenerationsDelta, IdGenerations, GENERATION_EPOCH_STRIDE,
-    MAX_SESSION_EPOCH, REV_EPOCH_STRIDE,
+    first_rev, same_session_revs, GenerationsDelta, IdGenerations, RemovedSlots,
+    GENERATION_EPOCH_STRIDE, MAX_SESSION_EPOCH, REV_EPOCH_STRIDE,
 };
 pub use hooks::{run_commit_hooks, HookBaseline, HOOKS};
 pub use id::{ObjectId, ObjectIdParseError};
@@ -206,6 +206,8 @@ pub struct OpOutcome {
     pub laid_out: bool,
     /// What the op could not apply as asked, for the caller to read.
     pub warnings: Vec<String>,
+    /// Graph slots the op removed, refilled or not.
+    pub removed: RemovedSlots,
 }
 
 impl OpOutcome {
@@ -231,6 +233,7 @@ impl OpOutcome {
         self.renamed.extend(other.renamed);
         self.laid_out |= other.laid_out;
         self.warnings.extend(other.warnings);
+        self.removed.extend(other.removed);
     }
 }
 

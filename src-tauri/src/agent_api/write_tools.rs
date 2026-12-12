@@ -17,6 +17,7 @@ use rmcp::model::CallToolResult;
 use rmcp::service::RequestContext;
 use rmcp::{schemars, tool, tool_router, ErrorData, RoleServer};
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use super::read_tools::{json_result, respond, tool_error, AgentServer};
 use crate::project_state::{CommitGuard, CommitResult};
@@ -207,15 +208,29 @@ impl AgentServer {
         label: Option<String>,
         expected_rev: Option<u64>,
     ) -> Result<CallToolResult, ErrorData> {
+        self.commit_as(agent_source(ctx), &ctx.ct, ops, label, expected_rev)
+            .await
+    }
+
+    /// Commit `ops` as `source`, applying nothing when the project is not
+    /// at `expected_rev` or when `cancel` fires before a heavy op's result
+    /// is swapped in.
+    pub(super) async fn commit_as(
+        &self,
+        source: Source,
+        cancel: &CancellationToken,
+        ops: Vec<Op>,
+        label: Option<String>,
+        expected_rev: Option<u64>,
+    ) -> Result<CallToolResult, ErrorData> {
         if ops.is_empty() {
             return Ok(tool_error("ops is empty: pass at least one op"));
         }
         let label = agent_label(label, &ops);
-        let source = agent_source(ctx);
         let kind = activity_kind(&ops);
         let guard = CommitGuard {
             expected_rev,
-            cancel: Some(ctx.ct.clone()),
+            cancel: Some(cancel.clone()),
         };
         let result = Arc::clone(&self.state)
             .commit_ops(
@@ -407,7 +422,44 @@ impl AgentServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use railgraph_core::ops::{LineField, ObjectId, SettingsOp};
+    use crate::agent_api::presence::{tests::FakeHost, Presence};
+    use crate::agent_api::read_tools::tests::crowded_single_track;
+    use crate::file_access::SharedRoots;
+    use crate::project_state::tests::{rev, state_with_events};
+    use railgraph_core::ops::{LayoutScope, LineField, ObjectId, SettingsOp};
+
+    #[test]
+    fn a_cancelled_request_token_stops_an_agent_heavy_commit() {
+        let (state, _events) = state_with_events(crowded_single_track(1));
+        let presence = Arc::new(Presence::new(FakeHost::with_windows(&[("main", true)])));
+        let server = AgentServer::new(
+            Arc::clone(&state),
+            SharedRoots::default(),
+            Arc::clone(&presence),
+        );
+        let layout = || {
+            vec![Op::Layout(LayoutOp::AutoLayout {
+                scope: LayoutScope::All,
+            })]
+        };
+        let agent = Source::Agent("railgraph-test".to_string());
+        let commit = |cancel: &CancellationToken| {
+            let pending = server.commit_as(agent.clone(), cancel, layout(), None, None);
+            tauri::async_runtime::block_on(pending).expect("tool result")
+        };
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let refused = commit(&cancelled);
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        assert!(format!("{refused:?}").contains("cancelled"), "{refused:?}");
+        state.read(|view| assert_eq!(view.rev, rev(0), "nothing applied"));
+        assert!(presence.activity().is_empty(), "nothing logged");
+
+        let applied = commit(&CancellationToken::new());
+        assert_eq!(applied.is_error, Some(false), "{applied:?}");
+        state.read(|view| assert_eq!(view.rev, rev(1)));
+    }
 
     #[test]
     fn client_names_are_sanitized_with_a_fallback() {

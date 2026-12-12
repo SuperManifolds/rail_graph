@@ -231,10 +231,21 @@ mod tests {
         run_commit_hooks(project, before)
     }
 
+    /// Run the hooks on a thread and wait for them at most `HOOK_BUDGET`, so
+    /// a slow pick fails the test instead of hanging it.
     fn timed_hooks(project: &mut Project, before: HookBaseline) -> (FieldSet, Duration) {
-        let started = Instant::now();
-        let changed = run_commit_hooks(project, before);
-        (changed, started.elapsed())
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut work = std::mem::replace(project, Project::empty());
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let changed = run_commit_hooks(&mut work, before);
+            let _ = sender.send((work, changed, started.elapsed()));
+        });
+        let (work, changed, elapsed) = receiver
+            .recv_timeout(HOOK_BUDGET)
+            .unwrap_or_else(|_| panic!("hooks did not finish within {HOOK_BUDGET:?}"));
+        *project = work;
+        (changed, elapsed)
     }
 
     /// Stations S0 to S30 in a row, each neighbouring pair joined by a direct
@@ -431,6 +442,43 @@ mod tests {
         project.graph.add_track(arna, dale, single(), None);
         run_commit_hooks(&mut project, before);
         assert_eq!(project.views[0].station_range, Some((bergen, voss)));
+    }
+
+    #[test]
+    fn the_main_line_keeps_a_stored_pair_as_long_as_the_pick_until_a_longer_one_appears() {
+        let mut project = new_project("Vossebanen");
+        let bergen = project.graph.add_or_get_station("Bergen".to_string());
+        let arna = project.graph.add_or_get_station("Arna".to_string());
+        let voss = project.graph.add_or_get_station("Voss".to_string());
+        let dale = project.graph.add_or_get_station("Dale".to_string());
+        for (a, b) in [(bergen, arna), (arna, voss), (arna, dale)] {
+            project.graph.add_track(a, b, single(), None);
+        }
+        let (pick_from, pick_to, nodes) = main_line_ends(&project.graph).expect("main line");
+        assert_eq!(nodes, 3);
+        // Every pair of ends is three stations apart; store one the sweep
+        // does not pick.
+        let stored = [(bergen, voss), (bergen, dale), (voss, dale)]
+            .into_iter()
+            .find(|&pair| pair != (pick_from, pick_to))
+            .expect("another pair");
+        project.views[0].station_range = Some(stored);
+        project.views[0].edge_path = None;
+
+        // A station off the network changes the topology, not the length.
+        let before = HookBaseline::of(&project);
+        project.graph.add_or_get_station("Ulriken".to_string());
+        run_commit_hooks(&mut project, before);
+        assert_eq!(project.views[0].station_range, Some(stored));
+
+        // A strictly longer line takes over.
+        let before = HookBaseline::of(&project);
+        let myrdal = project.graph.add_or_get_station("Myrdal".to_string());
+        project.graph.add_track(voss, myrdal, single(), None);
+        run_commit_hooks(&mut project, before);
+        let (from, to, nodes) = main_line_ends(&project.graph).expect("main line");
+        assert_eq!(nodes, 4);
+        assert_eq!(project.views[0].station_range, Some((from, to)));
     }
 
     #[test]

@@ -741,6 +741,8 @@ pub struct Page<T> {
     pub total: usize,
     pub items: Vec<T>,
     pub next_cursor: Option<String>,
+    /// The rev the list was read at.
+    pub rev: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -756,4 +758,15 @@ pub struct ConflictPage<T> {
     pub conflicts: Option<usize>,
     pub items: Vec<T>,
     pub next_cursor: Option<String>,
+    /// The rev the conflicts were detected at.
+    pub rev: u64,
+}
+
+/// A read result and the rev it was read at, under the same lock. Pass the
+/// rev as `expected_rev` to apply a write only to the project as read.
+#[derive(Debug, Serialize)]
+pub struct AtRev<T> {
+    #[serde(flatten)]
+    pub data: T,
+    pub rev: u64,
 }

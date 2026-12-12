@@ -20,6 +20,7 @@ use super::check::conflict_context;
 use super::expr::{LinExpr, Program, VarId, VarSpec};
 use super::pattern::{gcd, Pattern, Patterns};
 use super::whole_seconds_f64;
+use crate::conflict::junction::{self, Movement};
 use crate::conflict::SerializableConflictContext;
 use crate::models::{Line, Project};
 
@@ -125,6 +126,15 @@ struct JunctionUse {
     span: Interval,
 }
 
+impl JunctionUse {
+    fn movement(&self) -> Movement {
+        Movement {
+            from: self.from,
+            to: self.to,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Occupations {
     edges: Vec<EdgeUse>,
@@ -172,6 +182,17 @@ impl Rules {
                 .context
                 .grade_separated_junctions
                 .contains(&node.index())
+    }
+
+    /// Whether two movements through one junction cross or merge at grade,
+    /// as the conflict checker decides it (track handedness included). A
+    /// junction without a display index is never checked, so it never
+    /// conflicts.
+    fn movements_conflict(&self, a: &JunctionUse, b: &JunctionUse) -> bool {
+        let Some(&junction) = self.station_indices.get(&a.node) else {
+            return false;
+        };
+        junction::movements_conflict(junction, a.movement(), b.movement(), &self.context)
     }
 
     fn block_fractions(&self, use_: &EdgeUse) -> Option<&[f64]> {
@@ -373,15 +394,6 @@ fn block_pairs(a: &EdgeUse, b: &EdgeUse, fractions: &[f64]) -> Vec<Pair> {
         .collect()
 }
 
-/// Whether two journeys' movements through one junction cross or merge at
-/// grade, as the conflict checker decides it.
-fn movements_conflict(a: &JunctionUse, b: &JunctionUse) -> bool {
-    let converge = a.to == b.to && a.from != b.from;
-    let opposing =
-        (a.from.0 == b.to.0 && a.to.0 != b.from.0) || (a.to.0 == b.from.0 && a.from.0 != b.to.0);
-    converge || opposing
-}
-
 /// Whether two trains at one station meet there on single track and the
 /// station cannot hold them both on the platforms they use.
 fn bad_meet(
@@ -468,7 +480,7 @@ fn pair_spacings(
             .occupations
             .junctions
             .iter()
-            .filter(|v| v.node == u.node && movements_conflict(u, v))
+            .filter(|v| v.node == u.node && rules.movements_conflict(u, v))
         {
             add(
                 RuleKind::Junction,

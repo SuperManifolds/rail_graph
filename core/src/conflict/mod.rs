@@ -1,6 +1,6 @@
 mod geometry;
 mod group;
-mod junction;
+pub(crate) mod junction;
 mod meet;
 mod platform;
 mod segment;

@@ -6,6 +6,8 @@
 //! bumps whenever the object at that index may have changed identity. An id
 //! naming an old generation is stale.
 
+use std::collections::HashSet;
+
 use petgraph::stable_graph::{EdgeIndex, NodeIndex};
 use petgraph::visit::{EdgeIndexable, NodeIndexable};
 use serde::{Deserialize, Serialize};
@@ -58,6 +60,23 @@ impl GenerationsDelta {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty() && self.edges.is_empty()
+    }
+}
+
+/// Node and edge slots that ops removed during one commit. Each gets a new
+/// generation, even when an object of the same kind and name fills the slot
+/// again before the commit ends.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemovedSlots {
+    pub nodes: Vec<usize>,
+    pub edges: Vec<usize>,
+}
+
+impl RemovedSlots {
+    /// Add a later op's removals.
+    pub fn extend(&mut self, other: Self) {
+        self.nodes.extend(other.nodes);
+        self.edges.extend(other.edges);
     }
 }
 
@@ -237,23 +256,28 @@ impl IdGenerations {
     /// (a slot reused within one write), unless the commit's ops renamed that
     /// station to its new name (`renamed`). An edge index is bumped when it
     /// was removed or added, when its endpoints changed (a slot reused by a
-    /// bypass edge), or when either endpoint was bumped.
+    /// bypass edge), or when either endpoint was bumped. Every slot in
+    /// `removed` is bumped too, whatever fills it after the commit.
     pub fn observe_commit(
         &mut self,
         before: &RailwayGraph,
         after: &RailwayGraph,
         renamed: &[(NodeIndex, String)],
+        removed: &RemovedSlots,
     ) -> GenerationsDelta {
         let base = self.base();
         let mut delta = GenerationsDelta::default();
+        let removed_nodes: HashSet<usize> = removed.nodes.iter().copied().collect();
+        let removed_edges: HashSet<usize> = removed.edges.iter().copied().collect();
         for index in 0..node_bound(before, after) {
             let old = node_identity(before, index);
             let new = node_identity(after, index);
-            if old != new && !is_rename(&old, &new, index, renamed) {
+            let replaced = old != new && !is_rename(&old, &new, index, renamed);
+            if replaced || removed_nodes.contains(&index) {
                 bump(&mut self.nodes, index, base, &mut delta.nodes);
             }
         }
-        let bumped_nodes: std::collections::HashSet<usize> = delta
+        let bumped_nodes: HashSet<usize> = delta
             .nodes
             .iter()
             .map(|&(index, _)| index as usize)
@@ -264,7 +288,7 @@ impl IdGenerations {
             let endpoint_bumped = new.is_some_and(|(a, b)| {
                 bumped_nodes.contains(&a.index()) || bumped_nodes.contains(&b.index())
             });
-            if old != new || endpoint_bumped {
+            if old != new || endpoint_bumped || removed_edges.contains(&index) {
                 bump(&mut self.edges, index, base, &mut delta.edges);
             }
         }
@@ -382,7 +406,7 @@ mod tests {
 
         let before = graph.clone();
         graph.delete_station(b);
-        generations.observe_commit(&before, &graph, &[]);
+        generations.observe_commit(&before, &graph, &[], &RemovedSlots::default());
 
         assert!(matches!(
             generations.resolve_node(&graph, &old_b),
@@ -401,7 +425,7 @@ mod tests {
         let before = graph.clone();
         let d = graph.add_or_get_station("D".to_string());
         assert_eq!(d, b, "the new station reuses the freed slot");
-        generations.observe_commit(&before, &graph, &[]);
+        generations.observe_commit(&before, &graph, &[], &RemovedSlots::default());
         assert!(matches!(
             generations.resolve_node(&graph, &old_b),
             Err(OpError::StaleId(_))
@@ -423,11 +447,11 @@ mod tests {
         let mut current = graph;
         let before = current.clone();
         current.delete_station(b);
-        generations.observe_commit(&before, &current, &[]);
+        generations.observe_commit(&before, &current, &[], &RemovedSlots::default());
         let before = current.clone();
         let d = current.add_or_get_station("D".to_string());
         assert_eq!(d, b);
-        generations.observe_commit(&before, &current, &[]);
+        generations.observe_commit(&before, &current, &[], &RemovedSlots::default());
         let id_d = generations.node_id(d);
 
         // Undo both at once: B returns at the slot D held.
@@ -453,7 +477,7 @@ mod tests {
         graph.delete_station(b);
         let d = graph.add_or_get_station("D".to_string());
         assert_eq!(d, b);
-        generations.observe_commit(&before, &graph, &[]);
+        generations.observe_commit(&before, &graph, &[], &RemovedSlots::default());
         assert!(matches!(
             generations.resolve_node(&graph, &id_b),
             Err(OpError::StaleId(_))
@@ -467,7 +491,7 @@ mod tests {
         let id_a = generations.node_id(a);
         let before = graph.clone();
         graph.set_station_position(a, (10.0, 20.0));
-        let delta = generations.observe_commit(&before, &graph, &[]);
+        let delta = generations.observe_commit(&before, &graph, &[], &RemovedSlots::default());
         assert!(delta.is_empty());
         assert_eq!(generations.resolve_node(&graph, &id_a), Ok(a));
     }
@@ -486,7 +510,12 @@ mod tests {
         let before = graph.clone();
         rename(&mut graph, a, "A2");
         rename(&mut graph, b, "B2");
-        generations.observe_commit(&before, &graph, &[(a, "A2".to_string())]);
+        generations.observe_commit(
+            &before,
+            &graph,
+            &[(a, "A2".to_string())],
+            &RemovedSlots::default(),
+        );
         assert_eq!(generations.resolve_node(&graph, &id_a), Ok(a));
         assert!(matches!(
             generations.resolve_node(&graph, &id_b),
@@ -501,7 +530,7 @@ mod tests {
         let before = graph.clone();
         graph.delete_station(b);
         let d = graph.add_or_get_station("D".to_string());
-        generations.observe_commit(&before, &graph, &[]);
+        generations.observe_commit(&before, &graph, &[], &RemovedSlots::default());
         let stale = ObjectId::Node(to_u32(d.index()), 0);
         assert_eq!(generations.current(stale), generations.node_id(d));
         let line = ObjectId::Line(uuid::Uuid::nil());
@@ -530,7 +559,7 @@ mod tests {
         let mut window = IdGenerations::default();
         let before = graph.clone();
         graph.delete_station(b);
-        let delta = backend.observe_commit(&before, &graph, &[]);
+        let delta = backend.observe_commit(&before, &graph, &[], &RemovedSlots::default());
         window.apply_delta(&delta);
         assert_eq!(window, backend);
     }
@@ -570,7 +599,7 @@ mod tests {
         let mut bumped = now.clone();
         let mut after = graph.clone();
         after.delete_station(b);
-        let delta = bumped.observe_commit(&graph, &after, &[]);
+        let delta = bumped.observe_commit(&graph, &after, &[], &RemovedSlots::default());
         assert!(delta
             .nodes
             .iter()

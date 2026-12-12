@@ -15,7 +15,7 @@ use super::presence::{tests::FakeHost, Presence};
 use super::read_tools::tests::crowded_single_track;
 use super::server;
 use crate::file_access::SharedRoots;
-use crate::project_state::tests::{bergensbanen, state_with_events, state_with_library};
+use crate::project_state::tests::{bergensbanen, rev, state_with_events, state_with_library};
 
 const TOKEN: &str = "known-test-token-for-the-agent-api";
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
@@ -224,6 +224,63 @@ fn tool_call(id: u64, name: &str, arguments: &serde_json::Value) -> String {
     .to_string()
 }
 
+/// Every read of project data, with its arguments.
+fn project_reads(line_id: &str) -> Vec<(&'static str, serde_json::Value)> {
+    let none = serde_json::json!({});
+    vec![
+        ("get_project_summary", none.clone()),
+        ("list_nodes", none.clone()),
+        ("list_sections", none.clone()),
+        ("list_station_sections", none.clone()),
+        ("list_lines", none.clone()),
+        ("get_line", serde_json::json!({"line": line_id})),
+        ("list_views", none.clone()),
+        ("list_folders", none.clone()),
+        ("get_settings", none.clone()),
+        ("get_legend", none.clone()),
+        ("get_undo_history", none.clone()),
+        ("get_journeys", none.clone()),
+        ("get_conflicts", none.clone()),
+        ("get_conflicts", serde_json::json!({"group": true})),
+        ("get_station_crossings", none.clone()),
+        ("export_nimby_timetable", none),
+    ]
+}
+
+#[test]
+fn every_project_read_returns_the_rev_it_read() {
+    let project = fixture();
+    let line_id = format!("line:{}", project.lines[0].id);
+    let (state, _events) = state_with_events(project);
+    let handle = tauri::async_runtime::block_on(server::start(state, SharedRoots::default(), presence().1, 0, TOKEN)).expect("start");
+    let (auth_name, auth_value) = authorized();
+    let auth = [(auth_name, auth_value.as_str())];
+    let call = |id, name, arguments: &serde_json::Value| json(&post(handle.addr, &tool_call(id, name, arguments), &auth));
+    let reads = project_reads(&line_id);
+    let revs_read = |first_id: u64| -> Vec<(&str, serde_json::Value)> {
+        reads
+            .iter()
+            .zip(first_id..)
+            .map(|((name, arguments), id)| {
+                let response = call(id, name, arguments);
+                assert_eq!(response["result"]["isError"], false, "{name}: {response}");
+                (*name, response["result"]["structuredContent"]["rev"].clone())
+            })
+            .collect()
+    };
+    for (name, read) in revs_read(100) {
+        assert_eq!(read, rev(0), "{name}");
+    }
+    let margin = serde_json::json!({"ops": [{"group": "settings", "op": "SetStationMargin", "seconds": 45}], "label": "Margin"});
+    let applied = call(120, "apply_ops", &margin);
+    assert_eq!(applied["result"]["isError"], false, "apply: {applied}");
+    for (name, read) in revs_read(130) {
+        assert_eq!(read, rev(1), "{name}");
+    }
+
+    stop(handle);
+}
+
 #[test]
 fn edit_line_commits_one_agent_undo_entry() {
     let project = fixture();
@@ -242,7 +299,7 @@ fn edit_line_commits_one_agent_undo_entry() {
     });
     let edited = call(10, "edit_line", rename);
     assert_eq!(edited["result"]["isError"], false, "edit: {edited}");
-    assert_eq!(edited["result"]["structuredContent"]["rev"], 1);
+    assert_eq!(edited["result"]["structuredContent"]["rev"], rev(1));
 
     let line = call(11, "get_line", serde_json::json!({"line": line_id}));
     assert_eq!(
@@ -486,7 +543,16 @@ fn ui_tools_reach_windows_and_feed_the_activity_log() {
     let page = &paged["result"]["structuredContent"];
     assert_eq!(page["total"], 3, "nodes: {paged}");
     assert_eq!(page["items"].as_array().map(Vec::len), Some(2));
-    assert_eq!(page["next_cursor"], "0:2", "the cursor holds the rev");
+    assert_eq!(page["rev"], rev(0), "a read returns its rev");
+    let cursor = page["next_cursor"].as_str().expect("cursor").to_string();
+    assert!(cursor.starts_with("list_nodes:"), "the cursor names its tool: {cursor}");
+    assert!(cursor.ends_with(&format!(":{}:2", rev(0))), "the cursor holds the rev and offset: {cursor}");
+    let elsewhere = call(146, "list_sections", serde_json::json!({"limit": 2, "cursor": cursor}));
+    assert_eq!(elsewhere["result"]["isError"], true, "a list_nodes cursor on list_sections: {elsewhere}");
+    assert!(elsewhere["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("belongs to list_nodes"));
+    let filtered = call(147, "list_nodes", serde_json::json!({"limit": 2, "kind": "station", "cursor": cursor}));
+    assert_eq!(filtered["result"]["isError"], true, "the cursor with other filters: {filtered}");
+    assert!(filtered["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("other filters"));
     let sections = call(47, "list_sections", serde_json::json!({"limit": 5}));
     assert_eq!(sections["result"]["structuredContent"]["total"], 2, "sections: {sections}");
     assert!(sections["result"]["structuredContent"]["next_cursor"].is_null());
@@ -498,7 +564,7 @@ fn ui_tools_reach_windows_and_feed_the_activity_log() {
     let rename = serde_json::json!({"group": "settings", "op": "SetStationMargin", "seconds": 45});
     let renamed = call(49, "apply_ops", serde_json::json!({"ops": [rename], "label": "Margin"}));
     assert_eq!(renamed["result"]["isError"], false, "apply: {renamed}");
-    let old_cursor = call(50, "list_nodes", serde_json::json!({"limit": 2, "cursor": "0:2"}));
+    let old_cursor = call(50, "list_nodes", serde_json::json!({"limit": 2, "cursor": cursor}));
     assert_eq!(old_cursor["result"]["isError"], true, "a cursor from before a change: {old_cursor}");
     assert!(old_cursor["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("start again"));
 
@@ -770,6 +836,57 @@ fn solve_timetable_proposes_ops_that_apply_ops_takes() {
 }
 
 #[test]
+fn a_second_solve_while_one_runs_is_busy_and_the_first_finishes() {
+    let project = clashing_single_track_lines();
+    let line_ids: Vec<String> = project.lines.iter().map(|l| format!("line:{}", l.id)).collect();
+    let (state, _events) = state_with_events(project);
+    let handle = tauri::async_runtime::block_on(server::start(Arc::clone(&state), SharedRoots::default(), presence().1, 0, TOKEN)).expect("start");
+    let addr = handle.addr;
+    let solve = serde_json::json!({"line_ids": line_ids, "time_limit_s": 20});
+    let send = move |id: u64, arguments: &serde_json::Value| {
+        let (auth_name, auth_value) = authorized();
+        json(&post(addr, &tool_call(id, "solve_timetable", arguments), &[(auth_name, auth_value.as_str())]))
+    };
+
+    // Hold the project lock so the first solve stops right after it takes
+    // the solve slot, where it reads the project.
+    let (holding, held) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let state = Arc::clone(&state);
+        std::thread::spawn(move || {
+            state.read(|_| {
+                holding.send(()).expect("holding");
+                released.recv_timeout(IO_TIMEOUT).expect("released");
+            });
+        })
+    };
+    held.recv_timeout(IO_TIMEOUT).expect("lock held");
+    let first = {
+        let solve = solve.clone();
+        std::thread::spawn(move || send(90, &solve))
+    };
+    let deadline = std::time::Instant::now() + IO_TIMEOUT;
+    while !state.is_solving() {
+        assert!(std::time::Instant::now() < deadline, "the first solve never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let second = send(91, &solve);
+    assert_eq!(second["result"]["isError"], true, "the second solve: {second}");
+    assert!(second["result"]["content"][0]["text"].as_str().unwrap_or_default().starts_with("busy"));
+
+    release.send(()).expect("release");
+    holder.join().expect("holder");
+    let first = first.join().expect("first solve");
+    assert_eq!(first["result"]["isError"], false, "the first solve: {first}");
+    assert_eq!(first["result"]["structuredContent"]["status"], "optimal");
+    assert!(!state.is_solving(), "the slot is free again");
+
+    stop(handle);
+}
+
+#[test]
 fn export_nimby_timetable_returns_changes_since_the_import_or_a_rev() {
     let mut project = bergensbanen();
     let r40 = project
@@ -804,7 +921,7 @@ fn export_nimby_timetable_returns_changes_since_the_import_or_a_rev() {
     };
 
     let imported = export(80, serde_json::json!({}));
-    assert_eq!(imported["rev"], 0);
+    assert_eq!(imported["rev"], rev(0));
     assert_eq!(imported["total"], 2);
     let lines = imported["lines"].as_object().expect("lines");
     assert_eq!(lines.keys().collect::<Vec<_>>(), ["0x10", "0x11"], "keyed by NIMBY line id");
@@ -828,7 +945,7 @@ fn export_nimby_timetable_returns_changes_since_the_import_or_a_rev() {
     let shifted = &against_import["lines"]["0x10"];
     assert_eq!((shifted["template_changed"].clone(), shifted["departures_changed"].clone()), (false.into(), true.into()));
     assert_eq!(shifted["runs"]["0x6000000010001"]["0x1dc1e0d"], serde_json::json!([[0, 21900]]));
-    assert_eq!(changed(&export(83, serde_json::json!({"since_rev": 0}))), ["0x10"]);
+    assert_eq!(changed(&export(83, serde_json::json!({"since_rev": rev(0)}))), ["0x10"]);
 
     let since_shift = export(84, serde_json::json!({"since_rev": shifted_rev, "changed_only": true}));
     assert_eq!(since_shift["total"], 0);
@@ -839,13 +956,13 @@ fn export_nimby_timetable_returns_changes_since_the_import_or_a_rev() {
 
     let first_page = export(86, serde_json::json!({"limit": 1}));
     assert_eq!(first_page["lines"].as_object().map(serde_json::Map::len), Some(1));
-    let cursor = format!("{shifted_rev}:1");
-    assert_eq!(first_page["next_cursor"], cursor.as_str());
+    let cursor = first_page["next_cursor"].as_str().expect("cursor").to_string();
+    assert!(cursor.ends_with(&format!(":{shifted_rev}:1")), "cursor: {cursor}");
     assert_eq!(first_page["broken_shifts_total"], 0, "a 240 s shift keeps every shift");
     let second_page = export(87, serde_json::json!({"limit": 1, "cursor": cursor}));
     assert!(second_page["lines"].get("0x11").is_some());
 
-    let other_session = call(89, "export_nimby_timetable", serde_json::json!({"since_rev": railgraph_core::ops::first_rev(7)}));
+    let other_session = call(89, "export_nimby_timetable", serde_json::json!({"since_rev": rev(0) + railgraph_core::ops::REV_EPOCH_STRIDE}));
     assert_eq!(other_session["result"]["isError"], true, "since_rev from another session: {other_session}");
     assert!(other_session["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("another app session"));
 

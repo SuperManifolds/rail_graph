@@ -1,4 +1,5 @@
 mod agent_api;
+mod call_order;
 mod commands;
 mod conflicts;
 mod crash_reporting;
@@ -18,6 +19,8 @@ pub struct AppState {
     pub agent_api: agent_api::AgentApi,
     /// Window UI states and the agent activity log.
     pub presence: Arc<agent_api::presence::Presence>,
+    /// Undo, redo and window metadata saves, run in the order they came in.
+    pub ordered_calls: Arc<call_order::CallQueue>,
 }
 
 /// The project files under the app data folder, with trash entries older
@@ -199,6 +202,7 @@ fn main() {
                 presence: Arc::new(agent_api::presence::Presence::new(
                     agent_api::presence::TauriHost(app.handle().clone()),
                 )),
+                ordered_calls: Arc::default(),
             });
             agent_api::load_file_roots(app.handle());
             let agent_api_item =

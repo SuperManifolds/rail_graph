@@ -5,7 +5,10 @@ use petgraph::stable_graph::{EdgeIndex, NodeIndex};
 
 use super::*;
 use crate::constants::{BASE_DATE, BASE_MIDNIGHT};
-use crate::models::{Line, Platform, RouteSegment, Stations, Track, TrackDirection, Tracks};
+use crate::models::{
+    Junction, Junctions, Line, Platform, RouteSegment, Stations, Track, TrackDirection,
+    TrackHandedness, Tracks,
+};
 use crate::ops::{self, ApplyCtx, IdGenerations, LineOp, ObjectId, Op, RouteDirection};
 
 /// Minutes each train needs on one section of the fixtures.
@@ -493,4 +496,88 @@ fn the_model_predicts_the_times_the_proposed_ops_give() {
             assert!((pattern.departures[i].eval(&values) - departure).abs() < 1e-6, "{:?} departure {i}", pattern.direction);
         }
     }
+}
+
+/// Voss west of a flat junction, Myrdal north-east and Flåm south-east of
+/// it, on double track. One line runs Voss to Flåm and one Myrdal to Voss,
+/// both passing the junction at 06:05 every hour, on the tracks for
+/// right-hand running.
+fn opposing_through_a_laid_out_fork(handedness: TrackHandedness) -> Project {
+    let mut project = Project::empty();
+    project.settings.track_handedness = handedness;
+    let graph = &mut project.graph;
+    let voss = graph.add_or_get_station("Voss".to_string());
+    let fork = graph.add_junction(Junction {
+        name: Some("Voss junction".to_string()),
+        position: None,
+        routing_rules: Vec::new(),
+        label_position: None,
+        external_id: None,
+        grade_separated: false,
+    });
+    let myrdal = graph.add_or_get_station("Myrdal".to_string());
+    let flam = graph.add_or_get_station("Flåm".to_string());
+    for (node, position) in [
+        (voss, (0.0, 0.0)),
+        (fork, (100.0, 0.0)),
+        (myrdal, (200.0, -50.0)),
+        (flam, (200.0, 50.0)),
+    ] {
+        graph.set_station_position(node, position);
+    }
+    let trunk = graph.add_track(voss, fork, double(), Some(5.0));
+    let to_myrdal = graph.add_track(fork, myrdal, double(), Some(5.0));
+    let to_flam = graph.add_track(fork, flam, double(), Some(5.0));
+    let on_track = |edge, track_index| RouteSegment {
+        track_index,
+        ..segment(edge, 0, RUN_MIN, 0)
+    };
+    let one_way = |name: &str, route: Vec<RouteSegment>| {
+        let mut line = Line::create_from_ids(&[name.to_string()], 0).remove(0);
+        line.sync_routes = false;
+        line.frequency = Duration::minutes(60);
+        line.forward_route = route;
+        line.return_route = Vec::new();
+        line.first_departure = at(6, 0);
+        line.last_departure = at(20, 0);
+        line
+    };
+    project.lines = vec![
+        one_way("FLM", vec![on_track(trunk, 0), on_track(to_flam, 0)]),
+        one_way("R41", vec![on_track(to_myrdal, 1), on_track(trunk, 1)]),
+    ];
+    project
+}
+
+/// Junction spacings the solver model builds between the project's lines.
+fn junction_spacings(project: &Project) -> usize {
+    let limits = Limits::resolve(project, &request(line_ids(project))).expect("limits");
+    let mut program = expr::Program::default();
+    let patterns = pattern::build(project, &limits, &mut program).expect("patterns");
+    rules::build(project, &patterns, &mut program)
+        .iter()
+        .filter(|spacing| spacing.kind == RuleKind::Junction)
+        .count()
+}
+
+fn junction_conflicts(project: &Project) -> usize {
+    pattern_conflicts(project, &line_ids(project))
+        .iter()
+        .filter(|c| c.conflict_type == crate::conflict::ConflictType::Junction)
+        .count()
+}
+
+#[test]
+fn the_junction_rule_separates_only_movements_the_checker_says_cross() {
+    // Right-hand running: the train to Flåm keeps right of the one from
+    // Myrdal, so the checker accepts them together and the model leaves
+    // them be.
+    let right = opposing_through_a_laid_out_fork(TrackHandedness::RightHand);
+    assert_eq!(junction_conflicts(&right), 0);
+    assert_eq!(junction_spacings(&right), 0);
+
+    // Left-hand running on the same tracks: their paths cross.
+    let left = opposing_through_a_laid_out_fork(TrackHandedness::LeftHand);
+    assert!(junction_conflicts(&left) > 0);
+    assert_eq!(junction_spacings(&left), 1);
 }

@@ -362,6 +362,68 @@ fn a_junction_where_single_track_becomes_double_is_a_passing_place() {
     );
 }
 
+/// Arna - junction and junction - Trengereid on single track, junction -
+/// Garnes on double track. An eastbound train from Arna to Trengereid
+/// reaches the junction at 10:00:00 and a westbound one to Arna leaves it
+/// at 09:59:50, coming from Garnes or from Trengereid.
+fn meet_at_a_three_way_junction(westbound_from_garnes: bool) -> Vec<Conflict> {
+    let mut graph = RailwayGraph::new();
+    let arna = station(&mut graph, "Arna", false, &[None, None]);
+    let fork = junction(&mut graph, "Takvam junction", false);
+    let trengereid = station(&mut graph, "Trengereid", false, &[None, None]);
+    let garnes = station(&mut graph, "Garnes", false, &[None, None]);
+    let west = graph.add_track(arna, fork, single(), Some(6.0));
+    let east = graph.add_track(fork, trengereid, single(), Some(5.0));
+    let branch = graph.add_track(fork, garnes, double(), Some(4.0));
+    let line = uuid::Uuid::new_v4();
+    let eastbound = journey(
+        "R40 1001",
+        line,
+        true,
+        &[
+            (arna, at(9, 50, 0), at(9, 50, 0)),
+            (fork, at(10, 0, 0), at(10, 0, 0)),
+            (trengereid, at(10, 5, 0), at(10, 5, 0)),
+        ],
+        vec![leg(west, 0, 0, 0), leg(east, 0, 0, 0)],
+    );
+    let (origin, origin_leg) = if westbound_from_garnes {
+        (garnes, leg(branch, 1, 0, 0))
+    } else {
+        (trengereid, leg(east, 0, 0, 0))
+    };
+    let westbound = journey(
+        "R40 1002",
+        line,
+        false,
+        &[
+            (origin, at(9, 54, 50), at(9, 54, 50)),
+            (fork, at(9, 59, 50), at(9, 59, 50)),
+            (arna, at(10, 9, 50), at(10, 9, 50)),
+        ],
+        vec![origin_leg, leg(west, 0, 0, 0)],
+    );
+    let (conflicts, crossings) = detect_line_conflicts(&[eastbound, westbound], &context(&graph));
+    assert_eq!(crossings.len(), 1, "{crossings:#?}");
+    conflicts
+}
+
+#[test]
+fn a_junction_is_a_passing_place_only_for_a_train_on_its_multi_track_edge() {
+    let conflicts = meet_at_a_three_way_junction(false);
+    assert_eq!(
+        of_type(&conflicts, ConflictType::InvalidMeet).len(),
+        1,
+        "{conflicts:#?}"
+    );
+
+    let conflicts = meet_at_a_three_way_junction(true);
+    assert!(
+        of_type(&conflicts, ConflictType::InvalidMeet).is_empty(),
+        "{conflicts:#?}"
+    );
+}
+
 #[test]
 fn a_meet_on_a_loop_platform_shorter_than_the_train_is_invalid() {
     let net = single_track(true, &[Some(300.0), Some(200.0)]);
