@@ -1,10 +1,10 @@
-use super::{close_window, commit, commit_and_close};
+use super::{backend_object, close_window, commit, commit_and_close};
 use crate::components::routing_rule_editor::RoutingRuleEditor;
 use crate::models::Junction;
 use crate::state_sync::ProjectMirror;
 use crate::window_protocol::EditJunctionInit;
 use leptos::{
-    component, create_memo, create_rw_signal, create_signal, event_target_value, view, IntoView,
+    component, create_rw_signal, create_signal, event_target_value, view, IntoView,
     Show, Signal, SignalGet, SignalGetUntracked, SignalSet, SignalWith, SignalWithUntracked,
 };
 use petgraph::stable_graph::{EdgeIndex, NodeIndex};
@@ -14,20 +14,13 @@ use std::rc::Rc;
 /// The edited junction as the backend has it, while the editor's id still
 /// names it.
 fn backend_junction(project: ProjectMirror, junction: NodeIndex, id: ObjectId) -> Signal<Option<Junction>> {
-    create_memo(move |_| {
-        let current = project.generations.with(|generations| generations.node_id(junction));
-        if current != id {
-            return None;
-        }
-        project.graph.with(|graph| {
-            graph
-                .graph
-                .node_weight(junction)
-                .and_then(|node| node.as_junction())
-                .cloned()
-        })
+    backend_object(project, id, move |graph| {
+        graph
+            .graph
+            .node_weight(junction)
+            .and_then(|node| node.as_junction())
+            .cloned()
     })
-    .into()
 }
 
 /// The junction's routing rules with one rule changed, as op specs.

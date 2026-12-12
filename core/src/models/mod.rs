@@ -18,7 +18,7 @@ pub use folder::LineFolder;
 pub use junction::{Junction, RoutingRule};
 pub use keyboard_shortcuts::{
     get_all_shortcut_definitions, is_new_window_shortcut, KeyboardShortcut, KeyboardShortcuts,
-    ShortcutCategory, ShortcutEntry, ShortcutMetadata, ShortcutScope,
+    RebindError, ShortcutCategory, ShortcutEntry, ShortcutMetadata, ShortcutScope,
 };
 pub use line::{EdgeSplit, ExternalBaseline, ExternalRunGroup, ExternalRunRef, Line, LineStyle, ScheduleMode, ManualDeparture, RouteSegment, generate_random_color};
 pub use line_tree::{build_tree, find_folder_children, find_item_context, is_folder_ancestor, TreeItem};

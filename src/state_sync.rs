@@ -93,7 +93,7 @@ impl Writers {
         self.folders.set(project.folders.clone());
         self.legend.set(project.legend.clone());
         self.settings.set(project.settings.clone());
-        self.views.set(logic::views_or_default(project));
+        self.views.set(project.views.clone());
     }
 
     fn set_field(self, update: FieldUpdate) {

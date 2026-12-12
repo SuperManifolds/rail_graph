@@ -9,8 +9,27 @@ pub mod nimby_selector_child;
 pub mod project_manager_child;
 pub mod settings_child;
 
-use leptos::{SignalSet, WriteSignal};
-use railgraph_core::ops::Op;
+use crate::models::RailwayGraph;
+use crate::state_sync::ProjectMirror;
+use leptos::{create_memo, Signal, SignalSet, SignalWith, WriteSignal};
+use railgraph_core::ops::{ObjectId, Op};
+
+/// What `read` finds in the backend's graph for the edited object, while the
+/// editor's id still names it: `None` once the object is gone or its slot
+/// holds another one.
+fn backend_object<T: Clone + PartialEq + 'static>(
+    project: ProjectMirror,
+    id: ObjectId,
+    read: impl Fn(&RailwayGraph) -> Option<T> + 'static,
+) -> Signal<Option<T>> {
+    create_memo(move |_| {
+        if project.generations.with(|generations| generations.current(id)) != id {
+            return None;
+        }
+        project.graph.with(&read)
+    })
+    .into()
+}
 
 /// Close this child window.
 fn close_window() {

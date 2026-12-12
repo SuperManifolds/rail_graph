@@ -197,16 +197,6 @@ pub fn decode_project_state(bytes: &[u8]) -> Result<ProjectState, String> {
     })
 }
 
-/// The views a window shows for `project`: its views, or a generated main
-/// line view when it has none.
-#[must_use]
-pub fn views_or_default(project: &Project) -> Vec<GraphView> {
-    if project.views.is_empty() {
-        return vec![GraphView::default_main_line(&project.graph)];
-    }
-    project.views.clone()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,14 +336,6 @@ mod tests {
         assert_eq!(decoded.project.metadata.id, project.metadata.id);
         assert!(decode_project_state(&[1, 2]).is_err());
         assert!(decode_project_state(&payload[..20]).is_err());
-    }
-
-    #[test]
-    fn a_project_without_views_gets_a_main_line_view() {
-        let project = Project::empty();
-        let views = views_or_default(&project);
-        assert_eq!(views.len(), 1);
-        assert_eq!(views[0].name, "Main Line");
     }
 
     #[test]

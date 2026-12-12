@@ -51,6 +51,19 @@ jobs:
       - name: Run core tests
         run: cargo test -p railgraph-core
 
+      # The solver feature builds HiGHS from source (highs-sys): cmake and a
+      # C++ compiler for HiGHS, libclang for bindgen.
+      - name: Install solver build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ libclang-dev
+
+      - name: Run core clippy with the solver
+        run: cargo clippy -p railgraph-core --all-targets --features solver -- -D warnings
+
+      - name: Run core tests with the solver
+        run: cargo test -p railgraph-core --features solver
+
   wasm-test:
     name: Run Wasm Tests
     runs-on: ubuntu-latest

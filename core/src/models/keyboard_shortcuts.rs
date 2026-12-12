@@ -224,6 +224,29 @@ pub fn is_new_window_shortcut(shortcut: &KeyboardShortcut) -> bool {
         && !shortcut.alt
 }
 
+/// Why a shortcut cannot be bound to a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RebindError {
+    /// The key is the hard-coded new-window shortcut, which the app handles
+    /// before any other shortcut.
+    NewWindowKey,
+    /// Ids already bound to the key in the same view.
+    Conflicts(Vec<String>),
+}
+
+impl std::fmt::Display for RebindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NewWindowKey => {
+                write!(f, "Cmd/Ctrl+Shift+N opens a new window and cannot be bound")
+            }
+            Self::Conflicts(ids) => write!(f, "conflicts with {}", ids.join(", ")),
+        }
+    }
+}
+
+impl std::error::Error for RebindError {}
+
 /// The scope of the shortcut `id`; unknown ids are global.
 fn scope_of(id: &str) -> ShortcutScope {
     get_all_shortcut_definitions(false)
@@ -652,15 +675,30 @@ impl KeyboardShortcuts {
             .collect()
     }
 
+    /// Whether `id` can be bound to `shortcut`.
+    ///
+    /// # Errors
+    /// `NewWindowKey` for the new-window shortcut, else `Conflicts` with the
+    /// ids already bound to `shortcut` in the same view.
+    pub fn check_rebind(&self, id: &str, shortcut: &KeyboardShortcut) -> Result<(), RebindError> {
+        if is_new_window_shortcut(shortcut) {
+            return Err(RebindError::NewWindowKey);
+        }
+        let conflicts = self.check_conflicts(shortcut, Some(id));
+        if conflicts.is_empty() {
+            Ok(())
+        } else {
+            Err(RebindError::Conflicts(conflicts))
+        }
+    }
+
     /// Bind `id` to `shortcut`.
     ///
     /// # Errors
-    /// The ids already bound to `shortcut` in the same view; nothing changes.
-    pub fn rebind(&mut self, id: &str, shortcut: KeyboardShortcut) -> Result<(), Vec<String>> {
-        let conflicts = self.check_conflicts(&shortcut, Some(id));
-        if !conflicts.is_empty() {
-            return Err(conflicts);
-        }
+    /// Why `shortcut` cannot be bound (see [`Self::check_rebind`]); nothing
+    /// changes.
+    pub fn rebind(&mut self, id: &str, shortcut: KeyboardShortcut) -> Result<(), RebindError> {
+        self.check_rebind(id, &shortcut)?;
         self.set(id, Some(shortcut));
         Ok(())
     }
@@ -765,7 +803,7 @@ mod tests {
         let reset_key = KeyboardShortcut::key_only("KeyR");
         assert_eq!(
             shortcuts.rebind("zoom_in", reset_key),
-            Err(vec!["reset_view".to_string()])
+            Err(RebindError::Conflicts(vec!["reset_view".to_string()]))
         );
         let free_key = KeyboardShortcut::key_only("KeyQ");
         assert_eq!(shortcuts.rebind("zoom_in", free_key.clone()), Ok(()));
@@ -776,6 +814,19 @@ mod tests {
         assert!(shortcuts.reset("zoom_in", false));
         assert_eq!(shortcuts.get("zoom_in"), Some(&KeyboardShortcut::key_only("Equal")));
         assert!(!shortcuts.reset("no_such_shortcut", false));
+    }
+
+    #[test]
+    fn the_new_window_key_cannot_be_bound() {
+        let mut shortcuts = KeyboardShortcuts::default_shortcuts_for_platform(true);
+        let before = shortcuts.get("zoom_in").cloned();
+        for key in [KeyboardShortcut::meta_shift("KeyN"), KeyboardShortcut::ctrl_shift("KeyN")] {
+            assert_eq!(shortcuts.check_rebind("zoom_in", &key), Err(RebindError::NewWindowKey));
+            assert_eq!(shortcuts.rebind("zoom_in", key), Err(RebindError::NewWindowKey));
+        }
+        assert_eq!(shortcuts.get("zoom_in").cloned(), before, "the binding is unchanged");
+        let with_alt = KeyboardShortcut::new("KeyN".to_string(), false, true, true, true);
+        assert_eq!(shortcuts.rebind("zoom_in", with_alt), Ok(()));
     }
 
     #[test]

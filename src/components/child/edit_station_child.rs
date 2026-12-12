@@ -11,7 +11,7 @@ use leptos::{
     event_target_value, view, For, IntoView, RwSignal, Show, Signal, SignalGet,
     SignalGetUntracked, SignalSet, SignalWith, SignalWithUntracked, WriteSignal,
 };
-use super::{close_window, commit, commit_and_close};
+use super::{backend_object, close_window, commit, commit_and_close};
 use petgraph::stable_graph::{EdgeIndex, NodeIndex};
 use railgraph_core::ops::{EdgeEnd, InfraOp, ObjectId, Op, StationField};
 use std::rc::Rc;
@@ -19,20 +19,13 @@ use std::rc::Rc;
 /// The edited station as the backend has it, while the editor's id still
 /// names it.
 fn backend_station(project: ProjectMirror, station: NodeIndex, id: ObjectId) -> Signal<Option<StationNode>> {
-    create_memo(move |_| {
-        let current = project.generations.with(|generations| generations.node_id(station));
-        if current != id {
-            return None;
-        }
-        project.graph.with(|graph| {
-            graph
-                .graph
-                .node_weight(station)
-                .and_then(|node| node.as_station())
-                .cloned()
-        })
+    backend_object(project, id, move |graph| {
+        graph
+            .graph
+            .node_weight(station)
+            .and_then(|node| node.as_station())
+            .cloned()
     })
-    .into()
 }
 
 /// The form's fields, each following the backend until the user edits it.

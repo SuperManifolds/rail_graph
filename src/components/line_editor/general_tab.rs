@@ -7,6 +7,7 @@ use leptos::{
     SignalGet,
 };
 use railgraph_core::ops::LineField;
+use railgraph_core::ui_actions::LineEditorTab;
 
 /// Thickness the slider shows before the line loads, and falls back to.
 const DEFAULT_THICKNESS: f64 = 2.0;
@@ -35,7 +36,7 @@ pub fn GeneralTab(
     active_tab: RwSignal<String>,
 ) -> impl IntoView {
     view! {
-        <TabPanel when=Signal::derive(move || active_tab.get() == "general")>
+        <TabPanel when=Signal::derive(move || active_tab.get() == LineEditorTab::General.id())>
             <div class="line-editor-content">
                 <div class="form-group">
                     <label>"Name"</label>

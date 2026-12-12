@@ -20,9 +20,10 @@ mod write_tools;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use railgraph_core::ui_actions::AGENT_API_STATUS_EVENT;
 use serde::Serialize;
 use tauri::menu::CheckMenuItem;
-use tauri::{AppHandle, Manager, Wry};
+use tauri::{AppHandle, Emitter, Manager, Wry};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_store::StoreExt;
 
@@ -217,6 +218,17 @@ impl AgentApi {
         }
     }
 
+    /// Update the menu item and send the status to every window, so an open
+    /// Settings follows the server. Returns the status sent.
+    fn publish(&self, app: &AppHandle, error: Option<String>) -> AgentApiStatus {
+        self.sync_menu();
+        let status = self.status(app, error);
+        if let Err(e) = app.emit(AGENT_API_STATUS_EVENT, &status) {
+            log::warn!("Could not send the Agent API status: {e}");
+        }
+        status
+    }
+
     /// Turn the server on or off and remember the choice. A failed start is
     /// reported in the status and leaves the API off.
     async fn set_enabled(&self, app: &AppHandle, enabled: bool) -> AgentApiStatus {
@@ -231,8 +243,7 @@ impl AgentApi {
         let error = result.err();
         let stored = enabled && error.is_none();
         let save_error = save_store_value(app, ENABLED_KEY, serde_json::Value::Bool(stored)).err();
-        self.sync_menu();
-        self.status(app, error.or(save_error))
+        self.publish(app, error.or(save_error))
     }
 }
 
@@ -250,7 +261,7 @@ pub fn start_if_enabled(app: &AppHandle) {
             log::error!("Agent API did not start: {e}");
         }
         drop(lifecycle);
-        api.sync_menu();
+        api.publish(&app, None);
     });
 }
 
@@ -300,7 +311,7 @@ pub async fn agent_api_set_port(
     }
     save_store_value(&app, PORT_KEY, serde_json::Value::from(port))?;
     if !state.agent_api.is_running() {
-        return Ok(state.agent_api.status(&app, None));
+        return Ok(state.agent_api.publish(&app, None));
     }
     Ok(state.agent_api.set_enabled(&app, true).await)
 }

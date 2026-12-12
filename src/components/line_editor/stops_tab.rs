@@ -9,6 +9,7 @@ use leptos::{
     Signal, SignalGet, SignalGetUntracked, SignalUpdate, SignalWith,
 };
 use railgraph_core::ops::LineField;
+use railgraph_core::ui_actions::LineEditorTab;
 
 fn get_column_header(mode: TimeDisplayMode) -> &'static str {
     match mode {
@@ -195,7 +196,7 @@ pub fn StopsTab(
     });
 
     view! {
-        <TabPanel when=Signal::derive(move || active_tab.get() == "stops")>
+        <TabPanel when=Signal::derive(move || active_tab.get() == LineEditorTab::Stops.id())>
             <div class="line-editor-content">
                 <div class="stops-controls">
                     <button

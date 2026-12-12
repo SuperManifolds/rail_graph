@@ -1,11 +1,11 @@
-use super::{close_window, commit_and_close};
+use super::{backend_object, close_window, commit_and_close};
 use crate::components::track_editor::TrackEditor;
 use crate::import::shared::create_tracks_with_count;
 use crate::models::{TrackDirection, TrackSegment};
 use crate::state_sync::ProjectMirror;
 use crate::window_protocol::EditTrackInit;
 use leptos::{
-    component, create_memo, create_rw_signal, create_signal, event_target_value, view, IntoView,
+    component, create_rw_signal, create_signal, event_target_value, view, IntoView,
     Show, Signal, SignalGet, SignalGetUntracked, SignalSet, SignalUpdate, SignalWith,
 };
 use petgraph::stable_graph::EdgeIndex;
@@ -13,14 +13,7 @@ use railgraph_core::ops::{DistanceChange, InfraOp, ObjectId, Op};
 
 /// The edited edge as the backend has it, while the editor's id still names it.
 fn backend_segment(project: ProjectMirror, edge: EdgeIndex, id: ObjectId) -> Signal<Option<TrackSegment>> {
-    create_memo(move |_| {
-        let current = project.generations.with(|generations| generations.edge_id(edge));
-        if current != id {
-            return None;
-        }
-        project.graph.with(|graph| graph.graph.edge_weight(edge).cloned())
-    })
-    .into()
+    backend_object(project, id, move |graph| graph.graph.edge_weight(edge).cloned())
 }
 
 fn distance_text(distance: Option<f64>) -> String {

@@ -8,7 +8,7 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use web_sys::MouseEvent;
 use railgraph_core::ops::{LineOp, ObjectId, Op};
-use railgraph_core::ui_actions::UiAction;
+use railgraph_core::ui_actions::{LineEditorTab, UiAction};
 use crate::components::agent_presence::AgentPresence;
 
 type ViewFn = Box<dyn Fn() -> Fragment>;
@@ -18,7 +18,7 @@ pub const MIN_SIDEBAR_WIDTH: f64 = 200.0;
 pub const MAX_SIDEBAR_WIDTH: f64 = 600.0;
 
 /// Tab a new line's editor opens on.
-const NEW_LINE_EDITOR_TAB: &str = "general";
+const NEW_LINE_EDITOR_TAB: LineEditorTab = LineEditorTab::General;
 
 /// Create a line named "Line N" with the lowest free N, then open its editor.
 fn create_line(set_editor_request: WriteSignal<Option<(uuid::Uuid, String)>>) {
@@ -27,7 +27,7 @@ fn create_line(set_editor_request: WriteSignal<Option<(uuid::Uuid, String)>>) {
         match crate::tauri_bridge::apply_ops(&ops, "Create line").await {
             Ok(result) => {
                 if let Some(ObjectId::Line(id)) = result.created.first() {
-                    set_editor_request.set(Some((*id, NEW_LINE_EDITOR_TAB.to_string())));
+                    set_editor_request.set(Some((*id, NEW_LINE_EDITOR_TAB.id().to_string())));
                 }
             }
             Err(e) => leptos::logging::error!("Create line failed: {e}"),

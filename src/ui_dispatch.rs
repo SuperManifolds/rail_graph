@@ -151,7 +151,7 @@ fn change_shortcuts(
     match action {
         UiAction::SetShortcut { id, shortcut } => shortcuts
             .rebind(id, shortcut.clone())
-            .map_err(|conflicts| format!("{id} conflicts with {}", conflicts.join(", "))),
+            .map_err(|e| format!("cannot bind {id}: {e}")),
         UiAction::ClearShortcut { id } => {
             shortcuts.set(id, None);
             Ok(())
@@ -179,8 +179,8 @@ fn is_shortcut_action(action: &UiAction) -> bool {
 }
 
 /// Apply a shortcut action to the user settings and save them; other actions
-/// change nothing. A rebind onto a key another shortcut of the same view uses
-/// is refused and logged.
+/// change nothing. A rebind onto the new-window key or a key another shortcut
+/// of the same view uses is refused and logged.
 pub fn apply_shortcut_action(set_user_settings: WriteSignal<UserSettings>, action: &UiAction) {
     if !is_shortcut_action(action) {
         return;

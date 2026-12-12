@@ -212,7 +212,7 @@ Project, trash and import notes:
 | P8 | Legend: show conflict markers | data-changing (legend) | LegendOp::SetShowConflicts |
 | P9 | Legend: block occupancy on hover | data-changing (legend) | LegendOp::SetShowLineBlocks |
 | P10 | Legend: distance-based spacing | data-changing (legend) | LegendOp::SetSpacingMode |
-| P11 | Rebind a shortcut (click, then press keys. Conflicts are rejected and browser-conflict risk is warned) | app/window (user settings) | UiAction::SetShortcut |
+| P11 | Rebind a shortcut (click, then press keys. Conflicts and the new-window key Cmd/Ctrl+Shift+N are rejected, and browser-conflict risk is warned) | app/window (user settings) | UiAction::SetShortcut |
 | P12 | Clear a shortcut | app/window | UiAction::ClearShortcut |
 | P13 | Reset a shortcut to default | app/window | UiAction::ResetShortcut |
 | P14 | Reset all shortcuts | app/window | UiAction::ResetAllShortcuts |

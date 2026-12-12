@@ -1,8 +1,23 @@
 use leptos::{component, view, IntoView, create_signal, SignalGet, SignalSet, use_context, ReadSignal, WriteSignal};
-use crate::models::{UserSettings, KeyboardShortcut, ShortcutCategory};
+use crate::models::{UserSettings, KeyboardShortcut, RebindError, ShortcutCategory};
 use crate::keyboard_shortcuts_ext;
 use railgraph_core::ui_actions::UiAction;
 use std::collections::HashMap;
+
+/// The warning the editor shows when a key cannot be bound.
+fn rebind_warning(error: &RebindError) -> String {
+    match error {
+        RebindError::NewWindowKey => error.to_string(),
+        RebindError::Conflicts(ids) => {
+            let metadata = keyboard_shortcuts_ext::get_all_metadata();
+            let names: Vec<&str> = ids
+                .iter()
+                .filter_map(|id| metadata.get(id).map(|m| m.description))
+                .collect();
+            format!("Conflicts with: {}", names.join(", "))
+        }
+    }
+}
 
 #[component]
 #[must_use]
@@ -61,16 +76,10 @@ pub fn KeyboardShortcutsEditor() -> impl IntoView {
 
             let new_shortcut = KeyboardShortcut::new(code, ctrl, shift, alt, meta);
 
-            // Check for conflicts
+            // Refuse the new-window key and keys another shortcut uses
             let shortcuts = user_settings.get().keyboard_shortcuts.clone();
-            let conflicts = shortcuts.check_conflicts(&new_shortcut, Some(&shortcut_id));
-
-            if !conflicts.is_empty() {
-                let metadata = keyboard_shortcuts_ext::get_all_metadata();
-                let conflict_names: Vec<String> = conflicts.iter()
-                    .filter_map(|id| metadata.get(id).map(|m| m.description.to_string()))
-                    .collect();
-                set_conflict_warning.set(Some(format!("Conflicts with: {}", conflict_names.join(", "))));
+            if let Err(error) = shortcuts.check_rebind(&shortcut_id, &new_shortcut) {
+                set_conflict_warning.set(Some(rebind_warning(&error)));
                 set_browser_warning.set(new_shortcut.is_likely_browser_conflict());
                 return;
             }

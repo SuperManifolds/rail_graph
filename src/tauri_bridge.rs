@@ -781,6 +781,23 @@ pub async fn agent_api_status() -> Result<AgentApiStatus, String> {
     parse_agent_status(invoke_json("agent_api_status", &JsValue::UNDEFINED).await?)
 }
 
+/// Listen for the agent API status the backend sends when the server starts,
+/// stops or fails to start.
+///
+/// # Errors
+/// Returns an error if the listener cannot be registered.
+pub async fn listen_agent_api_status(
+    callback: impl Fn(AgentApiStatus) + 'static,
+) -> Result<JsValue, String> {
+    listen_event_object(railgraph_core::ui_actions::AGENT_API_STATUS_EVENT, move |json| {
+        match serde_json::from_str(&json) {
+            Ok(status) => callback(status),
+            Err(e) => leptos::logging::error!("Malformed agent API status: {e}"),
+        }
+    })
+    .await
+}
+
 /// # Errors
 /// Returns an error if the Tauri command fails.
 pub async fn agent_api_set_enabled(enabled: bool) -> Result<AgentApiStatus, String> {

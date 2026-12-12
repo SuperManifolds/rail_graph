@@ -1025,7 +1025,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::library::tests::TempLibrary;
     use railgraph_core::models::{Line, RouteDirection, Stations, Track, TrackDirection, Tracks};
-    use railgraph_core::ops::{FolderOp, ImportOp, InfraOp, LegendOp, LineOp, Placement, SettingsOp};
+    use railgraph_core::ops::{
+        FolderOp, ImportOp, InfraOp, LegendOp, LineOp, Placement, SettingsOp,
+    };
 
     const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
     /// Session epoch of test states, so revs start at 0 and ids at
@@ -1102,7 +1104,7 @@ pub(crate) mod tests {
         assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
     }
 
-        #[test]
+    #[test]
     fn project_ops_in_a_batch_are_rejected_atomically() {
         let (state, _events) = state_with_events(Project::empty());
         let ops = vec![
@@ -1120,11 +1122,12 @@ pub(crate) mod tests {
         ))
         .expect_err("must fail");
         assert!(matches!(error, OpError::InvalidArgument(_)));
-        let error = state.commit(&window(), "Batch", &ops).expect_err("must fail");
+        let error = state
+            .commit(&window(), "Batch", &ops)
+            .expect_err("must fail");
         assert!(matches!(error, OpError::InvalidArgument(_)));
         assert_eq!(margin_seconds(&state), 30);
     }
-
 
     #[test]
     fn events_leave_in_rev_order_under_concurrent_commits() {
@@ -1186,11 +1189,13 @@ pub(crate) mod tests {
         );
     }
 
-        #[test]
+    #[test]
     fn legend_ops_are_not_undoable() {
         let (state, events) = state_with_events(Project::empty());
         let hide = Op::Legend(LegendOp::SetShowConflicts { show: false });
-        state.commit(&window(), "Hide conflicts", &[hide]).expect("commit");
+        state
+            .commit(&window(), "Hide conflicts", &[hide])
+            .expect("commit");
         let event = events.recv_timeout(EVENT_TIMEOUT).expect("event");
         assert_eq!(event.kind, ChangeKind::Op);
         assert_eq!(event.source, "main");
@@ -1200,8 +1205,7 @@ pub(crate) mod tests {
         });
     }
 
-
-        #[test]
+    #[test]
     fn deleting_a_station_on_a_route_undoes_in_one_step() {
         let mut project = positioned_corridor();
         let bergen = project.graph.get_station_index("Bergen").expect("bergen");
@@ -1218,7 +1222,9 @@ pub(crate) mod tests {
         let (state, _events) = state_with_events(project);
         let arna = node_id(&state, "Arna");
         let delete = Op::Infra(InfraOp::DeleteStation { node: arna });
-        state.commit(&window(), "Delete station", &[delete]).expect("delete");
+        state
+            .commit(&window(), "Delete station", &[delete])
+            .expect("delete");
         state.read(|view| {
             assert_eq!(view.project.graph.graph.node_count(), 2);
             assert_eq!(view.project.lines[0].forward_route.len(), 1);
@@ -1233,7 +1239,6 @@ pub(crate) mod tests {
             assert!(!view.undo.can_undo());
         });
     }
-
 
     /// A1: index reuse across delete with bypass, add, undo and reload.
     #[test]
@@ -1266,7 +1271,9 @@ pub(crate) mod tests {
 
         // Delete B, which bypasses it with a new edge.
         let delete = Op::Infra(InfraOp::DeleteStation { node: id_b });
-        state.commit(&window(), "Delete B", &[delete]).expect("delete");
+        state
+            .commit(&window(), "Delete B", &[delete])
+            .expect("delete");
         // Add D into the freed slot.
         let added = state
             .commit(&window(), "Add D", &[add_station("D", None)])
@@ -1325,21 +1332,26 @@ pub(crate) mod tests {
         });
     }
 
-
     #[test]
     fn heavy_commits_retry_once_then_report_busy() {
         let (state, _events) = state_with_events(Project::empty());
         let attempts = std::sync::atomic::AtomicUsize::new(0);
         let interfering = Arc::clone(&state);
-        let result = state.commit_on_clone(&window(), "Heavy", &FileAccess::Owner, &CommitGuard::default(), |project, _| {
-            if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                interfering
-                    .commit(&window(), "Meanwhile", &[margin(60)])
-                    .expect("commit");
-            }
-            project.legend.show_line_blocks = true;
-            Ok(OpOutcome::changed(FieldSet::LEGEND))
-        });
+        let result = state.commit_on_clone(
+            &window(),
+            "Heavy",
+            &FileAccess::Owner,
+            &CommitGuard::default(),
+            |project, _| {
+                if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    interfering
+                        .commit(&window(), "Meanwhile", &[margin(60)])
+                        .expect("commit");
+                }
+                project.legend.show_line_blocks = true;
+                Ok(OpOutcome::changed(FieldSet::LEGEND))
+            },
+        );
         assert!(result.is_ok());
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
         state.read(|view| {
@@ -1348,16 +1360,22 @@ pub(crate) mod tests {
         });
 
         let always = Arc::clone(&state);
-        let busy = state.commit_on_clone(&window(), "Heavy", &FileAccess::Owner, &CommitGuard::default(), |_, _| {
-            always
-                .commit(&window(), "Meanwhile", &[margin(61)])
-                .expect("commit");
-            Ok(OpOutcome::changed(FieldSet::LEGEND))
-        });
+        let busy = state.commit_on_clone(
+            &window(),
+            "Heavy",
+            &FileAccess::Owner,
+            &CommitGuard::default(),
+            |_, _| {
+                always
+                    .commit(&window(), "Meanwhile", &[margin(61)])
+                    .expect("commit");
+                Ok(OpOutcome::changed(FieldSet::LEGEND))
+            },
+        );
         assert_eq!(busy, Err(OpError::Busy));
     }
 
-        #[test]
+    #[test]
     fn replace_flushes_the_old_projects_pending_save() {
         let temp = TempLibrary::new();
         let old = Project::empty();
@@ -1368,10 +1386,12 @@ pub(crate) mod tests {
             .commit(&window(), "Set margin", &[margin(45)])
             .expect("commit");
         state.replace(&window(), Project::empty()).expect("replace");
-        let saved = temp.library.read(&old_id).expect("old project written at once");
+        let saved = temp
+            .library
+            .read(&old_id)
+            .expect("old project written at once");
         assert_eq!(saved.settings.station_margin.num_seconds(), 45);
     }
-
 
     #[test]
     fn glasgow_project_loads_and_round_trips_through_replace() {
@@ -1569,7 +1589,6 @@ pub(crate) mod tests {
         state.read(|view| assert_eq!(view.project.views, views_before));
     }
 
-    
     /// An editor opened on a station keeps its id. After the agent deletes
     /// the station (and adds another into the freed slot), the editor's save
     /// is rejected as stale instead of editing the new station.
@@ -1662,7 +1681,13 @@ pub(crate) mod tests {
     }
 
     /// A state over a library in a temporary folder.
-    pub(crate) fn state_with_library(project: Project) -> (Arc<ProjectState>, mpsc::Receiver<ProjectChanged>, TempLibrary) {
+    pub(crate) fn state_with_library(
+        project: Project,
+    ) -> (
+        Arc<ProjectState>,
+        mpsc::Receiver<ProjectChanged>,
+        TempLibrary,
+    ) {
         let temp = TempLibrary::new();
         let library = ProjectLibrary::open(&temp.dir).expect("library");
         temp.library.write(&project).expect("save");
@@ -1678,8 +1703,19 @@ pub(crate) mod tests {
         (state, receiver, temp)
     }
 
-    fn run(state: &Arc<ProjectState>, source: Source, op: Op, files: FileAccess) -> Result<CommitResult, OpError> {
-        tauri::async_runtime::block_on(Arc::clone(state).commit_ops(source, "Project".to_string(), vec![op], files, CommitGuard::default()))
+    fn run(
+        state: &Arc<ProjectState>,
+        source: Source,
+        op: Op,
+        files: FileAccess,
+    ) -> Result<CommitResult, OpError> {
+        tauri::async_runtime::block_on(Arc::clone(state).commit_ops(
+            source,
+            "Project".to_string(),
+            vec![op],
+            files,
+            CommitGuard::default(),
+        ))
     }
 
     fn project_op(op: ProjectOp) -> Op {
@@ -1702,34 +1738,86 @@ pub(crate) mod tests {
         let first = Project::new_with_name("Vestlandet".to_string());
         let first_id = first.metadata.id.clone();
         let (state, events, temp) = state_with_library(first);
-        state.commit(&window(), "Set margin", &[margin(45)]).expect("commit");
+        state
+            .commit(&window(), "Set margin", &[margin(45)])
+            .expect("commit");
         events.recv_timeout(EVENT_TIMEOUT).expect("margin event");
 
-        let created = run(&state, window(), project_op(ProjectOp::New { name: " Bybanen ".to_string() }), FileAccess::Owner)
-            .expect("new");
+        let created = run(
+            &state,
+            window(),
+            project_op(ProjectOp::New {
+                name: " Bybanen ".to_string(),
+            }),
+            FileAccess::Owner,
+        )
+        .expect("new");
         let event = events.recv_timeout(EVENT_TIMEOUT).expect("replace event");
         assert_eq!(event.kind, ChangeKind::Replace);
         assert_eq!(open_name(&state), "Bybanen");
         state.read(|view| {
             assert!(!view.undo.can_undo());
-            assert_eq!(view.project.views.len(), 1, "a new project gets the main line view");
+            assert_eq!(
+                view.project.views.len(),
+                1,
+                "a new project gets the main line view"
+            );
         });
         let bybanen_id = created_project(&created);
-        assert_eq!(temp.library.current_id().as_deref(), Some(bybanen_id.as_str()));
+        assert_eq!(
+            temp.library.current_id().as_deref(),
+            Some(bybanen_id.as_str())
+        );
 
-        run(&state, window(), project_op(ProjectOp::SaveAs { name: "Bybanen 2".to_string() }), FileAccess::Owner)
-            .expect("save as");
+        run(
+            &state,
+            window(),
+            project_op(ProjectOp::SaveAs {
+                name: "Bybanen 2".to_string(),
+            }),
+            FileAccess::Owner,
+        )
+        .expect("save as");
         assert_eq!(open_name(&state), "Bybanen 2");
-        let mut names: Vec<String> = temp.library.list().expect("list").into_iter().map(|m| m.name).collect();
+        let mut names: Vec<String> = temp
+            .library
+            .list()
+            .expect("list")
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
         names.sort();
         assert_eq!(names, ["Bybanen", "Bybanen 2", "Vestlandet"]);
 
-        run(&state, window(), project_op(ProjectOp::Load { id: first_id.clone() }), FileAccess::Owner).expect("load");
+        run(
+            &state,
+            window(),
+            project_op(ProjectOp::Load {
+                id: first_id.clone(),
+            }),
+            FileAccess::Owner,
+        )
+        .expect("load");
         assert_eq!(open_name(&state), "Vestlandet");
         assert_eq!(temp.library.current_id(), Some(first_id));
-        let bad = run(&state, window(), project_op(ProjectOp::Load { id: "../config".to_string() }), FileAccess::Owner);
+        let bad = run(
+            &state,
+            window(),
+            project_op(ProjectOp::Load {
+                id: "../config".to_string(),
+            }),
+            FileAccess::Owner,
+        );
         assert!(bad.is_err());
-        assert!(run(&state, window(), project_op(ProjectOp::New { name: "  ".to_string() }), FileAccess::Owner).is_err());
+        assert!(run(
+            &state,
+            window(),
+            project_op(ProjectOp::New {
+                name: "  ".to_string()
+            }),
+            FileAccess::Owner
+        )
+        .is_err());
     }
 
     #[test]
@@ -1741,27 +1829,56 @@ pub(crate) mod tests {
         let duplicate = run(
             &state,
             agent.clone(),
-            project_op(ProjectOp::Duplicate { id: open_id.clone(), name: "Copy".to_string() }),
+            project_op(ProjectOp::Duplicate {
+                id: open_id.clone(),
+                name: "Copy".to_string(),
+            }),
             FileAccess::Roots(Vec::new()),
         )
         .expect("duplicate");
         let copy_id = created_project(&duplicate);
-        assert_eq!(open_name(&state), "Open", "duplicating leaves the open project");
+        assert_eq!(
+            open_name(&state),
+            "Open",
+            "duplicating leaves the open project"
+        );
 
-        let refused = run(&state, agent.clone(), project_op(ProjectOp::DeleteProject { id: open_id }), FileAccess::Roots(Vec::new()));
-        assert!(matches!(refused, Err(OpError::InvalidArgument(_))), "the open project stays");
+        let refused = run(
+            &state,
+            agent.clone(),
+            project_op(ProjectOp::DeleteProject { id: open_id }),
+            FileAccess::Roots(Vec::new()),
+        );
+        assert!(
+            matches!(refused, Err(OpError::InvalidArgument(_))),
+            "the open project stays"
+        );
 
-        run(&state, agent.clone(), project_op(ProjectOp::DeleteProject { id: copy_id.clone() }), FileAccess::Roots(Vec::new()))
-            .expect("delete");
+        run(
+            &state,
+            agent.clone(),
+            project_op(ProjectOp::DeleteProject {
+                id: copy_id.clone(),
+            }),
+            FileAccess::Roots(Vec::new()),
+        )
+        .expect("delete");
         let trash = temp.library.list_trash().expect("trash");
         assert_eq!(trash.len(), 1);
         assert_eq!(trash[0].name, "Copy");
-        assert!(temp.library.list().expect("list").iter().all(|m| m.id != copy_id));
+        assert!(temp
+            .library
+            .list()
+            .expect("list")
+            .iter()
+            .all(|m| m.id != copy_id));
 
         let restored = run(
             &state,
             agent,
-            project_op(ProjectOp::RestoreFromTrash { entry: trash[0].entry.clone() }),
+            project_op(ProjectOp::RestoreFromTrash {
+                entry: trash[0].entry.clone(),
+            }),
             FileAccess::Roots(Vec::new()),
         )
         .expect("restore");
@@ -1771,56 +1888,116 @@ pub(crate) mod tests {
 
     #[test]
     fn agent_file_ops_stay_inside_the_file_roots() {
-        let (state, _events, temp) = state_with_library(Project::new_with_name("Vestlandet".to_string()));
+        let (state, _events, temp) =
+            state_with_library(Project::new_with_name("Vestlandet".to_string()));
         let open_id = state.read(|view| view.project.metadata.id.clone());
         let root = temp.dir.join("agent-files");
         std::fs::create_dir_all(&root).expect("root");
         let agent = Source::Agent("claude-code".to_string());
         let roots = FileAccess::Roots(vec![root.clone()]);
-        let inside = root.join("vestlandet.rgproject").to_string_lossy().into_owned();
-        let outside = temp.dir.join("vestlandet.rgproject").to_string_lossy().into_owned();
+        let inside = root
+            .join("vestlandet.rgproject")
+            .to_string_lossy()
+            .into_owned();
+        let outside = temp
+            .dir
+            .join("vestlandet.rgproject")
+            .to_string_lossy()
+            .into_owned();
 
-        let export = |path: &str| ProjectOp::ExportProjectFile { id: open_id.clone(), path: path.to_string() };
-        run(&state, agent.clone(), project_op(export(&inside)), roots.clone()).expect("export inside");
-        assert!(run(&state, agent.clone(), project_op(export(&outside)), roots.clone()).is_err());
+        let export = |path: &str| ProjectOp::ExportProjectFile {
+            id: open_id.clone(),
+            path: path.to_string(),
+        };
+        run(
+            &state,
+            agent.clone(),
+            project_op(export(&inside)),
+            roots.clone(),
+        )
+        .expect("export inside");
+        assert!(run(
+            &state,
+            agent.clone(),
+            project_op(export(&outside)),
+            roots.clone()
+        )
+        .is_err());
         assert!(!std::path::Path::new(&outside).exists());
 
         let imported = run(
             &state,
             agent.clone(),
-            project_op(ProjectOp::ImportProjectFile { path: inside.clone() }),
+            project_op(ProjectOp::ImportProjectFile {
+                path: inside.clone(),
+            }),
             roots.clone(),
         )
         .expect("import inside");
-        let imported = temp.library.read(&created_project(&imported)).expect("saved");
+        let imported = temp
+            .library
+            .read(&created_project(&imported))
+            .expect("saved");
         assert_eq!(imported.metadata.name, "vestlandet");
         assert_ne!(imported.metadata.id, open_id);
 
         std::fs::copy(&inside, &outside).expect("copy outside");
-        let refused = run(&state, agent.clone(), project_op(ProjectOp::ImportProjectFile { path: outside.clone() }), roots.clone());
+        let refused = run(
+            &state,
+            agent.clone(),
+            project_op(ProjectOp::ImportProjectFile {
+                path: outside.clone(),
+            }),
+            roots.clone(),
+        );
         assert!(matches!(refused, Err(OpError::InvalidArgument(_))));
         let import_outside = Op::Import(ImportOp::ImportJTrainGraph { path: outside });
         let refused = run(&state, agent, import_outside, roots);
-        assert!(matches!(refused, Err(OpError::InvalidArgument(message)) if message.contains("outside")));
+        assert!(
+            matches!(refused, Err(OpError::InvalidArgument(message)) if message.contains("outside"))
+        );
     }
 
     #[test]
     fn the_drag_start_sort_flip_is_not_undoable_and_a_reorder_is_one_step() {
         let mut project = Project::empty();
         project.lines = Line::create_from_ids(&["R10".to_string(), "R20".to_string()], 0);
-        let (r10, r20) = (ObjectId::Line(project.lines[0].id), ObjectId::Line(project.lines[1].id));
+        let (r10, r20) = (
+            ObjectId::Line(project.lines[0].id),
+            ObjectId::Line(project.lines[1].id),
+        );
         let (state, events) = state_with_events(project);
         state
-            .commit(&window(), "Start drag", &[Op::Settings(SettingsOp::StartManualSort)])
+            .commit(
+                &window(),
+                "Start drag",
+                &[Op::Settings(SettingsOp::StartManualSort)],
+            )
             .expect("flip");
         let event = events.recv_timeout(EVENT_TIMEOUT).expect("event");
-        assert_eq!(event.fields.keys().collect::<Vec<_>>(), vec!["lines", "settings"], "the hook numbered the lines");
+        assert_eq!(
+            event.fields.keys().collect::<Vec<_>>(),
+            vec!["lines", "settings"],
+            "the hook numbered the lines"
+        );
         state.read(|view| assert!(!view.undo.can_undo()));
 
-        let reorder = Op::Folder(FolderOp::ReorderItem { item: r20, target: r10, placement: Placement::Before });
-        state.commit(&window(), "Move line", &[reorder]).expect("reorder");
+        let reorder = Op::Folder(FolderOp::ReorderItem {
+            item: r20,
+            target: r10,
+            placement: Placement::Before,
+        });
+        state
+            .commit(&window(), "Move line", &[reorder])
+            .expect("reorder");
         let order = |state: &ProjectState| {
-            state.read(|view| view.project.lines.iter().map(|line| line.sort_index).collect::<Vec<_>>())
+            state.read(|view| {
+                view.project
+                    .lines
+                    .iter()
+                    .map(|line| line.sort_index)
+                    .collect::<Vec<_>>()
+            })
         };
         assert_eq!(order(&state), vec![Some(0.0), Some(-1.0)]);
         state.undo(&window()).expect("undo");
@@ -1869,38 +2046,80 @@ pub(crate) mod tests {
         })
     }
 
-    fn fingerprint_at(state: &ProjectState, rev: u64, line: uuid::Uuid) -> Result<Option<Fingerprint>, String> {
-        state.read(|view| view.export_history.at(rev, view.rev).map(|prints| prints.get(&line).copied()))
+    fn fingerprint_at(
+        state: &ProjectState,
+        rev: u64,
+        line: uuid::Uuid,
+    ) -> Result<Option<Fingerprint>, String> {
+        state.read(|view| {
+            view.export_history
+                .at(rev, view.rev)
+                .map(|prints| prints.get(&line).copied())
+        })
     }
 
     #[test]
     fn export_history_answers_earlier_revs_until_evicted_or_replaced() {
         let (state, _events) = state_with_events(bergensbanen());
         let r40 = nimby_line(&state, "0x10");
-        let imported = fingerprint_at(&state, 0, r40).expect("rev 0").expect("R40 exports");
+        let imported = fingerprint_at(&state, 0, r40)
+            .expect("rev 0")
+            .expect("R40 exports");
 
-        let shift = Op::Line(LineOp::ShiftLine { line: ObjectId::Line(r40), direction: None, delta_s: 240 });
-        let shifted = state.commit(&window(), "Shift R40", &[shift]).expect("shift").rev;
-        let after = fingerprint_at(&state, shifted, r40).expect("now").expect("R40 exports");
+        let shift = Op::Line(LineOp::ShiftLine {
+            line: ObjectId::Line(r40),
+            direction: None,
+            delta_s: 240,
+        });
+        let shifted = state
+            .commit(&window(), "Shift R40", &[shift])
+            .expect("shift")
+            .rev;
+        let after = fingerprint_at(&state, shifted, r40)
+            .expect("now")
+            .expect("R40 exports");
         assert_eq!(after.template, imported.template);
         assert_ne!(after.departures, imported.departures);
         assert_eq!(fingerprint_at(&state, shifted - 1, r40), Ok(Some(imported)));
-        assert!(fingerprint_at(&state, shifted + 1, r40).is_err(), "a rev ahead of the project");
+        assert!(
+            fingerprint_at(&state, shifted + 1, r40).is_err(),
+            "a rev ahead of the project"
+        );
 
-        let margin = state.commit(&window(), "Margin", &[margin(30)]).expect("settings only").rev;
-        assert_eq!(fingerprint_at(&state, margin, r40), Ok(Some(after)), "the last line change before a rev counts");
+        let margin = state
+            .commit(&window(), "Margin", &[margin(30)])
+            .expect("settings only")
+            .rev;
+        assert_eq!(
+            fingerprint_at(&state, margin, r40),
+            Ok(Some(after)),
+            "the last line change before a rev counts"
+        );
 
         for step in 0..EXPORT_HISTORY_DEPTH {
-            let visible = Op::Line(LineOp::SetLineVisible { line: ObjectId::Line(r40), visible: step % 2 == 0 });
-            state.commit(&window(), "Toggle", &[visible]).expect("toggle");
+            let visible = Op::Line(LineOp::SetLineVisible {
+                line: ObjectId::Line(r40),
+                visible: step % 2 == 0,
+            });
+            state
+                .commit(&window(), "Toggle", &[visible])
+                .expect("toggle");
         }
         let evicted = fingerprint_at(&state, shifted, r40).expect_err("the shift has been evicted");
-        assert!(evicted.contains("older than the oldest kept state"), "{evicted}");
+        assert!(
+            evicted.contains("older than the oldest kept state"),
+            "{evicted}"
+        );
 
         let opened = state.replace(&window(), bergensbanen()).expect("replace");
-        assert!(fingerprint_at(&state, opened - 1, r40).is_err(), "revs before the project was opened");
+        assert!(
+            fingerprint_at(&state, opened - 1, r40).is_err(),
+            "revs before the project was opened"
+        );
         let reopened_r40 = nimby_line(&state, "0x10");
-        assert!(fingerprint_at(&state, opened, reopened_r40).expect("opened").is_some());
+        assert!(fingerprint_at(&state, opened, reopened_r40)
+            .expect("opened")
+            .is_some());
     }
 
     /// M1: an id an earlier op of the batch freed and another op refilled.
@@ -1919,7 +2138,10 @@ pub(crate) mod tests {
         let error = state.commit(&window(), "Batch", &ops).expect_err("stale");
         assert!(matches!(error, OpError::StaleId(_)), "got {error:?}");
         state.read(|view| {
-            assert!(view.project.graph.get_station_index("Arna").is_some(), "rolled back");
+            assert!(
+                view.project.graph.get_station_index("Arna").is_some(),
+                "rolled back"
+            );
             assert!(view.project.graph.get_station_index("Dale").is_none());
             assert_eq!(view.rev, 0);
         });
@@ -1932,12 +2154,27 @@ pub(crate) mod tests {
         let first = Project::new_with_name("Vestlandet".to_string());
         let id = first.metadata.id.clone();
         let (state, _events, temp) = state_with_library(first);
-        state.commit(&window(), "Set margin", &[margin(45)]).expect("commit");
-        run(&state, window(), project_op(ProjectOp::Load { id: id.clone() }), FileAccess::Owner)
-            .expect("load");
-        assert_eq!(margin_seconds(&state), 45, "the open project reloads from memory");
+        state
+            .commit(&window(), "Set margin", &[margin(45)])
+            .expect("commit");
+        run(
+            &state,
+            window(),
+            project_op(ProjectOp::Load { id: id.clone() }),
+            FileAccess::Owner,
+        )
+        .expect("load");
+        assert_eq!(
+            margin_seconds(&state),
+            45,
+            "the open project reloads from memory"
+        );
         let saved = temp.library.read(&id).expect("saved");
-        assert_eq!(saved.settings.station_margin.num_seconds(), 45, "the pending save was written first");
+        assert_eq!(
+            saved.settings.station_margin.num_seconds(),
+            45,
+            "the pending save was written first"
+        );
         state.read(|view| assert!(!view.undo.can_undo()));
     }
 
@@ -1955,19 +2192,30 @@ pub(crate) mod tests {
         let new_rev = later.read(|view| view.rev);
         assert_eq!(new_rev, ops::first_rev(7));
 
-        let rename = |node| Op::Infra(InfraOp::EditStation {
-            node,
-            field: railgraph_core::ops::StationField::Name("Arna stasjon".to_string()),
-        });
-        let error = later.commit(&window(), "Rename", &[rename(old_arna)]).expect_err("other session");
+        let rename = |node| {
+            Op::Infra(InfraOp::EditStation {
+                node,
+                field: railgraph_core::ops::StationField::Name("Arna stasjon".to_string()),
+            })
+        };
+        let error = later
+            .commit(&window(), "Rename", &[rename(old_arna)])
+            .expect_err("other session");
         assert!(matches!(error, OpError::OtherSession(_)), "got {error:?}");
         assert!(error.to_string().contains("another app session"), "{error}");
-        later.commit(&window(), "Rename", &[rename(node_id(&later, "Arna"))]).expect("current id");
+        later
+            .commit(&window(), "Rename", &[rename(node_id(&later, "Arna"))])
+            .expect("current id");
 
         let since = later.read(|view| view.export_history.at(old_rev, view.rev).map(|_| ()));
         assert!(since.is_err_and(|e| e.contains("another app session")));
-        let guard = CommitGuard { expected_rev: Some(old_rev), cancel: None };
-        let error = later.commit_guarded(&window(), "Margin", &[margin(45)], &guard).expect_err("stale rev");
+        let guard = CommitGuard {
+            expected_rev: Some(old_rev),
+            cancel: None,
+        };
+        let error = later
+            .commit_guarded(&window(), "Margin", &[margin(45)], &guard)
+            .expect_err("stale rev");
         assert!(error.to_string().contains("another app session"), "{error}");
     }
 
@@ -1976,10 +2224,23 @@ pub(crate) mod tests {
     fn a_commit_expecting_an_old_rev_changes_nothing() {
         let (state, _events) = state_with_events(Project::empty());
         let read_at = state.read(|view| view.rev);
-        let guard = CommitGuard { expected_rev: Some(read_at), cancel: None };
-        state.commit_guarded(&window(), "Margin", &[margin(45)], &guard).expect("at the expected rev");
-        let error = state.commit_guarded(&window(), "Margin", &[margin(60)], &guard).expect_err("stale");
-        assert_eq!(error, OpError::StaleRev { expected: read_at, current: read_at + 1 });
+        let guard = CommitGuard {
+            expected_rev: Some(read_at),
+            cancel: None,
+        };
+        state
+            .commit_guarded(&window(), "Margin", &[margin(45)], &guard)
+            .expect("at the expected rev");
+        let error = state
+            .commit_guarded(&window(), "Margin", &[margin(60)], &guard)
+            .expect_err("stale");
+        assert_eq!(
+            error,
+            OpError::StaleRev {
+                expected: read_at,
+                current: read_at + 1
+            }
+        );
         assert_eq!(margin_seconds(&state), 45);
     }
 
@@ -1990,16 +2251,26 @@ pub(crate) mod tests {
         let (state, _events) = state_with_events(Project::empty());
         let attempts = std::sync::atomic::AtomicUsize::new(0);
         let replacing = Arc::clone(&state);
-        let result = state.commit_on_clone(&window(), "Import", &FileAccess::Owner, &CommitGuard::default(), |project, _| {
-            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            replacing
-                .replace(&window(), Project::new_with_name("Bybanen".to_string()))
-                .expect("replace");
-            project.settings.station_margin = chrono::Duration::seconds(77);
-            Ok(OpOutcome::changed(FieldSet::SETTINGS))
-        });
+        let result = state.commit_on_clone(
+            &window(),
+            "Import",
+            &FileAccess::Owner,
+            &CommitGuard::default(),
+            |project, _| {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                replacing
+                    .replace(&window(), Project::new_with_name("Bybanen".to_string()))
+                    .expect("replace");
+                project.settings.station_margin = chrono::Duration::seconds(77);
+                Ok(OpOutcome::changed(FieldSet::SETTINGS))
+            },
+        );
         assert!(matches!(result, Err(OpError::Aborted(_))), "got {result:?}");
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1, "no retry on the new project");
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no retry on the new project"
+        );
         assert_eq!(open_name(&state), "Bybanen");
         assert_eq!(margin_seconds(&state), 30);
     }
@@ -2009,12 +2280,21 @@ pub(crate) mod tests {
     fn a_cancelled_heavy_commit_applies_nothing() {
         let (state, _events) = state_with_events(Project::empty());
         let cancel = CancellationToken::new();
-        let guard = CommitGuard { expected_rev: None, cancel: Some(cancel.clone()) };
-        let result = state.commit_on_clone(&window(), "Import", &FileAccess::Owner, &guard, |project, _| {
-            cancel.cancel();
-            project.settings.station_margin = chrono::Duration::seconds(77);
-            Ok(OpOutcome::changed(FieldSet::SETTINGS))
-        });
+        let guard = CommitGuard {
+            expected_rev: None,
+            cancel: Some(cancel.clone()),
+        };
+        let result = state.commit_on_clone(
+            &window(),
+            "Import",
+            &FileAccess::Owner,
+            &guard,
+            |project, _| {
+                cancel.cancel();
+                project.settings.station_margin = chrono::Duration::seconds(77);
+                Ok(OpOutcome::changed(FieldSet::SETTINGS))
+            },
+        );
         assert!(matches!(result, Err(OpError::Aborted(_))), "got {result:?}");
         assert_eq!(margin_seconds(&state), 30);
         state.read(|view| assert_eq!(view.rev, 0));
@@ -2028,7 +2308,10 @@ pub(crate) mod tests {
             FileAccess::Owner,
             guard,
         ));
-        assert!(matches!(cancelled, Err(OpError::Aborted(_))), "got {cancelled:?}");
+        assert!(
+            matches!(cancelled, Err(OpError::Aborted(_))),
+            "got {cancelled:?}"
+        );
     }
 
     /// M11: one solve at a time.
@@ -2038,7 +2321,10 @@ pub(crate) mod tests {
         let slot = state.try_begin_solve().expect("free");
         assert!(state.try_begin_solve().is_none(), "a second solve is busy");
         drop(slot);
-        assert!(state.try_begin_solve().is_some(), "free again once the first ends");
+        assert!(
+            state.try_begin_solve().is_some(),
+            "free again once the first ends"
+        );
     }
 
     /// L4: a pending save is written on demand, through a temporary file.
@@ -2047,7 +2333,9 @@ pub(crate) mod tests {
         let project = Project::new_with_name("Vestlandet".to_string());
         let id = project.metadata.id.clone();
         let (state, _events, temp) = state_with_library(project);
-        state.commit(&window(), "Set margin", &[margin(45)]).expect("commit");
+        state
+            .commit(&window(), "Set margin", &[margin(45)])
+            .expect("commit");
         state.flush_saves();
         let saved = temp.library.read(&id).expect("saved");
         assert_eq!(saved.settings.station_margin.num_seconds(), 45);

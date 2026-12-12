@@ -16,6 +16,9 @@ use crate::ops::ObjectId;
 pub const UI_ACTION_EVENT: &str = "agent-ui-action";
 /// Event that carries a new [`ActivityEntry`] to every window.
 pub const ACTIVITY_EVENT: &str = "agent-activity";
+/// Event that carries the agent API's status to every window when the server
+/// starts, stops or fails to start.
+pub const AGENT_API_STATUS_EVENT: &str = "agent-api-status";
 /// Entries the activity log keeps, oldest dropped first.
 pub const ACTIVITY_LOG_LIMIT: usize = 200;
 /// How long objects an agent touched stay highlighted.
@@ -214,8 +217,8 @@ pub enum UiAction {
     CheckForUpdates,
     /// A7.
     ReportIssue,
-    /// P11: rebind a shortcut; a key another shortcut in the same view uses
-    /// is refused.
+    /// P11: rebind a shortcut; the new-window key (Cmd/Ctrl+Shift+N) and a
+    /// key another shortcut in the same view uses are refused.
     SetShortcut {
         id: String,
         shortcut: KeyboardShortcut,

@@ -47,6 +47,18 @@ fn apply_agent_status(
     });
 }
 
+/// Keep the shown status on the server's, whoever starts or stops it.
+fn follow_agent_status(set_status: WriteSignal<Option<crate::tauri_bridge::AgentApiStatus>>) {
+    leptos::spawn_local(async move {
+        let listening =
+            crate::tauri_bridge::listen_agent_api_status(move |status| set_status.set(Some(status)))
+                .await;
+        if let Err(e) = listening {
+            leptos::logging::error!("Failed to listen for agent API status: {e}");
+        }
+    });
+}
+
 /// Run a file-roots call and show the resulting list or error.
 fn apply_file_roots(
     call: impl std::future::Future<Output = Result<Vec<String>, String>> + 'static,
@@ -100,6 +112,7 @@ fn AgentApiSettings() -> impl IntoView {
     let (error, set_error) = create_signal(None::<String>);
     let (copied, set_copied) = create_signal(false);
 
+    follow_agent_status(set_status);
     apply_agent_status(crate::tauri_bridge::agent_api_status(), set_status, set_error);
     apply_file_roots(crate::tauri_bridge::agent_file_roots(), set_roots, set_error);
 
@@ -112,7 +125,7 @@ fn AgentApiSettings() -> impl IntoView {
             <label class="checkbox-label">
                 <input
                     type="checkbox"
-                    checked=enabled
+                    prop:checked=enabled
                     on:change=move |ev| apply_agent_status(
                         crate::tauri_bridge::agent_api_set_enabled(leptos::event_target_checked(&ev)),
                         set_status,

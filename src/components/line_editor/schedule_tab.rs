@@ -5,6 +5,7 @@ use leptos::{
     component, event_target_checked, view, IntoView, ReadSignal, RwSignal, Show, Signal, SignalGet,
 };
 use railgraph_core::ops::ScheduleOp;
+use railgraph_core::ui_actions::LineEditorTab;
 
 #[component]
 pub fn ScheduleTab(
@@ -14,7 +15,7 @@ pub fn ScheduleTab(
     active_tab: RwSignal<String>,
 ) -> impl IntoView {
     view! {
-        <TabPanel when=Signal::derive(move || active_tab.get() == "schedule")>
+        <TabPanel when=Signal::derive(move || active_tab.get() == LineEditorTab::Schedule.id())>
             <div class="line-editor-content">
                 <div class="form-group">
                     <label>

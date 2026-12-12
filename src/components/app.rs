@@ -79,7 +79,7 @@ fn open_created_view_tabs(
 
 /// Restore the active tab from saved state
 fn restore_active_tab(tab_id: &str, views: &[GraphView], set_active_tab: WriteSignal<AppTab>) {
-    if tab_id == "infrastructure" {
+    if tab_id == INFRASTRUCTURE_TAB_ID {
         set_active_tab.set(AppTab::Infrastructure);
         return;
     }
@@ -585,7 +585,7 @@ pub fn App(
     // Load the project from the backend and keep the project signals in sync
     let initial_tab_mount = initial_tab.clone();
     let on_full_load = move |project: &Project, kind: FullLoad| {
-        let project_views = state_sync::logic::views_or_default(project);
+        let project_views = &project.views;
         set_current_project.set(project.clone());
 
         let viewports: HashMap<Uuid, ViewportState> = project_views
@@ -609,14 +609,14 @@ pub fn App(
             } else if let Some(ref tab_id) = initial_tab_mount {
                 vec![tab_id.clone()]
             } else {
-                vec!["infrastructure".to_string()]
+                vec![INFRASTRUCTURE_TAB_ID.to_string()]
             }
         } else {
             let saved_layout = project.window_layouts.first();
             if let Some(layout) = saved_layout {
                 layout.tab_ids.clone()
             } else {
-                let mut tabs: Vec<String> = vec!["infrastructure".to_string()];
+                let mut tabs: Vec<String> = vec![INFRASTRUCTURE_TAB_ID.to_string()];
                 tabs.extend(project_views.iter().map(|v| v.id.to_string()));
                 tabs
             }
@@ -629,14 +629,14 @@ pub fn App(
                 .find(|l| l.window_id.to_string() == my_wid)
                 .and_then(|l| l.active_tab_id.clone());
             if let Some(ref tab_id) = saved_active.or(initial_tab_mount.clone()) {
-                restore_active_tab(tab_id, &project_views, set_active_tab);
+                restore_active_tab(tab_id, project_views, set_active_tab);
             }
         } else {
             let saved_active = project.window_layouts.first()
                 .and_then(|l| l.active_tab_id.clone())
                 .or(project.active_tab_id.clone());
             if let Some(tab_id) = saved_active {
-                restore_active_tab(&tab_id, &project_views, set_active_tab);
+                restore_active_tab(&tab_id, project_views, set_active_tab);
             } else if let Some(first_view) = project_views.first() {
                 set_active_tab.set(AppTab::GraphView(first_view.id));
             }
@@ -690,7 +690,7 @@ pub fn App(
             return;
         }
         let active = match current_tab {
-            AppTab::Infrastructure => Some("infrastructure".to_string()),
+            AppTab::Infrastructure => Some(INFRASTRUCTURE_TAB_ID.to_string()),
             AppTab::GraphView(uuid) => Some(uuid.to_string()),
         };
         sync::broadcast_layout_update(
@@ -996,7 +996,7 @@ pub fn App(
                         let current_views = views.get();
                         tabs.iter().map(|tab_id| {
                             let tab_id = tab_id.clone();
-                            if tab_id == "infrastructure" {
+                            if tab_id == INFRASTRUCTURE_TAB_ID {
                                 view! {
                                     <div class="tab-button-container tab-pinned">
                                         <button
@@ -1186,7 +1186,7 @@ pub fn App(
                             .filter(|v| !tabs.contains(&v.id.to_string()))
                             .map(|v| (v.id, v.name.clone()))
                             .collect();
-                        let has_infra = tabs.contains(&"infrastructure".to_string());
+                        let has_infra = tabs.iter().any(|tab| tab == INFRASTRUCTURE_TAB_ID);
                         if available.is_empty() && has_infra {
                             return view! { <span /> }.into_view();
                         }
@@ -1210,7 +1210,7 @@ pub fn App(
                                 {if has_infra {
                                     None
                                 } else {
-                                    Some(view! { <option value="infrastructure">"Infrastructure"</option> })
+                                    Some(view! { <option value=INFRASTRUCTURE_TAB_ID>"Infrastructure"</option> })
                                 }}
                                 {available.into_iter().map(|(id, name)| {
                                     let val = id.to_string();
