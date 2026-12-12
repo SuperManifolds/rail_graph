@@ -65,16 +65,13 @@ impl StationForm {
         form
     }
 
-    fn platform_names(platforms: &[Platform]) -> Vec<String> {
-        platforms.iter().map(|platform| platform.name.clone()).collect()
-    }
-
     /// One op per field that differs from the backend's station (every field
-    /// when the station is gone, so the backend reports why).
+    /// when the station is gone, so the backend reports why). Platforms go
+    /// with their lengths and arrival sides, so the ones kept keep them.
     fn changed_fields(self, node: ObjectId, backend: Option<&StationNode>) -> Vec<Op> {
         let name = self.name.get_untracked();
         let passing_loop = self.passing_loop.get_untracked();
-        let platforms = Self::platform_names(&self.platforms.get_untracked());
+        let platforms: Vec<Platform> = self.platforms.get_untracked();
         let mut fields = Vec::new();
         if backend.is_none_or(|station| station.name != name) {
             fields.push(StationField::Name(name));
@@ -82,8 +79,8 @@ impl StationForm {
         if backend.is_none_or(|station| station.passing_loop != passing_loop) {
             fields.push(StationField::PassingLoop(passing_loop));
         }
-        if backend.is_none_or(|station| Self::platform_names(&station.platforms) != platforms) {
-            fields.push(StationField::Platforms(platforms));
+        if backend.is_none_or(|station| station.platforms != platforms) {
+            fields.push(StationField::PlatformDetails(platforms));
         }
         fields
             .into_iter()

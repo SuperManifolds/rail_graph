@@ -1,30 +1,45 @@
 //! Derived-state hooks that run inside a commit, after its ops, so their
 //! changes share the commit's rev and undo entry.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use super::folder::init_sort_indices;
 use super::layout::{auto_layout, LayoutScope};
 use super::FieldSet;
-use crate::models::{GraphView, Line, LineSortMode, Project, RailwayGraph, Routes, Stations};
+use crate::models::{
+    main_line_ends, GraphView, Line, LineSortMode, Node, Project, RailwayGraph, Routes, Stations,
+    MAIN_LINE_VIEW_NAME,
+};
 
 /// The hooks by the names `docs/agent-api/actions.md` uses (`hook:<name>`).
 pub const HOOKS: &[&str] = &["topology_relayout", "view_regeneration", "sort_index_init"];
 
-/// Name of the generated view that follows the longest path in the graph.
-const MAIN_LINE_VIEW_NAME: &str = "Main Line";
-
-/// Node and edge counts of a graph. The graph hooks run when they change.
+/// A fingerprint of which nodes and edges a graph has: each node's index,
+/// kind and name, and each edge's index and endpoints. Deleting a station
+/// and adding another in its slot changes it, as does replacing a track
+/// with one between other nodes. The graph hooks run when it changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Topology {
-    nodes: usize,
-    edges: usize,
-}
+struct Topology(u64);
 
 impl Topology {
     fn of(graph: &RailwayGraph) -> Self {
-        Self {
-            nodes: graph.graph.node_count(),
-            edges: graph.graph.edge_count(),
+        let mut hasher = DefaultHasher::new();
+        for node in graph.graph.node_indices() {
+            node.index().hash(&mut hasher);
+            match &graph.graph[node] {
+                Node::Station(station) => (0_u8, &station.name).hash(&mut hasher),
+                Node::Junction(junction) => (1_u8, &junction.name).hash(&mut hasher),
+            }
         }
+        for edge in graph.graph.edge_indices() {
+            edge.index().hash(&mut hasher);
+            graph
+                .graph
+                .edge_endpoints(edge)
+                .map(|(source, target)| (source.index(), target.index()))
+                .hash(&mut hasher);
+        }
+        Self(hasher.finish())
     }
 }
 
@@ -59,12 +74,14 @@ impl HookBaseline {
 
 /// Run the hooks after a commit changed the project from `before`.
 ///
-/// When the node or edge count changed:
+/// When the graph's nodes or edges changed (see [`Topology`]):
 /// - with automatic layout on, and unless the ops laid the graph out, the
 ///   graph is laid out again when a node has no position
-/// - views follow the new graph: the "Main Line" view takes the longest path,
-///   line views their line's route, and station-range views the path
-///   between their stations
+/// - views follow the new graph: the "Main Line" view keeps its stations
+///   while a path between them is still as long as the main line
+///   [`main_line_ends`] picks and takes that pick otherwise, line views
+///   follow their line's route, and station-range views the path between
+///   their stations
 ///
 /// When the line sort mode became manual, every line and folder without a
 /// sort index gets its place in the tree.
@@ -113,14 +130,28 @@ fn regenerate_views(views: &mut [GraphView], lines: &[Line], graph: &RailwayGrap
         .iter_mut()
         .find(|view| view.name == MAIN_LINE_VIEW_NAME)
     {
-        let regenerated = GraphView::default_main_line(graph);
-        main_line.station_range = regenerated.station_range;
-        main_line.edge_path = regenerated.edge_path;
+        refresh_main_line(main_line, graph);
     }
     for view in views.iter_mut() {
         update_view(view, lines, graph);
     }
     views != before.as_slice()
+}
+
+/// Keep the main line view's stations while the path between them is at
+/// least as long as the main line the graph has now; take that main line
+/// otherwise.
+fn refresh_main_line(view: &mut GraphView, graph: &RailwayGraph) {
+    let pick = main_line_ends(graph);
+    let stored_nodes = view.calculate_path(graph).map(|path| path.len());
+    let keep = stored_nodes
+        .zip(pick)
+        .is_some_and(|(stored, (_, _, nodes))| stored >= nodes);
+    if keep {
+        return;
+    }
+    view.station_range = pick.map(|(from, to, _)| (from, to));
+    view.edge_path = None;
 }
 
 /// Line views follow their line; station-range views other than the main
@@ -148,14 +179,77 @@ fn update_view(view: &mut GraphView, lines: &[Line], graph: &RailwayGraph) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
     use crate::models::{Track, TrackDirection, Tracks};
     use crate::ops::line::tests::fixture;
+    use crate::ops::{
+        apply, new_project, ApplyCtx, FileSource, IdGenerations, ImportOp, InfraOp,
+        NimbyImportOptions, Op, OpError,
+    };
+
+    /// The owner's NSB network as NIMBY Rails exports it.
+    const NSB_EXPORT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../timetable.json");
+    /// The most the hooks may take after one commit, in a debug build.
+    const HOOK_BUDGET: Duration = Duration::from_secs(1);
+    /// Stations on the ladder test network; a loop joins each neighbouring pair.
+    const LADDER_STATIONS: usize = 31;
 
     fn single() -> Vec<Track> {
         vec![Track {
             direction: TrackDirection::Bidirectional,
         }]
+    }
+
+    /// Files read from disk.
+    struct DiskFiles;
+
+    impl FileSource for DiskFiles {
+        fn read(&self, path: &str) -> Result<Vec<u8>, OpError> {
+            std::fs::read(path).map_err(|e| OpError::NotFound(format!("{path}: {e}")))
+        }
+    }
+
+    /// Apply `ops` the way a backend commit does, then run the hooks.
+    fn commit(project: &mut Project, ops: &[Op]) -> FieldSet {
+        let generations = IdGenerations::default();
+        let ctx = ApplyCtx {
+            generations: &generations,
+            files: Some(&DiskFiles),
+        };
+        let before = HookBaseline::of(project);
+        let mut laid_out = false;
+        for op in ops {
+            laid_out |= apply(project, op, &ctx).expect("op applies").laid_out;
+        }
+        let before = if laid_out {
+            before.keeping_layout()
+        } else {
+            before
+        };
+        run_commit_hooks(project, before)
+    }
+
+    fn timed_hooks(project: &mut Project, before: HookBaseline) -> (FieldSet, Duration) {
+        let started = Instant::now();
+        let changed = run_commit_hooks(project, before);
+        (changed, started.elapsed())
+    }
+
+    /// Stations S0 to S30 in a row, each neighbouring pair joined by a direct
+    /// track and by a passing loop node: 2^30 simple paths end to end.
+    fn add_ladder(graph: &mut RailwayGraph) -> Vec<petgraph::stable_graph::NodeIndex> {
+        let stations: Vec<_> = (0..LADDER_STATIONS)
+            .map(|i| graph.add_or_get_station(format!("S{i}")))
+            .collect();
+        for (i, pair) in stations.windows(2).enumerate() {
+            let passing_loop = graph.add_or_get_station(format!("Loop {i}"));
+            graph.add_track(pair[0], pair[1], single(), None);
+            graph.add_track(pair[0], passing_loop, single(), None);
+            graph.add_track(passing_loop, pair[1], single(), None);
+        }
+        stations
     }
 
     #[test]
@@ -268,5 +362,153 @@ mod tests {
             .graph
             .node_weights()
             .all(|node| node.position().is_none()));
+    }
+
+    #[test]
+    fn the_main_line_of_a_ladder_of_loops_is_picked_in_well_under_a_second() {
+        let mut project = new_project("Ladder");
+        let before = HookBaseline::of(&project);
+        let stations = add_ladder(&mut project.graph);
+        let (changed, elapsed) = timed_hooks(&mut project, before);
+        assert!(elapsed < HOOK_BUDGET, "hooks took {elapsed:?}");
+        assert!(changed.contains(FieldSet::VIEWS));
+        let ends = (stations[0], stations[LADDER_STATIONS - 1]);
+        assert_eq!(project.views[0].name, MAIN_LINE_VIEW_NAME);
+        assert_eq!(project.views[0].station_range, Some(ends));
+    }
+
+    #[test]
+    fn the_main_line_of_the_nsb_import_is_picked_in_well_under_a_second() {
+        let mut project = new_project("NSB");
+        let generations = IdGenerations::default();
+        let ctx = ApplyCtx {
+            generations: &generations,
+            files: Some(&DiskFiles),
+        };
+        let before = HookBaseline::of(&project);
+        let op = Op::Import(ImportOp::ImportNimby {
+            path: NSB_EXPORT.to_string(),
+            options: NimbyImportOptions::default(),
+            sidecar_path: None,
+        });
+        let outcome = apply(&mut project, &op, &ctx).expect("NSB imports");
+        let before = if outcome.laid_out {
+            before.keeping_layout()
+        } else {
+            before
+        };
+        let (changed, elapsed) = timed_hooks(&mut project, before);
+        eprintln!("NSB commit hooks: {elapsed:?}");
+        assert!(elapsed < HOOK_BUDGET, "hooks took {elapsed:?}");
+        assert!(changed.contains(FieldSet::VIEWS));
+        let main_line = &project.views[0];
+        assert!(main_line.station_range.is_some());
+        assert!(main_line
+            .calculate_path(&project.graph)
+            .is_some_and(|p| p.len() > 2));
+    }
+
+    #[test]
+    fn the_main_line_grows_with_the_graph_and_otherwise_keeps_its_stations() {
+        let mut project = new_project("Vossebanen");
+        let before = HookBaseline::of(&project);
+        let bergen = project.graph.add_or_get_station("Bergen".to_string());
+        let arna = project.graph.add_or_get_station("Arna".to_string());
+        project.graph.add_track(bergen, arna, single(), None);
+        run_commit_hooks(&mut project, before);
+        assert_eq!(project.views[0].station_range, Some((bergen, arna)));
+
+        // A longer line takes over the view.
+        let before = HookBaseline::of(&project);
+        let voss = project.graph.add_or_get_station("Voss".to_string());
+        project.graph.add_track(arna, voss, single(), None);
+        run_commit_hooks(&mut project, before);
+        assert_eq!(project.views[0].station_range, Some((bergen, voss)));
+
+        // A branch as long as the line leaves the view where it is.
+        let before = HookBaseline::of(&project);
+        let dale = project.graph.add_or_get_station("Dale".to_string());
+        project.graph.add_track(arna, dale, single(), None);
+        run_commit_hooks(&mut project, before);
+        assert_eq!(project.views[0].station_range, Some((bergen, voss)));
+    }
+
+    #[test]
+    fn a_batch_that_swaps_a_station_still_runs_the_hooks() {
+        let mut project = new_project("Vestlandet");
+        let bergen = project.graph.add_or_get_station("Bergen".to_string());
+        project.graph.add_or_get_station("Arna".to_string());
+        project.graph.set_station_position(bergen, (100.0, 500.0));
+        let arna = project.graph.get_station_index("Arna").expect("arna");
+        project.graph.set_station_position(arna, (200.0, 500.0));
+        let generations = IdGenerations::default();
+        let ops = [
+            Op::Infra(InfraOp::DeleteStation {
+                node: generations.node_id(arna),
+            }),
+            Op::Infra(InfraOp::AddStation {
+                name: "Voss".to_string(),
+                passing_loop: false,
+                platforms: Vec::new(),
+                position: None,
+                connect_to: None,
+                split_edge: None,
+            }),
+        ];
+        let counts = |p: &Project| (p.graph.graph.node_count(), p.graph.graph.edge_count());
+        let before_counts = counts(&project);
+        let changed = commit(&mut project, &ops);
+        assert_eq!(
+            counts(&project),
+            before_counts,
+            "the batch keeps the counts"
+        );
+        let voss = project.graph.get_station_index("Voss").expect("voss");
+        assert_eq!(voss, arna, "Voss takes Arna's slot");
+        assert!(changed.contains(FieldSet::GRAPH));
+        assert!(project.graph.get_station_position(voss).is_some());
+    }
+
+    #[test]
+    fn a_batch_that_swaps_a_track_still_regenerates_views() {
+        let mut project = fixture();
+        let bergen = project.graph.get_station_index("Bergen").expect("bergen");
+        let voss = project.graph.get_station_index("Voss").expect("voss");
+        let arna = project.graph.get_station_index("Arna").expect("arna");
+        let range = GraphView::from_station_range(
+            "Bergen - Voss".to_string(),
+            bergen,
+            voss,
+            &project.graph,
+        )
+        .expect("range view");
+        project.views.push(range);
+        let generations = IdGenerations::default();
+        let arna_voss = project
+            .graph
+            .graph
+            .find_edge(arna, voss)
+            .expect("Arna - Voss");
+        let ops = [
+            Op::Infra(InfraOp::DeleteTrack {
+                edge: generations.edge_id(arna_voss),
+            }),
+            Op::Infra(InfraOp::AddTrack {
+                a: generations.node_id(bergen),
+                b: generations.node_id(voss),
+                tracks: 1,
+                distance: None,
+            }),
+        ];
+        let changed = commit(&mut project, &ops);
+        let shortcut = project
+            .graph
+            .graph
+            .find_edge(bergen, voss)
+            .expect("shortcut");
+        assert_eq!(shortcut, arna_voss, "the new track takes the old slot");
+        assert!(changed.contains(FieldSet::VIEWS));
+        let view = project.views.last().expect("range view");
+        assert_eq!(view.edge_path, Some(vec![shortcut.index()]));
     }
 }

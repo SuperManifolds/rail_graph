@@ -262,21 +262,46 @@ fn default_return_last_departure() -> NaiveDateTime {
 
 /// An edge split in two through a middle node: `first` runs from the old
 /// source to the middle node, `second` from the middle node to the old target.
-struct EdgeSplit {
-    old_edge: usize,
-    first: usize,
-    second: usize,
-    track_count: usize,
-    platform_count: usize,
-    handedness: TrackHandedness,
+#[derive(Debug, Clone, Copy)]
+pub struct EdgeSplit {
+    pub old_edge: usize,
+    pub first: usize,
+    pub second: usize,
+    /// Where the middle node sits, as a fraction of the old edge's length
+    /// from its source.
+    pub fraction: f64,
+    pub track_count: usize,
+    /// Platforms at the middle node.
+    pub platform_count: usize,
+    pub handedness: TrackHandedness,
+}
+
+/// `duration` split at `fraction` of the way through, to the millisecond:
+/// the part before and the rest. A fraction outside 0 to 1 is clamped, and
+/// one that is no number splits in half.
+fn split_duration(duration: Duration, fraction: f64) -> (Duration, Duration) {
+    const HALF: f64 = 0.5;
+    let fraction = if fraction.is_nan() {
+        HALF
+    } else {
+        fraction.clamp(0.0, 1.0)
+    };
+    let before = duration
+        .to_std()
+        .ok()
+        .map(|whole| whole.mul_f64(fraction) + std::time::Duration::from_micros(500))
+        .and_then(|part| i64::try_from(part.as_millis()).ok())
+        .map_or(duration / 2, Duration::milliseconds);
+    (before, duration - before)
 }
 
 impl EdgeSplit {
     /// Replace each use of the old edge in `route` by the two halves in
     /// travel order. The neighbouring segments tell the order; without them
     /// a route runs the edge source to target, or the other way when
-    /// `against_by_default`. The wait at the old destination stays on the
-    /// half that arrives there.
+    /// `against_by_default`. Each half takes the share of the run time its
+    /// share of the edge gives it. The wait at the old destination stays on
+    /// the half that arrives there.
     fn apply(&self, route: &mut Vec<RouteSegment>, graph: &RailwayGraph, against_by_default: bool) {
         use petgraph::stable_graph::EdgeIndex;
 
@@ -306,12 +331,18 @@ impl EdgeSplit {
                 graph.get_default_platform_for_arrival(edge, at_target, self.platform_count, self.handedness)
             };
             let track_index = segment.track_index.min(self.track_count.saturating_sub(1));
+            let arrive_share = if against {
+                1.0 - self.fraction
+            } else {
+                self.fraction
+            };
+            let durations = segment.duration.map(|d| split_duration(d, arrive_share));
             new_route.push(RouteSegment {
                 edge_index: arrive,
                 track_index,
                 origin_platform: segment.origin_platform,
                 destination_platform: middle_platform(arrive),
-                duration: segment.duration.map(|d| d / 2),
+                duration: durations.map(|(arrive, _)| arrive),
                 wait_time: Duration::zero(),
                 external_stop_idx: None,
             });
@@ -320,7 +351,7 @@ impl EdgeSplit {
                 track_index,
                 origin_platform: middle_platform(depart),
                 destination_platform: segment.destination_platform,
-                duration: segment.duration.map(|d| d / 2),
+                duration: durations.map(|(_, depart)| depart),
                 wait_time: segment.wait_time,
                 external_stop_idx: segment.external_stop_idx,
             });
@@ -735,17 +766,9 @@ impl Line {
         self.return_route.iter().any(|segment| edge_indices.contains(&segment.edge_index))
     }
 
-    /// Replace an edge that was split by a junction with two new edges
-    /// This is used when inserting a junction in the middle of an existing edge
-    pub fn replace_split_edge(&mut self, old_edge: usize, new_edge1: usize, new_edge2: usize, track_count: usize, graph: &RailwayGraph, middle_node_platform_count: usize, handedness: TrackHandedness) {
-        let split = EdgeSplit {
-            old_edge,
-            first: new_edge1,
-            second: new_edge2,
-            track_count,
-            platform_count: middle_node_platform_count,
-            handedness,
-        };
+    /// Replace an edge that was split by a node with the two new edges
+    /// This is used when inserting a node part way along an existing edge
+    pub fn replace_split_edge(&mut self, split: &EdgeSplit, graph: &RailwayGraph) {
         split.apply(&mut self.forward_route, graph, false);
         split.apply(&mut self.return_route, graph, true);
     }
@@ -1692,9 +1715,9 @@ mod tests {
         assert_ne!(seg1, seg3);
     }
 
-    #[test]
-    fn test_replace_split_edge() {
-        let mut line = Line {
+    /// A line over edges 5, 10 and 15 and back, five minutes each.
+    fn split_test_line() -> Line {
+        Line {
             id: uuid::Uuid::new_v4(),
             name: "Test".to_string(),
             frequency: Duration::hours(1),
@@ -1737,15 +1760,29 @@ mod tests {
             fleet_in_save: None,
             external_template: Vec::new(),
             external_baseline: None,
-        };
+        }
+    }
+
+    #[test]
+    fn test_replace_split_edge() {
+        let mut line = split_test_line();
 
         // Create a minimal test graph for platform assignment
         let graph = RailwayGraph::new();
         let platform_count = 2; // Passing loop with 2 platforms
         let handedness = TrackHandedness::RightHand;
 
-        // Split edge 10 into edges 20 and 21
-        line.replace_split_edge(10, 20, 21, 1, &graph, platform_count, handedness);
+        // Split edge 10 into edges 20 and 21 at its midpoint
+        let split = EdgeSplit {
+            old_edge: 10,
+            first: 20,
+            second: 21,
+            fraction: 0.5,
+            track_count: 1,
+            platform_count,
+            handedness,
+        };
+        line.replace_split_edge(&split, &graph);
 
         // Forward route should have: 5, 20, 21, 15
         assert_eq!(line.forward_route.len(), 4);
@@ -1764,6 +1801,51 @@ mod tests {
         // Check duration is split in half
         assert_eq!(line.forward_route[1].duration, Some(Duration::minutes(5) / 2));
         assert_eq!(line.forward_route[2].duration, Some(Duration::minutes(5) / 2));
+    }
+
+    #[test]
+    fn an_edge_split_off_centre_shares_the_run_time_by_distance() {
+        let mut line = split_test_line();
+        let split = EdgeSplit {
+            old_edge: 10,
+            first: 20,
+            second: 21,
+            fraction: 0.3,
+            track_count: 1,
+            platform_count: 2,
+            handedness: TrackHandedness::RightHand,
+        };
+        line.replace_split_edge(&split, &RailwayGraph::new());
+
+        let durations = |route: &[RouteSegment]| -> Vec<(usize, Option<Duration>)> {
+            route.iter().map(|s| (s.edge_index, s.duration)).collect()
+        };
+        // 30 % of five minutes from the source, the rest to the target, both ways.
+        assert_eq!(
+            durations(&line.forward_route[1..3]),
+            vec![
+                (20, Some(Duration::seconds(90))),
+                (21, Some(Duration::seconds(210)))
+            ]
+        );
+        assert_eq!(
+            durations(&line.return_route[1..3]),
+            vec![
+                (21, Some(Duration::seconds(210))),
+                (20, Some(Duration::seconds(90)))
+            ]
+        );
+        assert_eq!(
+            split_duration(Duration::seconds(61), 0.5),
+            (
+                Duration::milliseconds(30_500),
+                Duration::milliseconds(30_500)
+            )
+        );
+        assert_eq!(
+            split_duration(Duration::seconds(60), f64::NAN),
+            (Duration::seconds(30), Duration::seconds(30))
+        );
     }
 
     #[test]

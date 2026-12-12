@@ -10,8 +10,8 @@ use petgraph::stable_graph::NodeIndex;
 use railgraph_core::import::nimby_sidecar::{find_chain, parse_sidecar, Sidecar};
 use railgraph_core::models::{Project, RailwayGraph, Stations};
 use railgraph_core::ops::{
-    apply, run_commit_hooks, ApplyCtx, FileSource, HookBaseline, IdGenerations, ImportOp,
-    NimbyImportOptions, Op, OpError,
+    apply, new_project, run_commit_hooks, ApplyCtx, FileSource, HookBaseline, IdGenerations,
+    ImportOp, NimbyImportOptions, Op, OpError,
 };
 
 /// Reads any local file: the example runs as the owner.
@@ -174,7 +174,7 @@ fn main() -> Result<(), String> {
                 .and_then(|t| parse_sidecar(&t))
         })
         .transpose()?;
-    let mut project = Project::empty();
+    let mut project = new_project("NIMBY import");
     let generations = IdGenerations::default();
     let ctx = ApplyCtx {
         generations: &generations,

@@ -3,6 +3,7 @@
 use super::{overlap_secs, ConflictContext, ConflictResults};
 use crate::conflict::types::{Conflict, ConflictType};
 use crate::constants::BASE_MIDNIGHT;
+use crate::models::TrackHandedness;
 use crate::train_journey::TrainJourney;
 use chrono::NaiveDateTime;
 
@@ -51,12 +52,63 @@ pub(super) fn extract_passages(journey: &TrainJourney, ctx: &ConflictContext) ->
 
 /// Whether two movements through one junction cross or merge at grade:
 /// they enter the same track from different tracks, or they run opposite
-/// ways on one section and to or from different sections on the other side.
-fn movements_conflict(a: &JunctionPassage, b: &JunctionPassage) -> bool {
+/// ways on one section, to or from different sections on the other side,
+/// on paths that cross.
+fn movements_conflict(a: &JunctionPassage, b: &JunctionPassage, ctx: &ConflictContext) -> bool {
     let converge = a.to == b.to && a.from != b.from;
-    let opposing = (a.from.0 == b.to.0 && a.to.0 != b.from.0)
-        || (a.to.0 == b.from.0 && a.from.0 != b.to.0);
-    converge || opposing
+    let a_leaves_where_b_arrives = a.from.0 == b.to.0 && a.to.0 != b.from.0;
+    let b_leaves_where_a_arrives = a.to.0 == b.from.0 && a.from.0 != b.to.0;
+    converge
+        || (a_leaves_where_b_arrives && opposing_paths_cross(a, b, ctx))
+        || (b_leaves_where_a_arrives && opposing_paths_cross(b, a, ctx))
+}
+
+/// Whether `outward`, entering the junction from a section, and `inward`,
+/// leaving it onto that section from another one, cross. On one track of
+/// the shared section they always do. On two tracks each train keeps to
+/// its side: under right-hand running the outward train starts on the
+/// right, seen from the shared section, so the paths cross when it turns
+/// left of where the inward train comes from, and the other way round
+/// under left-hand running. Without positions for the junction and its
+/// neighbours they are taken to cross.
+fn opposing_paths_cross(
+    outward: &JunctionPassage,
+    inward: &JunctionPassage,
+    ctx: &ConflictContext,
+) -> bool {
+    if outward.from.1 == inward.to.1 {
+        return true;
+    }
+    let Some(branches) = ctx
+        .serializable_ctx
+        .junction_branches
+        .get(&outward.station_idx)
+    else {
+        return true;
+    };
+    let direction = |edge: usize| branches.iter().find(|(e, _)| *e == edge).map(|(_, d)| *d);
+    let (Some(shared), Some(to), Some(from)) = (
+        direction(outward.from.0),
+        direction(outward.to.0),
+        direction(inward.from.0),
+    ) else {
+        return true;
+    };
+    // Facing into the junction from the shared section.
+    let facing = (-shared.0, -shared.1);
+    let (to_angle, from_angle) = (rightward_angle(facing, to), rightward_angle(facing, from));
+    match ctx.serializable_ctx.handedness {
+        TrackHandedness::RightHand => to_angle <= from_angle,
+        TrackHandedness::LeftHand => to_angle >= from_angle,
+    }
+}
+
+/// The angle from `facing` to `towards`, positive to the right and
+/// negative to the left in canvas coordinates (y grows downward).
+fn rightward_angle(facing: (f64, f64), towards: (f64, f64)) -> f64 {
+    let cross = facing.0 * towards.1 - facing.1 * towards.0;
+    let dot = facing.0 * towards.0 + facing.1 * towards.1;
+    cross.atan2(dot)
 }
 
 /// Junction conflicts between two journeys: conflicting movements through
@@ -80,7 +132,7 @@ pub(super) fn check_junction_conflicts(
             if p2.time_in >= p1.time_out + clearance {
                 break;
             }
-            if p1.station_idx != p2.station_idx || !movements_conflict(p1, p2) {
+            if p1.station_idx != p2.station_idx || !movements_conflict(p1, p2, ctx) {
                 continue;
             }
             let time = p1.time_in.max(p2.time_in);

@@ -366,7 +366,7 @@ mod tests {
         let mut manager = UndoManager::default();
         let start = Instant::now();
 
-        // Delete station: the window writes graph, then lines, in two calls.
+        // Two writes under one coalesce key, 40 ms apart: graph, then lines.
         edit(&mut project, &mut manager, FieldSet::GRAPH, &window(), Some(LEGACY_KEY), start, |p| {
             p.graph.delete_station(station);
         });

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use petgraph::stable_graph::{NodeIndex, EdgeIndex};
+use petgraph::visit::NodeIndexable;
 use uuid::Uuid;
 use std::collections::HashSet;
 use super::RailwayGraph;
@@ -7,6 +8,9 @@ use super::railway_graph::stations::Stations;
 use super::railway_graph::routes::Routes;
 use crate::train_journey::TrainJourney;
 use crate::conflict::Conflict;
+
+/// Name of the generated view that follows the longest path in the graph.
+pub const MAIN_LINE_VIEW_NAME: &str = "Main Line";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct GraphView {
@@ -82,71 +86,105 @@ impl Default for ViewportState {
     }
 }
 
-/// Find the longest simple path in the graph (the "main line")
-/// Uses DFS to find the longest path starting from each node
-fn find_longest_path(graph: &RailwayGraph) -> Vec<NodeIndex> {
-    use std::collections::HashSet;
-
-    let mut longest_path = Vec::new();
-
-    // Try starting from each node
-    for start_node in graph.graph.node_indices() {
-        let mut visited = HashSet::new();
-        let mut current_path = Vec::new();
-        dfs_longest_path(graph, start_node, &mut visited, &mut current_path, &mut longest_path);
-    }
-
-    longest_path
+/// One breadth-first search over the graph, ignoring track direction, that
+/// reuses its buffers between searches.
+struct Sweep {
+    /// Hops from the search's start, by node index; `None` when unreached.
+    hops: Vec<Option<usize>>,
+    /// The node each reached node was first reached from.
+    parent: Vec<Option<NodeIndex>>,
+    /// Nodes the last search reached, in the order it reached them.
+    reached: Vec<NodeIndex>,
 }
 
-/// DFS helper to find longest path
-fn dfs_longest_path(
-    graph: &RailwayGraph,
-    current: NodeIndex,
-    visited: &mut HashSet<NodeIndex>,
-    current_path: &mut Vec<NodeIndex>,
-    longest_path: &mut Vec<NodeIndex>,
-) {
-    visited.insert(current);
-    current_path.push(current);
-
-    // Update longest path if current is longer
-    if current_path.len() > longest_path.len() {
-        *longest_path = current_path.clone();
-    }
-
-    // Try each unvisited neighbor
-    for neighbor in graph.graph.neighbors_undirected(current) {
-        if !visited.contains(&neighbor) {
-            dfs_longest_path(graph, neighbor, visited, current_path, longest_path);
+impl Sweep {
+    fn new(graph: &RailwayGraph) -> Self {
+        let bound = graph.graph.node_bound();
+        Self {
+            hops: vec![None; bound],
+            parent: vec![None; bound],
+            reached: Vec::new(),
         }
     }
 
-    // Backtrack
-    current_path.pop();
-    visited.remove(&current);
+    /// Search from `start` and return the farthest node from it, the lowest
+    /// index among equally far ones.
+    fn farthest_from(&mut self, graph: &RailwayGraph, start: NodeIndex) -> NodeIndex {
+        for node in self.reached.drain(..) {
+            self.hops[node.index()] = None;
+            self.parent[node.index()] = None;
+        }
+        self.hops[start.index()] = Some(0);
+        self.reached.push(start);
+        let mut next = 0;
+        while let Some(&node) = self.reached.get(next) {
+            next += 1;
+            let hops = self.hops[node.index()].unwrap_or(0) + 1;
+            for neighbor in graph.graph.neighbors_undirected(node) {
+                if self.hops[neighbor.index()].is_none() {
+                    self.hops[neighbor.index()] = Some(hops);
+                    self.parent[neighbor.index()] = Some(node);
+                    self.reached.push(neighbor);
+                }
+            }
+        }
+        let far = |node: &NodeIndex| (self.hops[node.index()], std::cmp::Reverse(node.index()));
+        self.reached
+            .iter()
+            .copied()
+            .max_by_key(far)
+            .unwrap_or(start)
+    }
+
+    /// Hops from the last search's start to `node`.
+    fn hops_to(&self, node: NodeIndex) -> usize {
+        self.hops[node.index()].unwrap_or(0)
+    }
+}
+
+/// The two ends of the main line and the number of nodes on it: the
+/// longest shortest path of the graph by hops, found with a double sweep
+/// in each connected part (search from any node to the farthest node, then
+/// from that one to the node farthest from it). On a network without loops
+/// this is the longest path. The ends are in index order. `None` when no
+/// two nodes are connected.
+#[must_use]
+pub fn main_line_ends(graph: &RailwayGraph) -> Option<(NodeIndex, NodeIndex, usize)> {
+    let mut sweep = Sweep::new(graph);
+    let mut seen = vec![false; graph.graph.node_bound()];
+    let mut best: Option<(NodeIndex, NodeIndex, usize)> = None;
+    for start in graph.graph.node_indices() {
+        if seen[start.index()] {
+            continue;
+        }
+        let first_end = sweep.farthest_from(graph, start);
+        for node in &sweep.reached {
+            seen[node.index()] = true;
+        }
+        let second_end = sweep.farthest_from(graph, first_end);
+        let hops = sweep.hops_to(second_end);
+        if hops > 0 && best.is_none_or(|(_, _, nodes)| hops + 1 > nodes) {
+            let (from, to) = if first_end < second_end {
+                (first_end, second_end)
+            } else {
+                (second_end, first_end)
+            };
+            best = Some((from, to, hops + 1));
+        }
+    }
+    best
 }
 
 impl GraphView {
-    /// Create a default view showing the longest path in the graph (the "main line")
+    /// Create a default view showing the main line (see [`main_line_ends`]).
     /// Returns a view even if the graph is empty (`station_range` will be None until data is imported)
     #[must_use]
     pub fn default_main_line(graph: &RailwayGraph) -> Self {
-        let path = find_longest_path(graph);
-
-        let station_range = if let (Some(&from), Some(&to)) = (path.first(), path.last()) {
-            if path.len() >= 2 {
-                Some((from, to))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let station_range = main_line_ends(graph).map(|(from, to, _)| (from, to));
 
         Self {
             id: Uuid::new_v4(),
-            name: "Main Line".to_string(),
+            name: MAIN_LINE_VIEW_NAME.to_string(),
             viewport_state: ViewportState::default(),
             station_range,
             edge_path: None,
@@ -547,6 +585,42 @@ mod tests {
         assert!(from == s1 || from == s2);
         assert!(to == s1 || to == s2);
         assert_ne!(from, to);
+    }
+
+    #[test]
+    fn the_main_line_of_a_branching_network_is_its_longest_path() {
+        let mut graph = RailwayGraph::new();
+        let single = || {
+            vec![Track {
+                direction: TrackDirection::Bidirectional,
+            }]
+        };
+        // Dale - Arna - Bergen with a longer branch Arna - Voss - Myrdal - Finse
+        // and a separate Flåm - Vatnahalsen pair.
+        let dale = graph.add_or_get_station("Dale".to_string());
+        let arna = graph.add_or_get_station("Arna".to_string());
+        let bergen = graph.add_or_get_station("Bergen".to_string());
+        let voss = graph.add_or_get_station("Voss".to_string());
+        let myrdal = graph.add_or_get_station("Myrdal".to_string());
+        let finse = graph.add_or_get_station("Finse".to_string());
+        let flam = graph.add_or_get_station("Flåm".to_string());
+        let vatnahalsen = graph.add_or_get_station("Vatnahalsen".to_string());
+        graph.add_track(arna, dale, single(), None);
+        graph.add_track(bergen, arna, single(), None);
+        graph.add_track(arna, voss, single(), None);
+        graph.add_track(voss, myrdal, single(), None);
+        graph.add_track(myrdal, finse, single(), None);
+        graph.add_track(flam, vatnahalsen, single(), None);
+
+        // Bergen - Finse and Dale - Finse are both five stations; the lower
+        // index end comes first, as the longest-path search gave it.
+        let (from, to, nodes) = main_line_ends(&graph).expect("a main line");
+        assert_eq!((from, to, nodes), (dale, finse, 5));
+        assert_eq!(
+            GraphView::default_main_line(&graph).station_range,
+            Some((dale, finse))
+        );
+        assert!(main_line_ends(&RailwayGraph::new()).is_none());
     }
 
     #[test]

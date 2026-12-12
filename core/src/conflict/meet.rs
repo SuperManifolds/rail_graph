@@ -5,7 +5,8 @@ use super::ConflictContext;
 /// Why two trains cannot meet at a station.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MeetProblem {
-    /// The station is no passing loop and has fewer than two platforms.
+    /// The node is no passing loop, no station with two or more platforms
+    /// and no junction next to an edge with two or more tracks.
     NoPassingPlace,
     /// Both trains stand at this platform.
     SharedPlatform(usize),
@@ -24,14 +25,19 @@ impl MeetProblem {
 }
 
 /// Why trains of `line1` at `platform1` and `line2` at `platform2` cannot
-/// meet at the station with display index `station_idx`, or `None` when
-/// they can.
+/// meet at the node with display index `station_idx`, or `None` when they
+/// can. A junction next to an edge with two or more tracks is a passing
+/// place without platforms.
 pub(super) fn problem(
     ctx: &ConflictContext,
     station_idx: usize,
     (line1, platform1): (uuid::Uuid, usize),
     (line2, platform2): (uuid::Uuid, usize),
 ) -> Option<MeetProblem> {
+    let passing_junctions = &ctx.serializable_ctx.passing_junctions;
+    if !passing_junctions.is_empty() && passing_junctions.contains(&station_idx) {
+        return None;
+    }
     let Some(station) = ctx
         .serializable_ctx
         .stations

@@ -14,6 +14,7 @@ pub enum LabelPosition {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Platform {
     pub name: String,
     /// Usable stopping length in metres.

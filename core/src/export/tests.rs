@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use super::nimby::{export, fingerprints, NimbyExport, NimbyLineExport};
 use crate::import::nimby::{parse_nimby_json, NimbyImportData};
-use crate::models::{Line, Project, ScheduleMode};
+use crate::models::{Line, Node, Project, RailwayGraph, ScheduleMode, Stations};
 use crate::ops::{
     self, ApplyCtx, FileSource, IdGenerations, ImportOp, LineOp, NimbyImportOptions, ObjectId, Op,
     OpError, RouteDirection, ScheduleOp,
@@ -444,4 +444,95 @@ fn a_sidecar_applied_after_the_import_changes_no_export() {
         "the sidecar splits sections R40 runs over"
     );
     assert!(changed_lines(&export(&project, None, None)).is_empty());
+}
+
+/// What an import built: node count, each edge's endpoints and each node's
+/// position, in index order.
+type GraphShape = (usize, Vec<(usize, usize)>, Vec<Option<(f64, f64)>>);
+
+fn shape(project: &Project) -> GraphShape {
+    let graph = &project.graph.graph;
+    let edges = graph
+        .edge_indices()
+        .filter_map(|edge| graph.edge_endpoints(edge))
+        .map(|(source, target)| (source.index(), target.index()))
+        .collect();
+    let positions = graph
+        .node_indices()
+        .map(|node| project.graph.get_station_position(node))
+        .collect();
+    (graph.node_count(), edges, positions)
+}
+
+#[test]
+fn the_nsb_import_builds_the_same_graph_every_run() {
+    let first = shape(nsb());
+    for _ in 0..2 {
+        let again = shape(&imported(nsb_text()));
+        assert_eq!(again.0, first.0, "node count");
+        assert_eq!(again.1, first.1, "edge endpoints");
+        assert_eq!(again.2, first.2, "positions");
+    }
+}
+
+/// The graph's nodes and edges equal, index by index.
+fn assert_same_graph(a: &RailwayGraph, b: &RailwayGraph) {
+    let nodes = |graph: &RailwayGraph| graph.graph.node_indices().collect::<Vec<_>>();
+    assert_eq!(nodes(a), nodes(b));
+    for node in a.graph.node_indices() {
+        match (&a.graph[node], &b.graph[node]) {
+            (Node::Station(x), Node::Station(y)) => assert_eq!(x, y),
+            (Node::Junction(x), Node::Junction(y)) => assert_eq!(x, y),
+            (x, y) => panic!("node {node:?} changed kind: {x:?} -> {y:?}"),
+        }
+    }
+    let edges = |graph: &RailwayGraph| {
+        graph
+            .graph
+            .edge_indices()
+            .map(|edge| (graph.graph.edge_endpoints(edge), graph.graph[edge].clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(edges(a), edges(b));
+}
+
+#[test]
+fn a_project_with_nimby_and_sidecar_data_saves_and_loads_unchanged() {
+    let files = MemoryFiles(HashMap::from([
+        ("export.json".to_string(), BERGENSBANEN_EXPORT.to_string()),
+        ("sidecar.json".to_string(), BERGENSBANEN_SIDECAR.to_string()),
+    ]));
+    let mut project = Project::empty();
+    let op = Op::Import(ImportOp::ImportNimby {
+        path: "export.json".to_string(),
+        options: NimbyImportOptions::default(),
+        sidecar_path: Some("sidecar.json".to_string()),
+    });
+    apply(&mut project, &op, Some(&files));
+    let graph = &project.graph.graph;
+    assert!(
+        graph
+            .edge_weights()
+            .any(|segment| !segment.blocks.is_empty()),
+        "blocks"
+    );
+    assert!(
+        graph
+            .node_weights()
+            .filter_map(Node::as_station)
+            .flat_map(|station| &station.platforms)
+            .any(|platform| platform.length_m.is_some()),
+        "platform lengths"
+    );
+    assert!(project.lines.iter().all(|line| line.external_id.is_some()));
+    assert!(project
+        .lines
+        .iter()
+        .any(|line| line.train_length_m.is_some()));
+
+    let bytes = project.serialize_to_bytes().expect("save");
+    let loaded = Project::from_bytes(&bytes).expect("load");
+    assert_eq!(loaded.lines, project.lines);
+    assert_same_graph(&loaded.graph, &project.graph);
+    assert!(changed_lines(&export(&loaded, None, None)).is_empty());
 }

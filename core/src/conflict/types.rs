@@ -1,8 +1,8 @@
 //! Core types for conflict detection.
 
 use crate::models::{
-    BlockDirection, Junctions, Line, Node, RailwayGraph, TrackDirection, TrackSegment,
-    DEFAULT_JUNCTION_CLEARANCE_S, DEFAULT_MINIMUM_HEADWAY_S,
+    BlockDirection, Junctions, Line, Node, RailwayGraph, Stations, TrackDirection, TrackHandedness,
+    TrackSegment, DEFAULT_JUNCTION_CLEARANCE_S, DEFAULT_MINIMUM_HEADWAY_S,
 };
 use crate::train_journey::TrainJourney;
 use chrono::NaiveDateTime;
@@ -284,6 +284,10 @@ fn governs(direction: BlockDirection, forward: bool) -> bool {
     }
 }
 
+/// An edge at a junction and its direction from the junction, as a unit
+/// vector `(x, y)` in canvas coordinates.
+pub type JunctionBranch = (usize, (f64, f64));
+
 /// Serializable context for conflict detection (no references, no complex graph types)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SerializableConflictContext {
@@ -321,6 +325,19 @@ pub struct SerializableConflictContext {
     /// Train length in metres by line, for lines with a known length.
     #[serde(default)]
     pub train_lengths_m: HashMap<uuid::Uuid, f64>,
+    /// Display indices of junctions next to an edge with two or more
+    /// tracks: trains can pass there.
+    #[serde(default)]
+    pub passing_junctions: HashSet<usize>,
+    /// For each junction by display index, the direction of each of its
+    /// edges as a unit vector from the junction towards the node at the
+    /// edge's other end, in canvas coordinates (y grows downward). Only
+    /// junctions and neighbours with positions are listed.
+    #[serde(default)]
+    pub junction_branches: HashMap<usize, Vec<JunctionBranch>>,
+    /// The side trains keep to on double track.
+    #[serde(default)]
+    pub handedness: TrackHandedness,
 }
 
 impl SerializableConflictContext {
@@ -375,6 +392,8 @@ impl SerializableConflictContext {
             .collect();
 
         let stations = station_infos(graph, &station_indices);
+        let passing_junctions = passing_junctions(graph, &station_indices);
+        let junction_branches = junction_branches(graph, &station_indices);
 
         // Convert station_indices to use usize keys
         let station_indices = station_indices.into_iter()
@@ -396,7 +415,17 @@ impl SerializableConflictContext {
             stations,
             edge_blocks,
             train_lengths_m: HashMap::new(),
+            passing_junctions,
+            junction_branches,
+            handedness: TrackHandedness::default(),
         }
+    }
+
+    /// Trains keep to this side on double track.
+    #[must_use]
+    pub fn with_handedness(mut self, handedness: TrackHandedness) -> Self {
+        self.handedness = handedness;
+        self
     }
 
     /// Use these headway and junction clearance times.
@@ -446,6 +475,69 @@ fn station_infos(
                 platform_lengths_m: station.platforms.iter().map(|p| p.length_m).collect(),
             };
             Some((position, info))
+        })
+        .collect()
+}
+
+/// The edges at `node`, whichever way they point, with the node at each
+/// edge's other end.
+fn incident_edges(
+    graph: &RailwayGraph,
+    node: NodeIndex,
+) -> impl Iterator<Item = (usize, NodeIndex)> + '_ {
+    use petgraph::visit::EdgeRef;
+    use petgraph::Direction::{Incoming, Outgoing};
+
+    let outgoing = graph
+        .graph
+        .edges_directed(node, Outgoing)
+        .map(|e| (e.id().index(), e.target()));
+    let incoming = graph
+        .graph
+        .edges_directed(node, Incoming)
+        .map(|e| (e.id().index(), e.source()));
+    outgoing.chain(incoming)
+}
+
+/// Display indices of the junctions next to an edge with two or more tracks.
+fn passing_junctions(
+    graph: &RailwayGraph,
+    station_indices: &HashMap<NodeIndex, usize>,
+) -> HashSet<usize> {
+    station_indices
+        .iter()
+        .filter(|(node, _)| graph.is_junction(**node))
+        .filter(|(node, _)| {
+            incident_edges(graph, **node).any(|(edge, _)| {
+                graph
+                    .graph
+                    .edge_weight(petgraph::stable_graph::EdgeIndex::new(edge))
+                    .is_some_and(|segment| segment.tracks.len() >= 2)
+            })
+        })
+        .map(|(_, &position)| position)
+        .collect()
+}
+
+/// The direction of each edge at each positioned junction, by display index.
+fn junction_branches(
+    graph: &RailwayGraph,
+    station_indices: &HashMap<NodeIndex, usize>,
+) -> HashMap<usize, Vec<JunctionBranch>> {
+    station_indices
+        .iter()
+        .filter(|(node, _)| graph.is_junction(**node))
+        .filter_map(|(&node, &position)| {
+            let at = graph.get_station_position(node)?;
+            let branches = incident_edges(graph, node)
+                .filter_map(|(edge, other)| {
+                    let to = graph.get_station_position(other)?;
+                    let (dx, dy) = (to.0 - at.0, to.1 - at.1);
+                    let length = dx.hypot(dy);
+                    (length > 0.0).then(|| (edge, (dx / length, dy / length)))
+                })
+                .collect();
+            Some((position, branches))
         })
         .collect()
 }

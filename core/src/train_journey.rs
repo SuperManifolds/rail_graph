@@ -1,4 +1,4 @@
-use crate::models::{Line, RailwayGraph, ScheduleMode, Tracks, DaysOfWeek};
+use crate::models::{Line, RailwayGraph, ScheduleMode, TrackDirection, Tracks, DaysOfWeek};
 use crate::constants::BASE_DATE;
 use chrono::{Duration, NaiveDateTime, Timelike, Weekday};
 use std::collections::HashMap;
@@ -412,16 +412,32 @@ impl TrainJourney {
         }
     }
 
+    /// The node a route starts at: the end of its first edge not shared
+    /// with the second. A one-section route starts where its track allows
+    /// travel from, else at `start_hint` when that is one of its ends, else
+    /// at the edge's source.
     fn determine_start_node(
         first_segment: &crate::models::RouteSegment,
         second_segment: Option<&crate::models::RouteSegment>,
         graph: &RailwayGraph,
+        start_hint: Option<petgraph::stable_graph::NodeIndex>,
     ) -> Option<petgraph::stable_graph::NodeIndex> {
         let first_edge_idx = petgraph::graph::EdgeIndex::new(first_segment.edge_index);
         let (from1, to1) = graph.get_track_endpoints(first_edge_idx)?;
 
         let Some(second_seg) = second_segment else {
-            return Some(from1);
+            let direction = graph
+                .graph
+                .edge_weight(first_edge_idx)
+                .and_then(|segment| segment.tracks.get(first_segment.track_index))
+                .map(|track| track.direction);
+            return Some(match direction {
+                Some(TrackDirection::Forward) => from1,
+                Some(TrackDirection::Backward) => to1,
+                _ => start_hint
+                    .filter(|&hint| hint == from1 || hint == to1)
+                    .unwrap_or(from1),
+            });
         };
 
         let second_edge_idx = petgraph::graph::EdgeIndex::new(second_seg.edge_index);
@@ -437,15 +453,56 @@ impl TrainJourney {
         }
     }
 
+    /// The nodes `line`'s forward or return route visits, in order. A
+    /// one-section route starts where the line's other route ends.
+    fn line_route_nodes(
+        line: &Line,
+        forward: bool,
+        graph: &RailwayGraph,
+    ) -> Vec<Option<petgraph::stable_graph::NodeIndex>> {
+        let route = if forward {
+            &line.forward_route
+        } else {
+            &line.return_route
+        };
+        let start_hint = if route.len() == 1 {
+            Self::other_route_end(line, forward, graph)
+        } else {
+            None
+        };
+        Self::build_route_nodes(route, graph, start_hint)
+    }
+
+    /// Where the route opposite to the `forward` one ends: for the return
+    /// route, the forward route's end; for the forward route, the return
+    /// route's end when that route has two or more sections and so fixes
+    /// its own direction.
+    fn other_route_end(
+        line: &Line,
+        forward: bool,
+        graph: &RailwayGraph,
+    ) -> Option<petgraph::stable_graph::NodeIndex> {
+        let nodes = if !forward {
+            Self::line_route_nodes(line, true, graph)
+        } else if line.return_route.len() >= 2 {
+            Self::build_route_nodes(&line.return_route, graph, None)
+        } else {
+            return None;
+        };
+        nodes.last().copied().flatten()
+    }
+
     fn build_route_nodes(
         route: &[crate::models::RouteSegment],
         graph: &RailwayGraph,
+        start_hint: Option<petgraph::stable_graph::NodeIndex>,
     ) -> Vec<Option<petgraph::stable_graph::NodeIndex>> {
         let mut route_nodes: Vec<Option<petgraph::stable_graph::NodeIndex>> = Vec::with_capacity(route.len() + 1);
 
         // Determine the starting node
         if let Some(first_segment) = route.first() {
-            let start_node = Self::determine_start_node(first_segment, route.get(1), graph);
+            let start_node =
+                Self::determine_start_node(first_segment, route.get(1), graph, start_hint);
             route_nodes.push(start_node);
         }
 
@@ -492,7 +549,7 @@ impl TrainJourney {
         };
 
         // Pre-compute route node indices
-        let route_nodes = Self::build_route_nodes(&line.forward_route, graph);
+        let route_nodes = Self::line_route_nodes(line, true, graph);
 
         let mut journey_count = 0;
         let line_id = line.id;
@@ -765,7 +822,7 @@ impl TrainJourney {
         is_forward: bool,
     ) -> Option<TrainJourney> {
         // Use the same route node building logic as auto-generated journeys
-        let route_nodes_opt = Self::build_route_nodes(route, graph);
+        let route_nodes_opt = Self::line_route_nodes(line, is_forward, graph);
 
         // Find positions of from and to stations in the ORIGINAL route_nodes array
         // (before filtering out None values), so indices align with route segments
@@ -875,7 +932,7 @@ impl TrainJourney {
         };
 
         // Pre-compute route node indices
-        let route_nodes = Self::build_route_nodes(&line.return_route, graph);
+        let route_nodes = Self::line_route_nodes(line, false, graph);
 
 
         let mut return_journey_count = 0;
@@ -1104,6 +1161,58 @@ mod tests {
             external_template: Vec::new(),
             external_baseline: None,
         }
+    }
+
+    #[test]
+    fn a_one_section_return_route_runs_back_the_way_the_forward_route_came() {
+        let graph = create_test_graph();
+        let a = graph
+            .get_station_index("Station A")
+            .expect("Station A exists");
+        let b = graph
+            .get_station_index("Station B")
+            .expect("Station B exists");
+        let mut line = create_test_line(&graph);
+        line.forward_route.truncate(1);
+        line.return_route = line.forward_route.clone();
+
+        let ends = |journeys: &HashMap<uuid::Uuid, TrainJourney>, forward: bool| {
+            let journey = journeys
+                .values()
+                .find(|journey| journey.is_forward == forward)
+                .expect("a journey that way");
+            let first = journey.station_times.first().map(|stop| stop.0);
+            let last = journey.station_times.last().map(|stop| stop.0);
+            (first, last)
+        };
+        let journeys = TrainJourney::generate_journeys(&[line.clone()], &graph, None);
+        assert_eq!(ends(&journeys, true), (Some(a), Some(b)));
+        assert_eq!(ends(&journeys, false), (Some(b), Some(a)));
+
+        // The forward route starts where a two-section return route ends.
+        let mut back = create_test_line(&graph);
+        back.forward_route.truncate(1);
+        let c = graph
+            .get_station_index("Station C")
+            .expect("Station C exists");
+        let reversed: Vec<_> = create_test_line(&graph)
+            .forward_route
+            .into_iter()
+            .rev()
+            .collect();
+        back.return_route = reversed;
+        let journeys = TrainJourney::generate_journeys(&[back], &graph, None);
+        assert_eq!(ends(&journeys, false), (Some(c), Some(a)));
+        assert_eq!(ends(&journeys, true), (Some(a), Some(b)));
+
+        // On a one-way track the track decides.
+        let mut one_way = graph.clone();
+        let edge = petgraph::stable_graph::EdgeIndex::new(line.forward_route[0].edge_index);
+        one_way.graph[edge].tracks = vec![Track {
+            direction: TrackDirection::Backward,
+        }];
+        let journeys = TrainJourney::generate_journeys(&[line], &one_way, None);
+        assert_eq!(ends(&journeys, true), (Some(b), Some(a)));
     }
 
     #[test]

@@ -7,8 +7,8 @@ use super::line::resolve_station;
 use super::{ApplyCtx, FieldSet, ObjectId, OpError, OpOutcome};
 use crate::import::create_tracks_with_count;
 use crate::models::{
-    BlockBoundary, Junction, Junctions, Platform, Project, RailwayGraph, Stations, Track,
-    TrackDirection, TrackHandedness, Tracks,
+    BlockBoundary, EdgeSplit, Junction, Junctions, Platform, Project, RailwayGraph, Stations,
+    Track, TrackDirection, Tracks,
 };
 
 /// Where a station added next to its `connect_to` station goes, relative to it.
@@ -24,8 +24,12 @@ pub enum StationField {
     /// A new name, unique among stations. The station keeps its id.
     Name(String),
     PassingLoop(bool),
-    /// Platform names in order, at least one.
+    /// Platform names in order, at least one. A platform whose name the
+    /// station already has keeps that platform's length and arrival sides.
     Platforms(Vec<String>),
+    /// Platforms in order with their lengths and arrival sides, at least
+    /// one.
+    PlatformDetails(Vec<Platform>),
 }
 
 /// One row of a batch station add.
@@ -349,13 +353,26 @@ fn single_track() -> Vec<Track> {
     }]
 }
 
-fn platforms_from_names(names: &[String]) -> Vec<Platform> {
+/// Platforms named `names`, each keeping the length and arrival sides of
+/// the first platform in `current` with its name that no earlier name took.
+fn platforms_keeping_details(current: &[Platform], names: &[String]) -> Vec<Platform> {
+    let mut taken = vec![false; current.len()];
     names
         .iter()
-        .map(|name| Platform {
-            name: name.clone(),
-            length_m: None,
-            arrive_from: Vec::new(),
+        .map(|name| {
+            let kept = current
+                .iter()
+                .enumerate()
+                .position(|(i, platform)| !taken[i] && platform.name == *name);
+            let Some(i) = kept else {
+                return Platform {
+                    name: name.clone(),
+                    length_m: None,
+                    arrive_from: Vec::new(),
+                };
+            };
+            taken[i] = true;
+            current[i].clone()
         })
         .collect()
 }
@@ -434,7 +451,7 @@ fn set_station_details(
     };
     station.passing_loop = passing_loop;
     if !platforms.is_empty() {
-        station.platforms = platforms_from_names(platforms);
+        station.platforms = platforms_keeping_details(&station.platforms, platforms);
     }
 }
 
@@ -649,17 +666,17 @@ pub(crate) fn split_edge_with_node(
         }
     }
 
-    let handedness: TrackHandedness = project.settings.track_handedness;
+    let split = EdgeSplit {
+        old_edge: edge.index(),
+        first: first.index(),
+        second: second.index(),
+        fraction: at,
+        track_count,
+        platform_count,
+        handedness: project.settings.track_handedness,
+    };
     for line in &mut project.lines {
-        line.replace_split_edge(
-            edge.index(),
-            first.index(),
-            second.index(),
-            track_count,
-            &project.graph,
-            platform_count,
-            handedness,
-        );
+        line.replace_split_edge(&split, &project.graph);
     }
     (first, second)
 }
@@ -740,17 +757,28 @@ fn edit_station(
             }
         }
         StationField::Platforms(names) => {
-            if names.is_empty() {
-                return Err(OpError::InvalidArgument(
-                    "a station needs at least one platform".to_string(),
-                ));
-            }
+            check_platform_count(names.len())?;
             if let Some(station) = graph.graph[node].as_station_mut() {
-                station.platforms = platforms_from_names(names);
+                station.platforms = platforms_keeping_details(&station.platforms, names);
+            }
+        }
+        StationField::PlatformDetails(platforms) => {
+            check_platform_count(platforms.len())?;
+            if let Some(station) = graph.graph[node].as_station_mut() {
+                station.platforms.clone_from(platforms);
             }
         }
     }
     Ok(outcome)
+}
+
+fn check_platform_count(count: usize) -> Result<(), OpError> {
+    if count == 0 {
+        return Err(OpError::InvalidArgument(
+            "a station needs at least one platform".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Rename a station and keep the name index pointing at it.
@@ -1055,6 +1083,77 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// Voss with three platforms of known length, the second reached from
+    /// Bergen only.
+    fn voss_with_platform_details(project: &mut Project) -> Vec<Platform> {
+        let voss = project.graph.get_station_index("Voss").expect("voss");
+        let platforms: Vec<Platform> = [(250.0, false), (310.0, true), (180.0, false)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (length_m, from_bergen))| Platform {
+                name: (i + 1).to_string(),
+                length_m: Some(length_m),
+                arrive_from: if from_bergen {
+                    vec!["0x1a2b".to_string()]
+                } else {
+                    Vec::new()
+                },
+            })
+            .collect();
+        if let Some(station) = project.graph.graph[voss].as_station_mut() {
+            station.platforms.clone_from(&platforms);
+        }
+        platforms
+    }
+
+    #[test]
+    fn editing_platforms_keeps_the_details_of_the_platforms_kept() {
+        let mut project = fixture();
+        let platforms = voss_with_platform_details(&mut project);
+        // By name: platforms 1 and 3 stay, 2 goes, 4 is new.
+        run!(
+            &mut project,
+            &InfraOp::EditStation {
+                node: node(&project, "Voss"),
+                field: StationField::Platforms(names(&["1", "3", "4"])),
+            },
+        )
+        .expect("platforms edited");
+        let kept = &station(&project, "Voss").platforms;
+        assert_eq!(kept[0], platforms[0]);
+        assert_eq!(kept[1], platforms[2]);
+        assert_eq!((kept[2].name.as_str(), kept[2].length_m), ("4", None));
+
+        // As the station editor sends them: removing the middle platform
+        // renumbers the third, which keeps its own length.
+        let mut project = fixture();
+        let platforms = voss_with_platform_details(&mut project);
+        let edited = vec![
+            platforms[0].clone(),
+            Platform {
+                name: "2".to_string(),
+                ..platforms[2].clone()
+            },
+        ];
+        run!(
+            &mut project,
+            &InfraOp::EditStation {
+                node: node(&project, "Voss"),
+                field: StationField::PlatformDetails(edited.clone()),
+            },
+        )
+        .expect("platforms edited");
+        assert_eq!(station(&project, "Voss").platforms, edited);
+        assert!(run!(
+            &mut project,
+            &InfraOp::EditStation {
+                node: node(&project, "Voss"),
+                field: StationField::PlatformDetails(Vec::new()),
+            },
+        )
+        .is_err());
     }
 
     #[test]

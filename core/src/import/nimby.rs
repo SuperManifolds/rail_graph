@@ -5,7 +5,7 @@
 use chrono::Duration;
 use petgraph::stable_graph::{EdgeIndex, NodeIndex};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::auto_layout::{self, GeographicHints};
 use crate::constants::BASE_MIDNIGHT;
@@ -838,7 +838,7 @@ fn create_passing_loops_from_segment_map(
     }
 
     // Deduplicate: same segment + similar normalized distance ratio = same passing loop
-    let mut unique_loops: HashMap<(String, String, i32), PassingLoopCandidate> = HashMap::new();
+    let mut unique_loops: BTreeMap<(String, String, i32), PassingLoopCandidate> = BTreeMap::new();
 
     for candidate in candidates {
         // Use canonical ordering so A→B and B→A deduplicate to the same key
@@ -866,7 +866,8 @@ fn create_passing_loops_from_segment_map(
     );
 
     // Group loops by segment (canonical station pair) with normalized distance ratios
-    let mut loops_by_segment: HashMap<(String, String), Vec<NormalizedCandidate>> = HashMap::new();
+    let mut loops_by_segment: BTreeMap<(String, String), Vec<NormalizedCandidate>> =
+        BTreeMap::new();
     for candidate in unique_loops.values() {
         let (a, b) = &candidate.between_stations;
         let (canonical, needs_flip) = if a < b {
@@ -1918,8 +1919,9 @@ struct SegmentPath {
     waypoint_distances: Vec<f64>,
 }
 
-/// Map from station ID pairs to different paths found across all lines
-type SegmentMap = HashMap<(String, String), Vec<SegmentPath>>;
+/// Map from station ID pairs to different paths found across all lines, in
+/// key order so the infrastructure built from it is the same every run
+type SegmentMap = BTreeMap<(String, String), Vec<SegmentPath>>;
 
 /// Check if two distances match within tolerance (10% or 100m, whichever is greater)
 fn distances_match(d1: f64, d2: f64) -> bool {

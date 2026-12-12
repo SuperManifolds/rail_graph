@@ -5,7 +5,7 @@ use super::*;
 use crate::constants::BASE_DATE;
 use crate::models::{
     BlockBoundary, BlockDirection, Junction, Junctions, Node, Platform, RailwayGraph, Stations,
-    Track, TrackDirection, Tracks,
+    Track, TrackDirection, TrackHandedness, Tracks,
 };
 use crate::train_journey::JourneySegment as Leg;
 use petgraph::stable_graph::{EdgeIndex, NodeIndex};
@@ -16,6 +16,7 @@ const COLOR: &str = "#1F77B4";
 const THICKNESS: f64 = 2.0;
 const LONG_TRAIN_M: f64 = 250.0;
 const SHORT_TRAIN_M: f64 = 150.0;
+const TEN_MINUTES_S: i64 = 600;
 
 fn at(h: u32, m: u32, s: u32) -> NaiveDateTime {
     BASE_DATE.and_hms_opt(h, m, s).expect("valid time")
@@ -216,12 +217,10 @@ fn a_meet_at_a_station_without_a_loop_is_invalid() {
     assert_eq!((meet.forward1, meet.forward2), (true, false));
 }
 
-#[test]
-fn a_crossing_on_single_track_at_a_station_without_a_loop_is_invalid() {
-    let net = single_track(false, &[None]);
+/// The westbound train leaves Takvam ten seconds before the eastbound one
+/// arrives there: a station crossing on the Arna - Takvam section.
+fn crossing_at_takvam(net: &SingleTrack) -> (TrainJourney, TrainJourney) {
     let line = uuid::Uuid::new_v4();
-    // The westbound train leaves Takvam ten seconds before the eastbound one
-    // arrives there: a station crossing on the Arna - Takvam section.
     let east = journey(
         "R40 1001",
         line,
@@ -242,6 +241,13 @@ fn a_crossing_on_single_track_at_a_station_without_a_loop_is_invalid() {
         ],
         vec![leg(net.west, 0, 0, 0)],
     );
+    (east, west)
+}
+
+#[test]
+fn a_crossing_on_single_track_at_a_station_without_a_loop_is_invalid() {
+    let net = single_track(false, &[None]);
+    let (east, west) = crossing_at_takvam(&net);
     let (conflicts, crossings) = detect_line_conflicts(&[east, west], &context(&net.graph));
     assert_eq!(crossings.len(), 1);
     let meets = of_type(&conflicts, ConflictType::InvalidMeet);
@@ -264,6 +270,94 @@ fn a_meet_with_both_trains_on_one_loop_platform_is_invalid() {
     let (conflicts, _) = detect_line_conflicts(&apart, &context(&net.graph));
     assert!(
         of_type(&conflicts, ConflictType::InvalidMeet).is_empty(),
+        "{conflicts:#?}"
+    );
+}
+
+#[test]
+fn a_meet_on_one_platform_is_reported_once_as_an_invalid_meet() {
+    // Both trains wait at Takvam's first loop platform.
+    let net = single_track(true, &[Some(400.0), Some(400.0)]);
+    let lines = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let journeys = dwell_meet(&net, lines, 0, (at(10, 0, 30), at(10, 1, 30)));
+    let (conflicts, _) = detect_line_conflicts(&journeys, &context(&net.graph));
+    assert_eq!(
+        of_type(&conflicts, ConflictType::InvalidMeet).len(),
+        1,
+        "{conflicts:#?}"
+    );
+    assert!(
+        of_type(&conflicts, ConflictType::PlatformViolation).is_empty(),
+        "{conflicts:#?}"
+    );
+
+    // A crossing at a one-platform station without a loop.
+    let net = single_track(false, &[None]);
+    let (east, west) = crossing_at_takvam(&net);
+    let (conflicts, _) = detect_line_conflicts(&[east, west], &context(&net.graph));
+    assert_eq!(
+        of_type(&conflicts, ConflictType::InvalidMeet).len(),
+        1,
+        "{conflicts:#?}"
+    );
+    assert!(
+        of_type(&conflicts, ConflictType::PlatformViolation).is_empty(),
+        "{conflicts:#?}"
+    );
+}
+
+/// Arna - junction on single track, junction - Trengereid on double track.
+/// An eastbound train reaches the junction at 10:00:00 and a westbound one
+/// leaves it at 09:59:50 onto the single track.
+fn crossing_at_a_track_change(double_side: bool) -> (Vec<Conflict>, Vec<StationCrossing>) {
+    let mut graph = RailwayGraph::new();
+    let arna = station(&mut graph, "Arna", false, &[None, None]);
+    let change = junction(&mut graph, "Takvam track change", false);
+    let trengereid = station(&mut graph, "Trengereid", false, &[None, None]);
+    let west = graph.add_track(arna, change, single(), Some(6.0));
+    let tracks = if double_side { double() } else { single() };
+    let east = graph.add_track(change, trengereid, tracks, Some(5.0));
+    let east_track = usize::from(double_side);
+    let line = uuid::Uuid::new_v4();
+    let eastbound = journey(
+        "R40 1001",
+        line,
+        true,
+        &[
+            (arna, at(9, 50, 0), at(9, 50, 0)),
+            (change, at(10, 0, 0), at(10, 0, 0)),
+            (trengereid, at(10, 5, 0), at(10, 5, 0)),
+        ],
+        vec![leg(west, 0, 0, 0), leg(east, 0, 0, 0)],
+    );
+    let westbound = journey(
+        "R40 1002",
+        line,
+        false,
+        &[
+            (trengereid, at(9, 54, 50), at(9, 54, 50)),
+            (change, at(9, 59, 50), at(9, 59, 50)),
+            (arna, at(10, 9, 50), at(10, 9, 50)),
+        ],
+        vec![leg(east, east_track, 0, 0), leg(west, 0, 0, 0)],
+    );
+    detect_line_conflicts(&[eastbound, westbound], &context(&graph))
+}
+
+#[test]
+fn a_junction_where_single_track_becomes_double_is_a_passing_place() {
+    let (conflicts, crossings) = crossing_at_a_track_change(true);
+    assert_eq!(crossings.len(), 1);
+    assert!(
+        of_type(&conflicts, ConflictType::InvalidMeet).is_empty(),
+        "{conflicts:#?}"
+    );
+
+    let (conflicts, crossings) = crossing_at_a_track_change(false);
+    assert_eq!(crossings.len(), 1);
+    assert_eq!(
+        of_type(&conflicts, ConflictType::InvalidMeet).len(),
+        1,
         "{conflicts:#?}"
     );
 }
@@ -330,8 +424,9 @@ fn a_stop_at_a_platform_shorter_than_the_train_is_reported() {
     assert_eq!(short[0].journey1_id, short[0].journey2_id);
 }
 
-/// Bergen - Arna on double track; trains on track 0, 10 minutes each.
+/// Bergen - Arna on double track; trains on track 0, `run_s` seconds each.
 fn double_track_followers(
+    run_s: i64,
     entry_gap_s: i64,
     blocks: &[f64],
 ) -> (Vec<Conflict>, (uuid::Uuid, uuid::Uuid)) {
@@ -354,7 +449,7 @@ fn double_track_followers(
     let start = at(10, 0, 0);
     let run = |name: &str, line, offset: i64| {
         let from = start + chrono::Duration::seconds(offset);
-        let to = from + chrono::Duration::minutes(10);
+        let to = from + chrono::Duration::seconds(run_s);
         journey(
             name,
             line,
@@ -373,7 +468,7 @@ fn double_track_followers(
 
 #[test]
 fn followers_on_one_track_closer_than_the_headway_conflict() {
-    let (conflicts, lines) = double_track_followers(60, &[]);
+    let (conflicts, lines) = double_track_followers(TEN_MINUTES_S, 60, &[]);
     let headway = of_type(&conflicts, ConflictType::Headway);
     assert_eq!(headway.len(), 1, "{conflicts:#?}");
     assert_eq!(headway[0].time, at(10, 1, 0));
@@ -383,9 +478,63 @@ fn followers_on_one_track_closer_than_the_headway_conflict() {
     assert!(pair.contains(&lines.0) && pair.contains(&lines.1));
     assert!(headway[0].forward1 && headway[0].forward2);
 
-    let (conflicts, _) = double_track_followers(180, &[]);
+    let (conflicts, _) = double_track_followers(TEN_MINUTES_S, 180, &[]);
     assert!(
         of_type(&conflicts, ConflictType::Headway).is_empty(),
+        "{conflicts:#?}"
+    );
+}
+
+#[test]
+fn followers_within_the_headway_conflict_after_the_first_has_left() {
+    // A 60 s run with the second train entering 90 s after the first: the
+    // first is gone before the second enters, 30 s inside the 120 s headway.
+    let (conflicts, _) = double_track_followers(60, 90, &[]);
+    let headway = of_type(&conflicts, ConflictType::Headway);
+    assert_eq!(headway.len(), 1, "{conflicts:#?}");
+    assert_eq!(headway[0].time, at(10, 1, 30));
+    assert_eq!(headway[0].overlap_s, 30);
+
+    let (conflicts, _) = double_track_followers(60, 180, &[]);
+    assert!(conflicts.is_empty(), "{conflicts:#?}");
+}
+
+#[test]
+fn followers_apart_on_one_section_and_together_on_the_next_both_conflict() {
+    // Bergen - Arna is a 60 s run and Arna - Dale ten minutes, double track
+    // throughout; the second train enters each section 90 s after the first.
+    let mut graph = RailwayGraph::new();
+    let bergen = station(&mut graph, "Bergen", false, &[None, None]);
+    let arna = station(&mut graph, "Arna", false, &[None, None]);
+    let dale = station(&mut graph, "Dale", false, &[None, None]);
+    let short = graph.add_track(bergen, arna, double(), Some(1.0));
+    let long = graph.add_track(arna, dale, double(), Some(10.0));
+    let run = |name: &str, offset_s: i64| {
+        let from = at(10, 0, 0) + chrono::Duration::seconds(offset_s);
+        let arna_time = from + chrono::Duration::seconds(60);
+        let dale_time = arna_time + chrono::Duration::minutes(10);
+        journey(
+            name,
+            uuid::Uuid::new_v4(),
+            true,
+            &[
+                (bergen, from, from),
+                (arna, arna_time, arna_time),
+                (dale, dale_time, dale_time),
+            ],
+            vec![leg(short, 0, 0, 0), leg(long, 0, 0, 0)],
+        )
+    };
+    let (conflicts, _) =
+        detect_line_conflicts(&[run("R45 1001", 0), run("R45 1003", 90)], &context(&graph));
+    let mut edges: Vec<Option<usize>> = of_type(&conflicts, ConflictType::Headway)
+        .iter()
+        .map(|c| c.edge_index)
+        .collect();
+    edges.sort_unstable();
+    assert_eq!(
+        edges,
+        vec![Some(short.index()), Some(long.index())],
         "{conflicts:#?}"
     );
 }
@@ -394,13 +543,13 @@ fn followers_on_one_track_closer_than_the_headway_conflict() {
 fn blocks_replace_the_headway_rule_on_their_track() {
     // Ten 1 km blocks of one minute each: 90 s apart never share a block.
     let ten_blocks: Vec<f64> = (1..10).map(f64::from).collect();
-    let (conflicts, _) = double_track_followers(90, &ten_blocks);
+    let (conflicts, _) = double_track_followers(TEN_MINUTES_S, 90, &ten_blocks);
     assert!(
         of_type(&conflicts, ConflictType::Headway).is_empty(),
         "{conflicts:#?}"
     );
     // Two 5 km blocks: 90 s apart share the first block for 3.5 minutes.
-    let (conflicts, _) = double_track_followers(90, &[5.0]);
+    let (conflicts, _) = double_track_followers(TEN_MINUTES_S, 90, &[5.0]);
     let headway = of_type(&conflicts, ConflictType::Headway);
     assert_eq!(headway.len(), 1, "{conflicts:#?}");
     assert_eq!(headway[0].overlap_s, 210);
@@ -605,6 +754,90 @@ fn opposing_movements_through_a_flat_junction_conflict_and_diverging_ones_do_not
     assert!(
         of_type(&conflicts, ConflictType::Junction).is_empty(),
         "{conflicts:#?}"
+    );
+}
+
+/// A train from `nodes[0]` through the junction `nodes[1]` to `nodes[2]`,
+/// over `legs` as (edge, track), passing the junction at `pass`.
+fn through_junction(
+    name: &str,
+    nodes: [NodeIndex; 3],
+    legs: [(EdgeIndex, usize); 2],
+    pass: NaiveDateTime,
+) -> TrainJourney {
+    let five = chrono::Duration::minutes(5);
+    journey(
+        name,
+        uuid::Uuid::new_v4(),
+        true,
+        &[
+            (nodes[0], pass - five, pass - five),
+            (nodes[1], pass, pass),
+            (nodes[2], pass + five, pass + five),
+        ],
+        vec![
+            leg(legs[0].0, legs[0].1, 0, 0),
+            leg(legs[1].0, legs[1].1, 0, 0),
+        ],
+    )
+}
+
+/// Junction conflicts on the fork laid out with Voss to the west, Myrdal
+/// to the north-east and Flåm to the south-east, for an outward train from
+/// Voss to `outward_to` and an inward one 30 s later from the other branch.
+fn opposing_on_a_laid_out_fork(outward_to_myrdal: bool, handedness: TrackHandedness) -> usize {
+    let mut net = fork(false);
+    for (node, position) in [
+        (net.trunk_station, (0.0, 0.0)),
+        (net.junction, (100.0, 0.0)),
+        (net.a, (200.0, -50.0)),
+        (net.b, (200.0, 50.0)),
+    ] {
+        net.graph.set_station_position(node, position);
+    }
+    let ((to, to_edge), (from, from_edge)) = if outward_to_myrdal {
+        ((net.a, net.to_a), (net.b, net.to_b))
+    } else {
+        ((net.b, net.to_b), (net.a, net.to_a))
+    };
+    let pass = at(10, 5, 0);
+    let outward = through_junction(
+        "R41 102",
+        [net.trunk_station, net.junction, to],
+        [(net.trunk, 0), (to_edge, 0)],
+        pass,
+    );
+    let inward = through_junction(
+        "FLM 201",
+        [from, net.junction, net.trunk_station],
+        [(from_edge, 1), (net.trunk, 1)],
+        pass + chrono::Duration::seconds(30),
+    );
+    let ctx = context(&net.graph).with_handedness(handedness);
+    let (conflicts, _) = detect_line_conflicts(&[outward, inward], &ctx);
+    of_type(&conflicts, ConflictType::Junction).len()
+}
+
+#[test]
+fn opposing_movements_conflict_only_where_their_paths_cross_for_the_handedness() {
+    // Right-hand running: the train to the left branch crosses the inward
+    // track, the one to the right branch does not.
+    assert_eq!(
+        opposing_on_a_laid_out_fork(true, TrackHandedness::RightHand),
+        1
+    );
+    assert_eq!(
+        opposing_on_a_laid_out_fork(false, TrackHandedness::RightHand),
+        0
+    );
+    // Left-hand running mirrors it.
+    assert_eq!(
+        opposing_on_a_laid_out_fork(true, TrackHandedness::LeftHand),
+        0
+    );
+    assert_eq!(
+        opposing_on_a_laid_out_fork(false, TrackHandedness::LeftHand),
+        1
     );
 }
 

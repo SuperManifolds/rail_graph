@@ -40,7 +40,7 @@ impl ProjectField {
         Self::Legend,
     ];
 
-    /// The wire name used in events and in `update_field`.
+    /// The wire name used in events.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {

@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(project.lines.len(), 1);
         assert_eq!(outcome.created, vec![ObjectId::Line(project.lines[0].id)]);
         assert!(outcome.changed.contains(FieldSet::GRAPH | FieldSet::LINES));
-        assert!(outcome.laid_out, "the commit hooks keep the coordinate layout");
+        assert!(outcome.laid_out, "the outcome marks the graph as laid out");
         assert!(project
             .graph
             .graph

@@ -35,6 +35,7 @@ pub(super) fn conflict_context(
         settings.ignore_same_direction_platform_conflicts,
     )
     .with_spacing(settings.minimum_headway, settings.junction_clearance)
+    .with_handedness(settings.track_handedness)
     .with_lines(lines);
     (context, station_indices)
 }

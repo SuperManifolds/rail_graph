@@ -131,11 +131,131 @@ pub(super) fn check_segments_for_pair_cached(
     }
 }
 
+/// A segment on an edge the headway rule applies to, with what the follower
+/// check compares without reading the segment.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HeadwaySegment {
+    /// Position in the journey's segment list.
+    pub position: usize,
+    /// The edge and travel direction, as [`headway_key`] numbers them.
+    pub key: usize,
+    pub track: usize,
+    /// When the train enters and leaves the segment, in milliseconds.
+    pub occupation: (i64, i64),
+    /// The occupation widened by the headway on both sides, in milliseconds.
+    pub window: (i64, i64),
+    /// Whether the train leaves the segment before the week starts.
+    pub before_week: bool,
+}
+
+/// A time as milliseconds, for cheap comparisons.
+fn millis(time: NaiveDateTime) -> i64 {
+    time.and_utc().timestamp_millis()
+}
+
+/// The segments of `segments` on edges the headway rule applies to (not
+/// single-track bidirectional), in time order; none when the headway
+/// reaches nowhere (see `headway_reach`).
+pub(super) fn headway_segments(
+    segments: &[CachedSegment],
+    ctx: &ConflictContext,
+) -> Vec<HeadwaySegment> {
+    let reach = ctx.headway_reach.num_milliseconds();
+    if reach == 0 {
+        return Vec::new();
+    }
+    segments
+        .iter()
+        .enumerate()
+        .filter(|(_, cached)| !is_single_track_bidirectional(ctx, cached.edge_index))
+        .map(|(position, cached)| {
+            let (start, end) = (millis(cached.segment.time_start), millis(cached.segment.time_end));
+            HeadwaySegment {
+                position,
+                key: headway_key(cached),
+                track: cached.track_index,
+                occupation: (start, end),
+                window: (start - reach, end + reach),
+                before_week: cached.segment.time_end < BASE_MIDNIGHT,
+            }
+        })
+        .collect()
+}
+
+/// A number for a segment's edge and travel direction, at most
+/// [`headway_key_bound`] of the edge.
+pub(super) fn headway_key(cached: &CachedSegment) -> usize {
+    cached.edge_index * 2 + usize::from(cached.segment.idx_start < cached.segment.idx_end)
+}
+
+/// The largest [`headway_key`] a segment on `edge` can have.
+pub(super) fn headway_key_bound(edge: usize) -> usize {
+    edge * 2 + 1
+}
+
+/// One journey's segments and its headway segments among them.
+pub(super) type JourneySegments<'a> = (&'a [CachedSegment], &'a [HeadwaySegment]);
+
+/// Same-direction followers on one track of an edge the headway rule
+/// applies to whose occupations do not overlap in time but come within the
+/// headway of each other. Pairs that overlap in time are checked by
+/// [`check_segments_for_pair_cached`]. Both lists are in time order, so one
+/// pass over each finds every pair.
+pub(super) fn check_followers_apart(
+    journey1: &TrainJourney,
+    journey2: &TrainJourney,
+    ctx: &ConflictContext,
+    results: &mut ConflictResults,
+    (segments1, headway1): JourneySegments,
+    (segments2, headway2): JourneySegments,
+) {
+    let mut start = 0;
+    for follower1 in headway1 {
+        let (window_start, window_end) = follower1.window;
+        while headway2
+            .get(start)
+            .is_some_and(|follower2| follower2.occupation.1 < window_start)
+        {
+            start += 1;
+        }
+        for follower2 in &headway2[start..] {
+            if window_end < follower2.occupation.0 {
+                break;
+            }
+            if !follows_apart(follower1, follower2) {
+                continue;
+            }
+            let cached1 = &segments1[follower1.position];
+            let cached2 = &segments2[follower2.position];
+            check_headway(cached1, cached2, journey1, journey2, ctx, results);
+            if ctx.is_full(results) {
+                return;
+            }
+        }
+    }
+}
+
+/// Whether two segments run the same way on one track of one edge without
+/// overlapping in time, in the current week.
+fn follows_apart(follower1: &HeadwaySegment, follower2: &HeadwaySegment) -> bool {
+    let ((start1, end1), (start2, end2)) = (follower1.occupation, follower2.occupation);
+    follower1.key == follower2.key
+        && follower1.track == follower2.track
+        && !(start1 <= end2 && start2 <= end1)
+        && !(follower1.before_week && follower2.before_week)
+}
+
 /// Check if timing is uncertain for a segment using direct indexing (O(1))
 /// For a segment at index `seg_idx`, the destination station is at `station_times[seg_idx + 1]`
 fn has_inherited_timing_at_segment(journey: &TrainJourney, seg_idx: usize) -> bool {
     // The destination station of segment[seg_idx] is at station_times[seg_idx + 1]
     journey.timing_inherited.get(seg_idx + 1).copied().unwrap_or(false)
+}
+
+/// Whether two segments run the same way between their stations.
+fn same_direction(segment1: &JourneySegment, segment2: &JourneySegment) -> bool {
+    (segment1.idx_start < segment1.idx_end && segment2.idx_start < segment2.idx_end)
+        || (segment1.idx_start > segment1.idx_end && segment2.idx_start > segment2.idx_end)
 }
 
 fn check_segment_pair(
@@ -155,10 +275,7 @@ fn check_segment_pair(
     let segment1 = &cached1.segment;
     let segment2 = &cached2.segment;
 
-    // Determine travel directions
-    let same_direction = (segment1.idx_start < segment1.idx_end
-        && segment2.idx_start < segment2.idx_end)
-        || (segment1.idx_start > segment1.idx_end && segment2.idx_start > segment2.idx_end);
+    let same_direction = same_direction(segment1, segment2);
 
     let is_single_track = is_single_track_bidirectional(ctx, cached1.edge_index);
 

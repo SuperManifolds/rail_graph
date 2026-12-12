@@ -142,6 +142,7 @@ pub fn detect(
         input.settings.ignore_same_direction_platform_conflicts,
     )
     .with_spacing(input.settings.minimum_headway, input.settings.junction_clearance)
+    .with_handedness(input.settings.track_handedness)
     .with_lines(&lines)
     .with_max_conflicts(cap);
     let (conflicts, crossings) = detect_line_conflicts(&journeys, &context);

@@ -8,8 +8,8 @@ mod types;
 
 pub use group::{group_conflicts, ConflictGroup};
 pub use types::{
-    BlockCuts, Conflict, ConflictType, EdgeBlocks, SerializableConflictContext, StationCrossing,
-    StationInfo, DEFAULT_MAX_CONFLICTS,
+    BlockCuts, Conflict, ConflictType, EdgeBlocks, JunctionBranch, SerializableConflictContext,
+    StationCrossing, StationInfo, DEFAULT_MAX_CONFLICTS,
 };
 use junction::JunctionPassage;
 use platform::PlatformOccupancy;
@@ -25,7 +25,8 @@ const STATION_MARGIN: chrono::Duration = chrono::Duration::seconds(30);
 #[cfg(test)]
 const PLATFORM_BUFFER: chrono::Duration = chrono::Duration::seconds(30);
 
-/// Bitmap for fast station set intersection checks.
+/// Bitmap for fast set intersection checks of stations, or of the (edge,
+/// direction) pairs a journey's headway segments use.
 /// Dynamically sized based on max station index.
 /// Intersection check is O(words) bitwise ops vs `HashSet`'s O(min(n,m)) iteration.
 #[derive(Clone)]
@@ -91,6 +92,8 @@ struct ConflictContext<'a> {
     minimum_separation: chrono::Duration,
     ignore_same_direction_platform_conflicts: bool,
     minimum_headway: chrono::Duration,
+    /// See [`headway_reach`].
+    headway_reach: chrono::Duration,
     junction_clearance: chrono::Duration,
     max_conflicts: usize,
 }
@@ -98,6 +101,21 @@ struct ConflictContext<'a> {
 impl ConflictContext<'_> {
     fn is_full(&self, results: &ConflictResults) -> bool {
         results.conflicts.len() >= self.max_conflicts
+    }
+}
+
+/// How far apart in time two occupations of one track can be and still
+/// break the headway: the minimum headway, or nothing when it is negative
+/// or no edge has a track the headway rule applies to.
+fn headway_reach(ctx: &SerializableConflictContext) -> chrono::Duration {
+    let applies = ctx
+        .edge_info
+        .values()
+        .any(|&(single_bidirectional, _)| !single_bidirectional);
+    if applies {
+        chrono::Duration::seconds(ctx.minimum_headway_secs.max(0))
+    } else {
+        chrono::Duration::zero()
     }
 }
 
@@ -147,6 +165,7 @@ pub fn detect_line_conflicts(
         minimum_separation: chrono::Duration::seconds(serializable_ctx.minimum_separation_secs),
         ignore_same_direction_platform_conflicts: serializable_ctx.ignore_same_direction_platform_conflicts,
         minimum_headway: chrono::Duration::seconds(serializable_ctx.minimum_headway_secs),
+        headway_reach: headway_reach(serializable_ctx),
         junction_clearance: chrono::Duration::seconds(serializable_ctx.junction_clearance_secs),
         max_conflicts: serializable_ctx.max_conflicts,
     };
@@ -269,6 +288,13 @@ fn detect_conflicts_sweep_line(
         .map(|journey| junction::extract_passages(journey, ctx))
         .collect();
 
+    let max_headway_key = ctx
+        .serializable_ctx
+        .edge_info
+        .keys()
+        .max()
+        .map_or(0, |&edge| segment::headway_key_bound(edge));
+
     // Pre-build segment lists with resolved indices and pre-computed bounds for all journeys
     // Also build station pair sets for quick edge-sharing checks
     let segment_data: Vec<_> = train_journeys
@@ -284,16 +310,27 @@ fn detect_conflicts_sweep_line(
                     (a.min(b), a.max(b))
                 })
                 .collect();
-            (segments, station_pairs)
+            let headway = segment::headway_segments(&segments, ctx);
+            // The (edge, direction) pairs of those, for a fast check of
+            // whether two journeys can follow each other anywhere
+            let mut headway_keys = StationBitmap::new(max_headway_key);
+            for follower in &headway {
+                headway_keys.insert(segment::headway_key(&segments[follower.position]));
+            }
+            (segments, station_pairs, (headway, headway_keys))
         })
         .collect();
-    let segment_lists: Vec<_> = segment_data.iter().map(|(segs, _)| segs).collect();
-    let station_pair_sets: Vec<_> = segment_data.iter().map(|(_, pairs)| pairs).collect();
+    let segment_lists: Vec<_> = segment_data.iter().map(|(segs, _, _)| segs).collect();
+    let station_pair_sets: Vec<_> = segment_data.iter().map(|(_, pairs, _)| pairs).collect();
+    let headway_lists: Vec<_> = segment_data.iter().map(|(_, _, (headway, _))| headway).collect();
+    let headway_key_sets: Vec<_> = segment_data.iter().map(|(_, _, (_, keys))| keys).collect();
 
     {
         let cache_time = cache_start.elapsed();
         log::debug!("Segment map & platform cache build time: {cache_time:?}");
     }
+
+    let headway_reach = ctx.headway_reach;
 
     // For each journey, only compare with journeys that could overlap in time
     for i in 0..journey_times.len() {
@@ -302,6 +339,7 @@ fn detect_conflicts_sweep_line(
         }
 
         let (start_i, end_i, idx_i) = journey_times[i];
+        let reach_end_i = end_i + headway_reach;
         let room = ctx.max_conflicts - results.conflicts.len();
         let mut own = std::mem::take(&mut too_short[idx_i]);
         own.truncate(room);
@@ -315,17 +353,38 @@ fn detect_conflicts_sweep_line(
         let station_pairs_i = station_pair_sets[idx_i];
         let stations_i = &station_bitmaps[idx_i];
 
-        // Only check journeys that start before journey_i ends
-        // Once we find a journey that starts after journey_i ends, we can stop
+        let followers_i = (seg_list_i.as_slice(), headway_lists[idx_i].as_slice());
+        let headway_keys_i = headway_key_sets[idx_i];
+
+        // Only check journeys that start before journey_i ends, or within the
+        // headway after it, where a follower can still break the headway
         for (start_j, end_j, idx_j) in journey_times.iter().skip(i + 1) {
 
-            // If journey j starts after journey i ends, no more overlaps possible
-            if *start_j >= end_i {
+            // If journey j starts past that, no later journey can conflict
+            if *start_j >= reach_end_i {
                 break;
             }
 
             // Additional check: if journey i starts after journey j ends, skip
             if start_i >= *end_j {
+                continue;
+            }
+
+            let journey_j = &train_journeys[*idx_j];
+            let followers_j = (segment_lists[*idx_j].as_slice(), headway_lists[*idx_j].as_slice());
+
+            let can_follow = headway_keys_i.intersects(headway_key_sets[*idx_j]);
+            if *start_j >= end_i {
+                // The journeys never run at once: only a follower within
+                // the headway can conflict.
+                if can_follow {
+                    segment::check_followers_apart(
+                        journey_i, journey_j, ctx, results, followers_i, followers_j,
+                    );
+                }
+                if ctx.is_full(results) {
+                    break;
+                }
                 continue;
             }
 
@@ -342,7 +401,6 @@ fn detect_conflicts_sweep_line(
 
             comparisons += 1;
 
-            let journey_j = &train_journeys[*idx_j];
             let plat_occ_j = &platform_occupancies[*idx_j];
             let seg_list_j = segment_lists[*idx_j];
             check_journey_pair_with_all_cached(
@@ -351,6 +409,11 @@ fn detect_conflicts_sweep_line(
                 (&junction_passages[idx_i], &junction_passages[*idx_j]),
                 shares_stations, shares_station_pairs,
             );
+            if can_follow && !ctx.is_full(results) {
+                segment::check_followers_apart(
+                    journey_i, journey_j, ctx, results, followers_i, followers_j,
+                );
+            }
 
             if ctx.is_full(results) {
                 break;
@@ -381,6 +444,8 @@ fn check_journey_pair_with_all_cached(
     shares_stations: bool,
     shares_station_pairs: bool,
 ) {
+    let first_of_pair = results.conflicts.len();
+
     // Check for platform conflicts only if journeys share stations
     if shares_stations {
         let platform_start = std::time::Instant::now();
@@ -388,6 +453,7 @@ fn check_journey_pair_with_all_cached(
         platform::check_platform_conflicts_cached(journey1, journey2, results, plat_occ1, plat_occ2, ctx);
 
         timing::add_duration(&timing::PLATFORM_TIME, platform_start.elapsed());
+        drop_platform_violations_at_meets(&mut results.conflicts, first_of_pair);
     }
 
     // Skip segment comparison if journeys share no station pairs
@@ -396,6 +462,7 @@ fn check_journey_pair_with_all_cached(
     }
 
     segment::check_segments_for_pair_cached(journey1, journey2, ctx, results, seg_list1, seg_list2);
+    drop_platform_violations_at_meets(&mut results.conflicts, first_of_pair);
     if ctx.is_full(results) {
         return;
     }
@@ -403,6 +470,35 @@ fn check_journey_pair_with_all_cached(
     // Conflicting junction movements always share the section on one side
     // of the junction, so they share a station pair.
     junction::check_junction_conflicts(journey1, journey2, ctx, results, passages.0, passages.1);
+}
+
+/// A meet where both trains stand at one platform is reported once, as an
+/// invalid meet: drop the platform violations, among one pair's conflicts
+/// from `first`, at the station and platform of an invalid meet whose time
+/// falls in their occupation.
+fn drop_platform_violations_at_meets(conflicts: &mut Vec<Conflict>, first: usize) {
+    let meets: Vec<(usize, Option<usize>, NaiveDateTime)> = conflicts[first..]
+        .iter()
+        .filter(|c| c.conflict_type == ConflictType::InvalidMeet)
+        .map(|c| (c.station1_idx, c.platform_idx, c.time))
+        .collect();
+    if meets.is_empty() {
+        return;
+    }
+    let at_meet = |c: &Conflict| {
+        let (Some(times1), Some(times2)) = (c.segment1_times, c.segment2_times) else {
+            return false;
+        };
+        let (start, end) = (times1.0.min(times2.0), times1.1.max(times2.1));
+        meets.iter().any(|&(station, platform, time)| {
+            station == c.station1_idx
+                && platform.is_none_or(|p| c.platform_idx == Some(p))
+                && (start..=end).contains(&time)
+        })
+    };
+    let mut pair = conflicts.split_off(first);
+    pair.retain(|c| c.conflict_type != ConflictType::PlatformViolation || !at_meet(c));
+    conflicts.append(&mut pair);
 }
 
 #[cfg(test)]
@@ -626,6 +722,7 @@ mod tests {
             minimum_separation: PLATFORM_BUFFER,
             ignore_same_direction_platform_conflicts: false,
             minimum_headway: chrono::Duration::seconds(crate::models::DEFAULT_MINIMUM_HEADWAY_S),
+            headway_reach: headway_reach(&serializable_ctx),
             junction_clearance: chrono::Duration::seconds(crate::models::DEFAULT_JUNCTION_CLEARANCE_S),
             max_conflicts: DEFAULT_MAX_CONFLICTS,
         };
