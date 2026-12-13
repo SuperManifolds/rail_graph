@@ -893,6 +893,33 @@ fn merging_movements_through_a_flat_junction_conflict() {
 }
 
 #[test]
+fn a_junction_inside_both_trains_path_blocks_is_left_to_the_path_block_check() {
+    // Each line has a path block over its branch and the trunk; with only
+    // the first line's, the junction check still judges the merge.
+    let net = fork(false);
+    let journeys = merging(&net, 20);
+    let signalled = |line: uuid::Uuid, branch: EdgeIndex, ctx: &mut SerializableConflictContext| {
+        let from = anchor_at(net.junction, branch, 0.0);
+        ctx.path_blocks.insert(
+            line,
+            ResolvedPaths {
+                segments: vec![path_segment(1, from, anchor_at(net.junction, net.trunk, 1.0))],
+                blocks: vec![path_signal("1", from, &[branch, net.trunk], &[0])],
+                stands: Vec::new(),
+            },
+        );
+    };
+    let mut ctx = context(&net.graph);
+    signalled(journeys[0].line_id, net.to_a, &mut ctx);
+    let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+    assert_eq!(of_type(&conflicts, ConflictType::Junction).len(), 1, "{conflicts:#?}");
+
+    signalled(journeys[1].line_id, net.to_b, &mut ctx);
+    let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+    assert!(of_type(&conflicts, ConflictType::Junction).is_empty(), "{conflicts:#?}");
+}
+
+#[test]
 fn opposing_movements_through_a_flat_junction_conflict_and_diverging_ones_do_not() {
     let net = fork(false);
     let pass = at(10, 5, 0);
@@ -2042,13 +2069,42 @@ fn a_train_at_its_first_stop_holds_the_listed_track_from_arriving() {
                 forward: true,
                 at: anchor_at(net.bryn, net.city, 0.0),
                 segments: vec![listed],
-            }];
+                }];
         }
         let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
         waits_of(&conflicts, "R13 1344").iter().map(|c| c.overlap_s).collect::<Vec<_>>()
     };
     assert_eq!(waits(0), [336]);
     assert!(waits(1).is_empty());
+}
+
+#[test]
+fn platforms_of_lines_that_list_where_their_trains_stand_are_left_to_the_path_block_check() {
+    // R15 stands at Bryn platform 1 until 12:42; R13 arrives there at 12:41.
+    // With stop segments on only one line the platform check still runs.
+    let platform_conflicts = |listing: &[bool]| {
+        let net = romeriksporten();
+        let (r15, r13) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let journeys = vec![
+            net.west("R15 2130", r15, at(12, 30, 0), 120),
+            net.west("R13 1331", r13, at(12, 31, 0), 60),
+        ];
+        let mut ctx = context(&net.graph);
+        for (&line, _) in [r15, r13].iter().zip(listing).filter(|(_, &listed)| listed) {
+            let mut paths = net.paths(false);
+            paths.stands = vec![ResolvedStand {
+                forward: true,
+                at: anchor_at(net.lillestrom, net.tunnel, 1.0),
+                segments: vec![1],
+            }];
+            ctx.path_blocks.insert(line, paths);
+        }
+        let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+        of_type(&conflicts, ConflictType::PlatformViolation).len()
+    };
+    assert!(platform_conflicts(&[false, false]) > 0);
+    assert!(platform_conflicts(&[true, false]) > 0);
+    assert_eq!(platform_conflicts(&[true, true]), 0);
 }
 
 #[test]

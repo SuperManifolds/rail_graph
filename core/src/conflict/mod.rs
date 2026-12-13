@@ -25,7 +25,7 @@ use segment::{CachedSegment, HeadwaySegment};
 
 use crate::train_journey::TrainJourney;
 use chrono::NaiveDateTime;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 // Conflict detection constants
@@ -118,6 +118,11 @@ struct ConflictContext<'a> {
     headway_reach: chrono::Duration,
     junction_clearance: chrono::Duration,
     max_conflicts: usize,
+    /// The (line, edge) pairs inside a path block of the line that has a
+    /// segment to wait for.
+    path_edges: HashSet<(uuid::Uuid, usize)>,
+    /// The lines that list the track their trains stand on at stops.
+    stand_lines: HashSet<uuid::Uuid>,
 }
 
 impl<'a> ConflictContext<'a> {
@@ -135,7 +140,26 @@ impl<'a> ConflictContext<'a> {
             headway_reach: headway_reach(serializable_ctx),
             junction_clearance: chrono::Duration::seconds(serializable_ctx.junction_clearance_secs),
             max_conflicts,
+            path_edges: path_block::path_edges(&serializable_ctx.path_blocks),
+            stand_lines: serializable_ctx
+                .path_blocks
+                .iter()
+                .filter(|(_, paths)| !paths.stands.is_empty())
+                .map(|(&line, _)| line)
+                .collect(),
         }
+    }
+
+    /// Whether both lines list the track their trains stand on at stops:
+    /// the path block check judges their trains at stations.
+    fn both_stand(&self, line1: uuid::Uuid, line2: uuid::Uuid) -> bool {
+        self.stand_lines.contains(&line1) && self.stand_lines.contains(&line2)
+    }
+
+    /// Whether a train of `line` arrives over and leaves by edges inside its
+    /// line's path blocks.
+    fn inside_path_blocks(&self, line: uuid::Uuid, (from, to): (usize, usize)) -> bool {
+        self.path_edges.contains(&(line, from)) && self.path_edges.contains(&(line, to))
     }
 
     fn is_full(&self, results: &ConflictResults) -> bool {
@@ -422,10 +446,9 @@ fn sweep_with_path_blocks(
     results: &mut ConflictResults,
     pair_done: &mut impl FnMut(&mut ConflictResults),
 ) -> usize {
-    let path_edges = path_block::path_edges(&ctx.serializable_ctx.path_blocks);
     let mut checked = 0;
     let mut done = |results: &mut ConflictResults| {
-        path_block::drop_covered(&path_edges, results, checked);
+        path_block::drop_covered(&ctx.path_edges, results, checked);
         pair_done(results);
         checked = results.conflicts.len();
     };
@@ -655,8 +678,9 @@ fn check_journey_pair_with_all_cached(
 ) {
     let first_of_pair = results.conflicts.len();
 
-    // Check for platform conflicts only if journeys share stations
-    if shares_stations {
+    // Check for platform conflicts only if journeys share stations, and
+    // leave trains of lines that list where they stand to the path blocks.
+    if shares_stations && !ctx.both_stand(journey1.line_id, journey2.line_id) {
         let platform_start = std::time::Instant::now();
 
         platform::check_platform_conflicts_cached(journey1, journey2, results, plat_occ1, plat_occ2, ctx);

@@ -537,6 +537,12 @@ pub fn import_nimby_lines(
             }
         }
 
+        // An update adds no line the game runs nowhere.
+        if config.update_existing && !has_runs(data, &nimby_line.id) {
+            log::info!("Skipping new line without runs: {nimby_code}");
+            continue;
+        }
+
         // Create new line if not updating or no match found
         let line = import_single_line(
             nimby_line,
@@ -553,6 +559,15 @@ pub fn import_nimby_lines(
     }
 
     Ok(new_lines)
+}
+
+/// Whether any schedule of the export runs the NIMBY line `line_id`.
+fn has_runs(data: &NimbyImportData, line_id: &str) -> bool {
+    data.schedules
+        .iter()
+        .flat_map(|schedule| &schedule.shifts)
+        .flat_map(|shift| &shift.runs)
+        .any(|run| run.line_id == line_id)
 }
 
 /// Create infrastructure (tracks) based on the densest paths found in segment analysis

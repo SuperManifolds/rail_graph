@@ -1738,8 +1738,9 @@ fn choose_tracks<'a>(
         return Vec::new();
     }
     let mut used = vec![false; choices.len()];
-    for route in [&mut line.forward_route, &mut line.return_route] {
-        for leg in route_legs(route, graph) {
+    let starts = [route_start(line, true, graph), route_start(line, false, graph)];
+    for (route, start) in [&mut line.forward_route, &mut line.return_route].into_iter().zip(starts) {
+        for leg in route_legs(route, graph, start) {
             let (Some(from), Some(to)) = (station_id(graph, leg.from), station_id(graph, leg.to)) else {
                 continue;
             };
@@ -1786,10 +1787,30 @@ pub(crate) struct RouteLeg {
     pub(crate) starts_km: Vec<f64>,
 }
 
+/// Where `line`'s forward or return route starts, as its journeys run it.
+pub(crate) fn route_start(line: &Line, forward: bool, graph: &RailwayGraph) -> Option<NodeIndex> {
+    crate::train_journey::TrainJourney::line_route_nodes(line, forward, graph)
+        .first()
+        .copied()
+        .flatten()
+}
+
 /// The legs of `route` between its stops: its first node and each node a
-/// segment with a NIMBY stop arrives at.
-pub(crate) fn route_legs(route: &[RouteSegment], graph: &RailwayGraph) -> Vec<RouteLeg> {
-    let destinations = segment_destinations(route, graph);
+/// segment with a NIMBY stop arrives at. A route of one segment runs from
+/// `start` when that is one of its edge's ends.
+pub(crate) fn route_legs(route: &[RouteSegment], graph: &RailwayGraph, start: Option<NodeIndex>) -> Vec<RouteLeg> {
+    let one_way = |only: &RouteSegment, start: NodeIndex| {
+        let (source, target) = graph.graph.edge_endpoints(EdgeIndex::new(only.edge_index))?;
+        match start {
+            s if s == source => Some(target),
+            s if s == target => Some(source),
+            _ => None,
+        }
+    };
+    let destinations = match (route, start) {
+        ([only], Some(start)) if one_way(only, start).is_some() => vec![one_way(only, start)],
+        _ => segment_destinations(route, graph),
+    };
     let Some(first) = route.first().zip(destinations.first().copied().flatten()).and_then(|(segment, to)| {
         let (source, target) = graph.graph.edge_endpoints(EdgeIndex::new(segment.edge_index))?;
         Some(if to == target { source } else { target })
@@ -2945,6 +2966,41 @@ mod tests {
             ]}]}"#,
         )
         .expect("parse")
+    }
+
+    #[test]
+    fn a_return_route_of_one_section_is_placed_from_where_the_line_turns() {
+        // L4 runs Bergen - Arna over one section and back; the way back
+        // starts at Arna, where the way out ends.
+        let mut project = Project::empty();
+        let bergen = add_station(&mut project, "Bergen", "0x1", 0.0);
+        let arna = add_station(&mut project, "Arna", "0x2", 300.0);
+        let single = || create_tracks_with_count(1, TrackHandedness::RightHand);
+        let section = project.graph.add_track(bergen, arna, single(), Some(9.0));
+        let mut line = Line::create_from_ids(&["L4".to_string()], 0).remove(0);
+        line.external_id = Some("0x40".to_string());
+        line.forward_route = vec![segment(section, 0, Some(2))];
+        line.return_route = vec![segment(section, 0, Some(4))];
+        project.lines.push(line);
+        let sidecar = parse_sidecar(
+            r#"{"schema": "nimby-railgraph-sidecar", "version": 1, "lines": [{"id": "0x40",
+                "path_segments": [
+                    {"id": 1, "enter": {"from": "0x1", "to": "0x2", "km": 0.5}, "exit": {"from": "0x1", "to": "0x2", "km": 8.5}},
+                    {"id": 2, "enter": {"from": "0x2", "to": "0x1", "km": 0.5}, "exit": {"from": "0x2", "to": "0x1", "km": 8.5}}
+                ],
+                "stop_segments": [{"stop": 4, "station": "0x1", "segments": [1, 1]}]}]}"#,
+        )
+        .expect("parse");
+        let mut report = SidecarReport::default();
+        apply_lines(&mut project.lines, &project.graph, &sidecar, &mut report);
+
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let placed = place_paths(&project.lines[0], &project.graph, &mut |_| 0).paths;
+        let back = &placed.segments[1];
+        assert!(!back.forward);
+        assert_eq!(back.enter.from_node, arna.index());
+        assert_eq!(placed.stands.len(), 1);
+        assert_eq!(placed.stands[0].at.from_node, arna.index());
     }
 
     #[test]

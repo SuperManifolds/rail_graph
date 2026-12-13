@@ -149,7 +149,10 @@ pub(super) fn check_junction_conflicts(
             if p2.time_in >= p1.time_out + clearance {
                 break;
             }
+            let signalled = ctx.inside_path_blocks(journey1.line_id, (p1.from.0, p1.to.0))
+                && ctx.inside_path_blocks(journey2.line_id, (p2.from.0, p2.to.0));
             let conflict = p1.station_idx == p2.station_idx
+                && !signalled
                 && movements_conflict(
                     p1.station_idx,
                     p1.movement(),

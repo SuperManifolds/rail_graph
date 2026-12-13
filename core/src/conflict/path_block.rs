@@ -21,7 +21,7 @@ use super::types::{
 use super::{ConflictContext, ConflictResults};
 use crate::constants::BASE_MIDNIGHT;
 use crate::import::nimby::METERS_PER_KM;
-use crate::import::nimby_sidecar::{route_legs, station_id, RouteLeg};
+use crate::import::nimby_sidecar::{route_legs, route_start, station_id, RouteLeg};
 use crate::models::{Line, RailwayGraph, RouteSegment, StopPosition, StopSegments};
 use crate::train_journey::TrainJourney;
 
@@ -77,7 +77,7 @@ pub(crate) fn place_paths(
         .map(|(forward, segments)| Route {
             forward,
             segments,
-            legs: route_legs(segments, graph),
+            legs: route_legs(segments, graph, route_start(line, forward, graph)),
         })
         .collect();
     let placements: Vec<Vec<Placement>> = line

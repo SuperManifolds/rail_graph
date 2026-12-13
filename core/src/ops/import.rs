@@ -40,7 +40,7 @@ pub struct NimbyImportOptions {
     /// and manual departures added by hand stay. Each stop takes the
     /// export's wait, except a wait changed since the earlier import, which
     /// stays. A line without an import baseline keeps its waits by station,
-    /// per direction.
+    /// per direction. A new line that no schedule runs is not added.
     #[serde(default)]
     pub update_existing: bool,
 }
@@ -838,6 +838,51 @@ mod tests {
         assert_eq!(wait_at(&r40.forward_route, 4), 120, "the game's new Voss wait wins");
         assert_eq!(wait_at(&r40.forward_route, 1), 60);
         assert_eq!(wait_at(&r40.return_route, 7), 60, "Dale on the way back keeps its own wait");
+    }
+
+    #[test]
+    fn an_update_adds_no_new_line_the_game_runs_nowhere() {
+        // L-63.4 is a copy of R40's stops that no shift runs.
+        let mut export: serde_json::Value =
+            serde_json::from_str(BERGENSBANEN_EXPORT).expect("fixture");
+        let records = export.as_array_mut().expect("records");
+        let mut unrun = records
+            .iter()
+            .find(|record| record["id"] == "0x10")
+            .expect("R40")
+            .clone();
+        unrun["id"] = serde_json::json!("0x63");
+        unrun["code"] = serde_json::json!("L-63.4");
+        unrun["name"] = serde_json::json!("L-63.4");
+        records.push(unrun);
+        let files = MemoryFiles(HashMap::from([
+            ("export.json".to_string(), BERGENSBANEN_EXPORT.to_string()),
+            ("unrun.json".to_string(), export.to_string()),
+        ]));
+        let import = |path: &str, update_existing: bool| ImportOp::ImportNimby {
+            path: path.to_string(),
+            options: NimbyImportOptions {
+                infrastructure: !update_existing,
+                update_existing,
+                ..NimbyImportOptions::default()
+            },
+            sidecar_path: None,
+        };
+        let codes = |project: &Project| -> Vec<String> {
+            let mut codes: Vec<String> = project.lines.iter().map(|line| line.code.clone()).collect();
+            codes.sort();
+            codes
+        };
+
+        let mut fresh = Project::empty();
+        run(&mut fresh, &import("unrun.json", false), &files).expect("fresh import");
+        assert!(codes(&fresh).contains(&"L-63.4".to_string()));
+
+        let mut updated = Project::empty();
+        run(&mut updated, &import("export.json", false), &files).expect("first import");
+        let before = codes(&updated);
+        run(&mut updated, &import("unrun.json", true), &files).expect("update");
+        assert_eq!(codes(&updated), before);
     }
 
     #[test]

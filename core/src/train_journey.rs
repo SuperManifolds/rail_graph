@@ -460,7 +460,7 @@ impl TrainJourney {
 
     /// The nodes `line`'s forward or return route visits, in order. A
     /// one-section route starts where the line's other route ends.
-    fn line_route_nodes(
+    pub(crate) fn line_route_nodes(
         line: &Line,
         forward: bool,
         graph: &RailwayGraph,
