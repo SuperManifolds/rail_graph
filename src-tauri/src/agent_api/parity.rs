@@ -166,6 +166,23 @@ const OWNER_ONLY_ROWS: [&str; 7] = ["P15", "P16", "P17", "P18", "P19", "P20", "P
 const OWNER_ONLY_PREFIX: &str = "limit: owner-only";
 
 #[test]
+fn undo_and_redo_take_an_integer_expected_rev() {
+    let tools = registered_tools();
+    for name in ["undo", "redo"] {
+        let schema = &tools[name];
+        assert_eq!(
+            schema["properties"]["expected_rev"]["type"],
+            serde_json::json!("integer"),
+            "{name}: {schema}"
+        );
+        assert!(
+            schema["required"].as_array().is_some_and(|required| required.contains(&serde_json::json!("expected_rev"))),
+            "{name}: {schema}"
+        );
+    }
+}
+
+#[test]
 fn owner_only_settings_have_no_agent_target() {
     let rows = catalogue_rows();
     for id in OWNER_ONLY_ROWS {
