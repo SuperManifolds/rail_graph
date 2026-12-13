@@ -1,4 +1,4 @@
-use crate::models::{RailwayGraph, Line, Track, Stations, Junctions};
+use crate::models::{RailwayGraph, Line, Node, Track, Stations, Junctions};
 use crate::components::infrastructure_canvas::{renderer, hit_detection};
 use crate::components::infrastructure_toolbar::{InfrastructureToolbar, EditMode};
 use crate::components::line_settings_panel::LineSettingsPanel;
@@ -37,6 +37,9 @@ type TopologyCache = renderer::TopologyCache;
 
 /// Fraction of a clicked edge's length at which a junction is inserted.
 const JUNCTION_SPLIT_AT: f64 = 0.5;
+/// Farthest zoom of the infrastructure view: enough to fit a whole
+/// country's network.
+const MIN_ZOOM: f64 = 0.01;
 /// Grid size of the multi-selection drag, in canvas units.
 const DRAG_GRID_SIZE: f64 = 30.0;
 
@@ -1231,7 +1234,7 @@ fn create_event_handlers(
             let mouse_x = f64::from(ev.client_x()) - rect.left();
             let mouse_y = f64::from(ev.client_y()) - rect.top();
 
-            canvas_viewport::handle_zoom(&ev, mouse_x, mouse_y, &viewport_copy, None, None, false);
+            canvas_viewport::handle_zoom(&ev, mouse_x, mouse_y, &viewport_copy, Some(MIN_ZOOM), None, false);
         }
     };
 
@@ -1294,11 +1297,31 @@ impl InfrastructureUi {
     fn center_on(&self, id: &ObjectId) {
         let Some((x, y)) = self.position_of(id) else { return };
         let Some(canvas) = self.canvas_ref.get_untracked() else { return };
-        let canvas: &web_sys::HtmlCanvasElement = &canvas;
+        let (width, height) = canvas_viewport::canvas_size(&canvas);
         let zoom = self.viewport.zoom_level.get_untracked();
         leptos::batch(|| {
-            self.viewport.set_pan_offset_x.set(f64::from(canvas.width()) / 2.0 - x * zoom);
-            self.viewport.set_pan_offset_y.set(f64::from(canvas.height()) / 2.0 - y * zoom);
+            self.viewport.set_pan_offset_x.set(width / 2.0 - x * zoom);
+            self.viewport.set_pan_offset_y.set(height / 2.0 - y * zoom);
+        });
+    }
+
+    /// Zoom and pan so the whole network shows.
+    fn fit_network(&self) {
+        let Some(canvas) = self.canvas_ref.get_untracked() else { return };
+        let bounds = self.graph.with_untracked(|graph| {
+            graph.graph.node_weights().filter_map(Node::position).fold(None, |bounds, (x, y)| {
+                Some(bounds.map_or((x, y, x, y), |(min_x, min_y, max_x, max_y): (f64, f64, f64, f64)| {
+                    (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
+                }))
+            })
+        });
+        let (zoom, pan_x, pan_y) = bounds.map_or((1.0, 0.0, 0.0), |bounds| {
+            canvas_viewport::fit_view(bounds, canvas_viewport::canvas_size(&canvas), MIN_ZOOM)
+        });
+        leptos::batch(|| {
+            self.viewport.set_zoom_level.set(zoom);
+            self.viewport.set_pan_offset_x.set(pan_x);
+            self.viewport.set_pan_offset_y.set(pan_y);
         });
     }
 
@@ -1374,6 +1397,7 @@ impl InfrastructureUi {
                 }
             }
             UiAction::CenterOn { object } => self.center_on(object),
+            UiAction::ResetView => self.fit_network(),
             _ => {}
         }
     }
@@ -1628,8 +1652,7 @@ pub fn InfrastructureView(
         user_settings,
         is_capturing_shortcut,
     );
-    // No min_zoom for infrastructure view
-    canvas_viewport::setup_view_actions(&viewport, canvas_dimensions, None);
+    canvas_viewport::setup_view_actions(&viewport, canvas_dimensions, Some(MIN_ZOOM), canvas_viewport::ViewReset::ByView);
 
     // WASD continuous panning
     canvas_viewport::setup_wasd_panning(

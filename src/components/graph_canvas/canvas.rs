@@ -340,7 +340,7 @@ pub fn GraphCanvas(
         is_capturing_shortcut,
     );
     // Min zoom of 1.0 for time graph
-    canvas_viewport::setup_view_actions(&viewport, canvas_dimensions, Some(1.0));
+    canvas_viewport::setup_view_actions(&viewport, canvas_dimensions, Some(1.0), canvas_viewport::ViewReset::Origin);
 
     // Initialize viewport from saved state - only once on first mount
     let initialized = leptos::store_value(false);

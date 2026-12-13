@@ -154,7 +154,8 @@ pub enum UiAction {
     Zoom { factor: f64 },
     /// V14: stretch the graph's time axis around its centre (above 1 widens).
     SetTimeScale { factor: f64 },
-    /// V15: the active view's default zoom and position.
+    /// V15: the active view's default zoom and position: the infrastructure
+    /// view fits the whole network, the graph view goes to zoom 1.
     ResetView,
     /// V16: show one day (English name, for example "monday"), or the whole
     /// week with `null`.

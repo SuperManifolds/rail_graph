@@ -239,7 +239,7 @@ Project, trash and import notes:
 | V12 | Pan: hold Space and drag, or WASD | view-only | UiAction::Pan |
 | V13 | Zoom: mouse wheel or `=`/`-` | view-only | UiAction::Zoom |
 | V14 | Horizontal time scale `]`/`[` (graph views); wheel over time header | view-only | UiAction::SetTimeScale |
-| V15 | Reset view `R` | view-only | UiAction::ResetView |
+| V15 | Reset view `R`: the infrastructure view fits the whole network (zoom down to 0.01), the graph view goes to zoom 1 | view-only | UiAction::ResetView |
 | V16 | Filter by day (All / Mon…Sun). Also filters journeys and conflicts | view-only | UiAction::SetDayFilter |
 | V17 | Scrub visualisation time (click/drag on graph) | view-only | UiAction::SetVisualizationTime |
 | V18 | Resize station label column (graph view) | view-only (persisted via viewport) | UiAction::SetStationLabelWidth |
