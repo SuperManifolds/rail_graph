@@ -15,9 +15,11 @@ const LINE_PREFIX: &str = "line";
 const VIEW_PREFIX: &str = "view";
 const FOLDER_PREFIX: &str = "folder";
 const PROJECT_PREFIX: &str = "project";
+const DEPARTURE_PREFIX: &str = "departure";
 
 /// Id of a project object, written `node:12@3`, `edge:57@1`, `line:<uuid>`,
-/// `view:<uuid>` or `folder:<uuid>`, or of a saved project, `project:<uuid>`.
+/// `view:<uuid>`, `folder:<uuid>` or `departure:<uuid>` (a line's manual
+/// departure), or of a saved project, `project:<uuid>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ObjectId {
     /// Graph node index and generation.
@@ -29,10 +31,13 @@ pub enum ObjectId {
     Folder(Uuid),
     /// A saved project file.
     Project(Uuid),
+    /// A manual departure of a line.
+    Departure(Uuid),
 }
 
 impl ObjectId {
-    /// The kind prefix (`node`, `edge`, `line`, `view`, `folder`, `project`).
+    /// The kind prefix (`node`, `edge`, `line`, `view`, `folder`, `project`,
+    /// `departure`).
     #[must_use]
     pub fn kind(&self) -> &'static str {
         match self {
@@ -42,6 +47,7 @@ impl ObjectId {
             Self::View(_) => VIEW_PREFIX,
             Self::Folder(_) => FOLDER_PREFIX,
             Self::Project(_) => PROJECT_PREFIX,
+            Self::Departure(_) => DEPARTURE_PREFIX,
         }
     }
 }
@@ -55,6 +61,7 @@ impl fmt::Display for ObjectId {
             Self::View(id) => write!(f, "{VIEW_PREFIX}:{id}"),
             Self::Folder(id) => write!(f, "{FOLDER_PREFIX}:{id}"),
             Self::Project(id) => write!(f, "{PROJECT_PREFIX}:{id}"),
+            Self::Departure(id) => write!(f, "{DEPARTURE_PREFIX}:{id}"),
         }
     }
 }
@@ -98,6 +105,7 @@ impl FromStr for ObjectId {
             VIEW_PREFIX => parse_uuid(text, rest).map(Self::View),
             FOLDER_PREFIX => parse_uuid(text, rest).map(Self::Folder),
             PROJECT_PREFIX => parse_uuid(text, rest).map(Self::Project),
+            DEPARTURE_PREFIX => parse_uuid(text, rest).map(Self::Departure),
             _ => Err(ObjectIdParseError(format!(
                 "'{text}' (unknown kind '{kind}')"
             ))),
@@ -127,8 +135,8 @@ impl schemars::JsonSchema for ObjectId {
     fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "pattern": "^((node|edge):[0-9]+@[0-9]+|(line|view|folder|project):[0-9a-fA-F-]{36})$",
-            "description": "Object id: node:<index>@<generation>, edge:<index>@<generation>, line:<uuid>, view:<uuid>, folder:<uuid> or project:<uuid>. Read tools return current ids."
+            "pattern": "^((node|edge):[0-9]+@[0-9]+|(line|view|folder|project|departure):[0-9a-fA-F-]{36})$",
+            "description": "Object id: node:<index>@<generation>, edge:<index>@<generation>, line:<uuid>, view:<uuid>, folder:<uuid>, departure:<uuid> or project:<uuid>. Read tools return current ids."
         })
     }
 }

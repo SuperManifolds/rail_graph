@@ -178,7 +178,7 @@ Project, trash and import notes:
 | S44 | Auto: return first departure | data-changing | ScheduleOp::SetAutoSchedule |
 | S45 | Auto: last departure | data-changing | ScheduleOp::SetAutoSchedule |
 | S46 | Auto: return last departure | data-changing | ScheduleOp::SetAutoSchedule |
-| S47 | Manual: add departure (defaults to the forward route's endpoints, all days) | data-changing | ScheduleOp::AddManualDeparture |
+| S47 | Manual: add departure (from the forward route's first station to its last in travel order, all days; returns `departure:<uuid>`) | data-changing | ScheduleOp::AddManualDeparture |
 | S48 | Manual: edit departure time | data-changing | ScheduleOp::UpdateManualDeparture |
 | S49 | Manual: from station | data-changing | ScheduleOp::UpdateManualDeparture |
 | S50 | Manual: to station | data-changing | ScheduleOp::UpdateManualDeparture |

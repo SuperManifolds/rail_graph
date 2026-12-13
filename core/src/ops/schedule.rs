@@ -10,7 +10,10 @@ use super::line::{
 };
 use super::{ApplyCtx, ObjectId, OpError, OpOutcome};
 use crate::constants::DEFAULT_DEPARTURE_TIME;
-use crate::models::{DaysOfWeek, Line, ManualDeparture, Project, ScheduleMode, Tracks};
+use crate::import::nimby::segment_destinations;
+use crate::models::{
+    DaysOfWeek, Line, ManualDeparture, Project, RailwayGraph, RouteSegment, ScheduleMode, Tracks,
+};
 
 /// Node a new manual departure starts at when the forward route is empty.
 const FALLBACK_FROM_NODE: usize = 0;
@@ -106,13 +109,15 @@ pub enum ScheduleOp {
         line: ObjectId,
         field: AutoScheduleField,
     },
-    /// Add a departure over the forward route's endpoints on all days, at
-    /// `time_s` or 08:00.
+    /// Add a departure from the forward route's first station to its last,
+    /// in travel order, on all days, at `time_s` or 08:00. Its id is in
+    /// `created`.
     AddManualDeparture {
         line: ObjectId,
         time_s: Option<i64>,
     },
-    /// `departure` is the manual departure's UUID.
+    /// `departure` is the manual departure's id, `departure:<uuid>` or the
+    /// bare UUID.
     UpdateManualDeparture {
         line: ObjectId,
         departure: String,
@@ -175,9 +180,10 @@ pub fn day_names(days: DaysOfWeek) -> Vec<String> {
 }
 
 fn departure_uuid(departure: &str) -> Result<uuid::Uuid, OpError> {
-    uuid::Uuid::parse_str(departure).map_err(|_| {
+    let bare = departure.strip_prefix("departure:").unwrap_or(departure);
+    uuid::Uuid::parse_str(bare).map_err(|_| {
         OpError::InvalidArgument(format!(
-            "'{departure}' is not a manual departure id (a UUID)"
+            "'{departure}' is not a manual departure id (departure:<uuid> or a UUID)"
         ))
     })
 }
@@ -305,15 +311,13 @@ fn add_manual_departure(
         .unwrap_or(DEFAULT_DEPARTURE_TIME);
     let graph = &project.graph;
     let line = line_mut(&mut project.lines, id)?;
-    let endpoints = |segment: Option<&crate::models::RouteSegment>| {
-        segment.and_then(|s| graph.get_track_endpoints(EdgeIndex::new(s.edge_index)))
-    };
-    let from_station = endpoints(line.forward_route.first())
-        .map_or_else(|| NodeIndex::new(FALLBACK_FROM_NODE), |(from, _)| from);
-    let to_station = endpoints(line.forward_route.last())
-        .map_or_else(|| NodeIndex::new(FALLBACK_TO_NODE), |(_, to)| to);
+    let (from_station, to_station) = route_ends(&line.forward_route, graph).unwrap_or((
+        NodeIndex::new(FALLBACK_FROM_NODE),
+        NodeIndex::new(FALLBACK_TO_NODE),
+    ));
+    let departure_id = uuid::Uuid::new_v4();
     line.manual_departures.push(ManualDeparture {
-        id: uuid::Uuid::new_v4(),
+        id: departure_id,
         time,
         from_station,
         to_station,
@@ -323,7 +327,19 @@ fn add_manual_departure(
         repeat_until: None,
         external_ref: None,
     });
-    Ok(line_changed(id, None))
+    Ok(OpOutcome {
+        created: vec![ObjectId::Departure(departure_id)],
+        ..line_changed(id, None)
+    })
+}
+
+/// The stations a route starts and ends at, in its direction of travel.
+fn route_ends(route: &[RouteSegment], graph: &RailwayGraph) -> Option<(NodeIndex, NodeIndex)> {
+    let destinations = segment_destinations(route, graph);
+    let (a, b) = graph.get_track_endpoints(EdgeIndex::new(route.first()?.edge_index))?;
+    let first_arrival = (*destinations.first()?)?;
+    let start = if first_arrival == a { b } else { a };
+    Some((start, (*destinations.last()?)?))
 }
 
 fn update_manual_departure(
@@ -513,6 +529,45 @@ mod tests {
         assert_eq!(Some(departures[0].to_station), voss);
         assert_eq!(departures[0].days_of_week, DaysOfWeek::ALL_DAYS);
         assert_eq!(departures[1].time, at(7 * 3600));
+    }
+
+    #[test]
+    fn add_manual_departure_follows_a_route_run_against_its_edges() {
+        let mut project = fixture();
+        let myrdal = project.graph.get_station_index("Myrdal").expect("Myrdal");
+        let arna = project.graph.get_station_index("Arna").expect("Arna");
+        let mut line = Line::create_from_ids(&["R11".to_string()], 1).remove(0);
+        assert!(line.create_route_between_stations(
+            myrdal,
+            arna,
+            &project.graph,
+            crate::models::RouteDirection::Forward,
+            project.settings.track_handedness,
+        ));
+        let id = ObjectId::Line(line.id);
+        project.lines.push(line);
+
+        let outcome = run(
+            &mut project,
+            &ScheduleOp::AddManualDeparture { line: id, time_s: None },
+        )
+        .expect("add");
+
+        let departure = &project.lines[1].manual_departures[0];
+        assert_eq!(departure.from_station, myrdal);
+        assert_eq!(departure.to_station, arna);
+        assert_eq!(outcome.created, vec![ObjectId::Departure(departure.id)]);
+        let created = outcome.created[0].to_string();
+        run(
+            &mut project,
+            &ScheduleOp::UpdateManualDeparture {
+                line: id,
+                departure: created,
+                field: ManualDepartureField::TimeS(9 * 3600),
+            },
+        )
+        .expect("update by departure id");
+        assert_eq!(project.lines[1].manual_departures[0].time, at(9 * 3600));
     }
 
     #[test]

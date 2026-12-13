@@ -1416,13 +1416,13 @@ fn update_existing_line(
     }
     apply_preserved_waits(&mut forward.segments, graph, &wait_time_map);
 
-    let (return_route, return_route_first_wait) =
+    let (return_route, return_route_first_wait, return_start, return_ends) =
         match build_return(nimby_line, &line_stops, data, config, graph, edge_map)? {
             Some(mut back) => {
                 apply_preserved_waits(&mut back.segments, graph, &wait_time_map);
-                (back.segments, back.first_wait)
+                (back.segments, back.first_wait, Some(back.start_stop), Some(back.ends))
             }
-            None => (Vec::new(), Duration::zero()),
+            None => (Vec::new(), Duration::zero(), None, None),
         };
 
     // Update the existing line with new routes while preserving other properties
@@ -1434,7 +1434,20 @@ fn update_existing_line(
     existing_line.return_turnaround = line_stops.turnaround.is_some();
     existing_line.external_id = Some(nimby_line.id.clone());
     existing_line.external_template = stop_template(nimby_line);
-    existing_line.external_baseline = None;
+
+    // The game's runs replace the departures an earlier import made.
+    // Departures added by hand carry no run reference and stay.
+    existing_line
+        .manual_departures
+        .retain(|departure| departure.external_ref.is_none());
+    let ends = RouteEnds {
+        forward: forward.ends,
+        return_: return_ends,
+    };
+    let schedule =
+        import_schedule_for_line(existing_line, nimby_line, &line_stops, &ends, data, graph);
+    existing_line.external_baseline =
+        external_baseline(existing_line, graph, forward.start_stop, return_start, schedule);
 
     Ok(())
 }

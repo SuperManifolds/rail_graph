@@ -53,7 +53,10 @@ impl Highlights {
                 ObjectId::Line(line) => {
                     highlights.lines.insert(*line);
                 }
-                ObjectId::View(_) | ObjectId::Folder(_) | ObjectId::Project(_) => {}
+                ObjectId::View(_)
+                | ObjectId::Folder(_)
+                | ObjectId::Project(_)
+                | ObjectId::Departure(_) => {}
             }
         }
         highlights

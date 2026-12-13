@@ -40,7 +40,9 @@ pub struct NimbyImportOptions {
     #[serde(default = "default_true")]
     pub schedules: bool,
     /// With `schedules`, update existing lines that have the same code
-    /// instead of adding new ones.
+    /// instead of adding new ones. An updated line takes its routes and
+    /// runs from the export: departures from an earlier import are replaced,
+    /// and manual departures added by hand stay.
     #[serde(default)]
     pub update_existing: bool,
 }
@@ -157,6 +159,16 @@ fn lines_added(project: &mut Project, lines: Vec<Line>, mut changed: FieldSet) -
     }
 }
 
+/// The lines in `after` that differ from their copy in `before`.
+fn lines_changed(before: &[Line], after: &[Line]) -> Vec<ObjectId> {
+    after
+        .iter()
+        .zip(before)
+        .filter(|(now, was)| now != was)
+        .map(|(now, _)| ObjectId::Line(now.id))
+        .collect()
+}
+
 /// Lay the imported stations out from their NIMBY coordinates, keeping
 /// stations that already have a position.
 fn layout_from_coordinates(project: &mut Project, data: &NimbyImportData) {
@@ -220,14 +232,18 @@ fn import_nimby(
     let mut outcome = if options.schedules {
         let config = options.config(project, false);
         let existing = project.lines.len();
+        let before = config.update_existing.then(|| project.lines.clone());
         let updated = config.update_existing.then_some(&mut project.lines);
         let lines = import_nimby_lines(&data, &config, &mut project.graph, existing, updated)
             .map_err(OpError::InvalidArgument)?;
         changed |= FieldSet::GRAPH;
-        if config.update_existing {
+        let updated_ids = before.map_or_else(Vec::new, |before| lines_changed(&before, &project.lines));
+        if !updated_ids.is_empty() {
             changed |= FieldSet::LINES;
         }
-        lines_added(project, lines, changed)
+        let mut outcome = lines_added(project, lines, changed);
+        outcome.touched.extend(updated_ids);
+        outcome
     } else {
         OpOutcome::changed(changed)
     };
@@ -727,6 +743,65 @@ mod tests {
             .expect("the Bergen - Arna short run is a manual departure");
         assert_eq!(partial.external_ref, Some(run_ref("0x1dc1e0e", 1, (0, 1))));
         assert_eq!(line(&project, "0x11").external_departures.len(), 2);
+    }
+
+    #[test]
+    fn a_schedule_update_replaces_imported_departures_and_keeps_hand_made_ones() {
+        let (mut project, _) = import_with_sidecar(&bergensbanen_files(BERGENSBANEN_SIDECAR));
+        let r40_id = line(&project, "0x10").id;
+        let r40_index = project.lines.iter().position(|l| l.id == r40_id).expect("R40");
+        let hand_made = crate::models::ManualDeparture {
+            id: uuid::Uuid::new_v4(),
+            train_number: Some("R40 extra".to_string()),
+            external_ref: None,
+            ..project.lines[r40_index].manual_departures[0].clone()
+        };
+        project.lines[r40_index].manual_departures.push(hand_made.clone());
+
+        // The game drops R40 02's short Bergen - Arna run.
+        let mut export: serde_json::Value =
+            serde_json::from_str(BERGENSBANEN_EXPORT).expect("fixture");
+        let runs = export
+            .as_array_mut()
+            .and_then(|records| {
+                records.iter_mut().find_map(|record| {
+                    record["shifts"]
+                        .as_array_mut()?
+                        .iter_mut()
+                        .find(|shift| shift["id"] == "0x1dc1e0e")
+                })
+            })
+            .and_then(|shift| shift["runs"].as_array_mut())
+            .expect("R40 02's runs");
+        assert_eq!(runs.len(), 2);
+        runs.truncate(1);
+        let files = MemoryFiles(HashMap::from([(
+            "update.json".to_string(),
+            export.to_string(),
+        )]));
+        let op = ImportOp::ImportNimby {
+            path: "update.json".to_string(),
+            options: NimbyImportOptions {
+                infrastructure: false,
+                update_existing: true,
+                ..NimbyImportOptions::default()
+            },
+            sidecar_path: None,
+        };
+        let outcome = run(&mut project, &op, &files).expect("update");
+
+        let r40 = &project.lines[r40_index];
+        let numbers: Vec<_> = r40
+            .manual_departures
+            .iter()
+            .map(|d| d.train_number.as_deref())
+            .collect();
+        assert_eq!(numbers, vec![Some("R40 extra")]);
+        assert_eq!(r40.manual_departures[0], hand_made);
+        assert_eq!(r40.external_departures.len(), 2);
+        assert!(r40.external_baseline.is_some());
+        assert!(outcome.touched.contains(&ObjectId::Line(r40_id)));
+        assert!(outcome.created.is_empty());
     }
 
     #[test]
