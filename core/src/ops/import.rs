@@ -200,7 +200,7 @@ fn apply_sidecar_stations_and_lines(
     report: &mut SidecarReport,
 ) {
     nimby_sidecar::apply_stations(&mut project.graph, sidecar, report);
-    nimby_sidecar::apply_lines(&mut project.lines, sidecar, report);
+    nimby_sidecar::apply_lines(&mut project.lines, &project.graph, sidecar, report);
 }
 
 fn import_nimby(

@@ -146,7 +146,8 @@ sidecar was read alongside. The importer warns when they differ.
   "code": "R10",
   "train_length_m": 214.6,
   "min_turnaround_s": 300,
-  "trains": 12
+  "trains": 12,
+  "tracks": [{ "from": "0x3001", "to": "0x3002", "km": 12.7, "nth": 1 }]
 }
 ```
 
@@ -154,6 +155,13 @@ sidecar was read alongside. The importer warns when they differ.
 - `min_turnaround_s`: optional; default 300 s in Rail Graph.
 - `trains`: the number of trains the save has on the line's shifts, so the solver's fleet count
   can be compared with what exists.
+- `tracks` (optional): the track the line uses between two of its stops. `from` and `to` are
+  NIMBY station ids of consecutive stops in travel order, so each direction has its own entries.
+  `nth` counts the tracks usable in the direction of travel from 0, clamped to the last one. `km`
+  (default 0) is measured along the line's path from `from` and goes to the nearest section
+  boundary; the entry applies from there to the next entry for the same pair, or to `to`. Several
+  entries per pair are allowed. Sections before a pair's first entry, and pairs not listed, keep
+  their track. An entry for a pair the line does not run gives a warning.
 
 ## How Rail Graph applies it (agreed 2026-12-11)
 

@@ -177,6 +177,22 @@ pub struct SidecarLine {
     pub min_turnaround_s: Option<i64>,
     #[serde(default)]
     pub trains: Option<u32>,
+    #[serde(default)]
+    pub tracks: Vec<SidecarTrackChoice>,
+}
+
+/// The track a line uses between two of its stops, from `km` along its
+/// path from `from` to the next choice for the pair or to `to`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SidecarTrackChoice {
+    /// NIMBY station id of the stop the line leaves.
+    pub from: String,
+    /// NIMBY station id of the next stop, in travel order.
+    pub to: String,
+    #[serde(default)]
+    pub km: f64,
+    /// Which of the tracks usable in the line's direction, from 0.
+    pub nth: usize,
 }
 
 /// What applying a sidecar did, and what it could not use.
@@ -193,6 +209,8 @@ pub struct SidecarReport {
     pub edges_retracked: usize,
     pub platforms_matched: usize,
     pub lines_matched: usize,
+    /// Route segments given a track by `lines[].tracks`.
+    pub tracks_chosen: usize,
     /// Edges of the importer's path from a section end to a branch station
     /// removed once their lines run through the junction.
     pub direct_edges_removed: usize,
@@ -206,7 +224,7 @@ impl SidecarReport {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "sections={} loops_replaced={} loops_inserted={} junctions_inserted={} branches={} direct_edges_removed={} direct_nodes_removed={} blocks={} edges_retracked={} platforms={} lines={} warnings={}",
+            "sections={} loops_replaced={} loops_inserted={} junctions_inserted={} branches={} direct_edges_removed={} direct_nodes_removed={} blocks={} edges_retracked={} platforms={} lines={} tracks_chosen={} warnings={}",
             self.sections_applied,
             self.loops_replaced,
             self.loops_inserted,
@@ -218,6 +236,7 @@ impl SidecarReport {
             self.edges_retracked,
             self.platforms_matched,
             self.lines_matched,
+            self.tracks_chosen,
             self.warnings.len()
         )
     }
@@ -1333,7 +1352,12 @@ pub fn apply_stations(graph: &mut RailwayGraph, sidecar: &Sidecar, report: &mut 
 }
 
 /// Set train length, turnaround and fleet on lines by NIMBY line id.
-pub fn apply_lines(lines: &mut [Line], sidecar: &Sidecar, report: &mut SidecarReport) {
+pub fn apply_lines(
+    lines: &mut [Line],
+    graph: &RailwayGraph,
+    sidecar: &Sidecar,
+    report: &mut SidecarReport,
+) {
     let by_id: HashMap<&str, &SidecarLine> = sidecar
         .lines
         .iter()
@@ -1353,6 +1377,13 @@ pub fn apply_lines(lines: &mut [Line], sidecar: &Sidecar, report: &mut SidecarRe
         if sidecar_line.trains.is_some() {
             line.fleet_in_save = sidecar_line.trains;
         }
+        let unused = choose_tracks(line, graph, &sidecar_line.tracks, report);
+        let pairs: Vec<String> = unused
+            .iter()
+            .map(|choice| format!("{} {} -> {}", sidecar_line.id, choice.from, choice.to))
+            .collect();
+        let pairs: Vec<&str> = pairs.iter().map(String::as_str).collect();
+        report.warn_ids("sidecar track choices name stop pairs their line does not run", &pairs);
         matched.insert(sidecar_line.id.as_str());
         report.lines_matched += 1;
     }
@@ -1363,6 +1394,131 @@ pub fn apply_lines(lines: &mut [Line], sidecar: &Sidecar, report: &mut SidecarRe
         .filter(|id| !matched.contains(id))
         .collect();
     report.warn_ids("sidecar lines are not in the project", &missing);
+}
+
+/// Give each section of `line` between two stops the track `choices` name
+/// for that stop pair, and return the choices for pairs the line does not
+/// run. A choice's `km` goes to the nearest section boundary of the pair's
+/// path.
+fn choose_tracks<'a>(
+    line: &mut Line,
+    graph: &RailwayGraph,
+    choices: &'a [SidecarTrackChoice],
+    report: &mut SidecarReport,
+) -> Vec<&'a SidecarTrackChoice> {
+    if choices.is_empty() {
+        return Vec::new();
+    }
+    let mut used = vec![false; choices.len()];
+    for route in [&mut line.forward_route, &mut line.return_route] {
+        for leg in route_legs(route, graph) {
+            let (Some(from), Some(to)) = (station_id(graph, leg.from), station_id(graph, leg.to)) else {
+                continue;
+            };
+            let mut picks: Vec<(usize, f64, usize)> = Vec::new();
+            for (index, choice) in choices.iter().enumerate() {
+                if choice.from == from && choice.to == to {
+                    used[index] = true;
+                    picks.push((nearest_boundary(&leg.starts_km, choice.km), choice.km, choice.nth));
+                }
+            }
+            picks.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            for (position, step) in leg.steps.iter().enumerate() {
+                let Some(&(_, _, nth)) = picks.iter().rev().find(|(boundary, _, _)| *boundary <= position) else {
+                    continue;
+                };
+                if let Some(track) = nth_usable_track(graph, step.edge, step.backward, nth) {
+                    route[step.segment].track_index = track;
+                    report.tracks_chosen += 1;
+                }
+            }
+        }
+    }
+    choices
+        .iter()
+        .zip(used)
+        .filter(|(_, used)| !used)
+        .map(|(choice, _)| choice)
+        .collect()
+}
+
+/// One section of a leg: its route segment, edge and travel direction.
+struct LegStep {
+    segment: usize,
+    edge: EdgeIndex,
+    backward: bool,
+}
+
+/// The part of a route between two stops.
+struct RouteLeg {
+    from: NodeIndex,
+    to: NodeIndex,
+    steps: Vec<LegStep>,
+    /// Distance from `from` to the start of each step, then to `to`.
+    starts_km: Vec<f64>,
+}
+
+/// The legs of `route` between its stops: its first node and each node a
+/// segment with a NIMBY stop arrives at.
+fn route_legs(route: &[RouteSegment], graph: &RailwayGraph) -> Vec<RouteLeg> {
+    let destinations = segment_destinations(route, graph);
+    let Some(first) = route.first().zip(destinations.first().copied().flatten()).and_then(|(segment, to)| {
+        let (source, target) = graph.graph.edge_endpoints(EdgeIndex::new(segment.edge_index))?;
+        Some(if to == target { source } else { target })
+    }) else {
+        return Vec::new();
+    };
+    let mut legs = Vec::new();
+    let mut at = first;
+    let mut leg = RouteLeg { from: first, to: first, steps: Vec::new(), starts_km: vec![0.0] };
+    for (index, (segment, to)) in route.iter().zip(destinations).enumerate() {
+        let edge = EdgeIndex::new(segment.edge_index);
+        let (Some(to), Some((source, _))) = (to, graph.graph.edge_endpoints(edge)) else {
+            return legs;
+        };
+        let distance = graph.graph.edge_weight(edge).and_then(|s| s.distance).unwrap_or(0.0);
+        leg.steps.push(LegStep { segment: index, edge, backward: source != at });
+        leg.starts_km.push(leg.starts_km.last().copied().unwrap_or(0.0) + distance);
+        at = to;
+        if segment.external_stop_idx.is_some() {
+            leg.to = to;
+            let next = RouteLeg { from: to, to, steps: Vec::new(), starts_km: vec![0.0] };
+            legs.push(std::mem::replace(&mut leg, next));
+        }
+    }
+    legs
+}
+
+/// The NIMBY id of the station at `node`.
+fn station_id(graph: &RailwayGraph, node: NodeIndex) -> Option<&str> {
+    graph.graph[node].as_station()?.external_id.as_deref()
+}
+
+/// The index in `boundaries` nearest to `km`.
+fn nearest_boundary(boundaries: &[f64], km: f64) -> usize {
+    boundaries
+        .iter()
+        .enumerate()
+        .min_by(|a, b| (a.1 - km).abs().total_cmp(&(b.1 - km).abs()))
+        .map_or(0, |(index, _)| index)
+}
+
+/// The `nth` track of `edge` usable travelling backward (target to
+/// source) or forward, clamped to the last such track.
+fn nth_usable_track(graph: &RailwayGraph, edge: EdgeIndex, backward: bool, nth: usize) -> Option<usize> {
+    let usable: Vec<usize> = graph
+        .graph
+        .edge_weight(edge)?
+        .tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, track)| {
+            track.direction == TrackDirection::Bidirectional
+                || track.direction == if backward { TrackDirection::Backward } else { TrackDirection::Forward }
+        })
+        .map(|(index, _)| index)
+        .collect();
+    usable.get(nth.min(usable.len().checked_sub(1)?)).copied()
 }
 
 #[cfg(test)]
@@ -1438,6 +1594,61 @@ mod tests {
         ];
         project.lines.push(line);
         (project, [arna, dale, voss])
+    }
+
+    #[test]
+    fn track_choices_pick_the_nth_track_for_the_direction_from_their_km() {
+        // Oslo S - Lillestrøm on four tracks (two each way), split 8.6 km
+        // out by a loop node.
+        let mut project = Project::empty();
+        let oslo = add_station(&mut project, "Oslo S", "0x1", 0.0);
+        let lillestrom = add_station(&mut project, "Lillestrøm", "0x2", 500.0);
+        let split = passing_loop(&mut project, 400.0);
+        let four = || {
+            [TrackDirection::Forward, TrackDirection::Forward, TrackDirection::Backward, TrackDirection::Backward]
+                .into_iter()
+                .map(|direction| Track { direction })
+                .collect::<Vec<_>>()
+        };
+        let outer = project.graph.add_track(oslo, split, four(), Some(8.6));
+        let inner = project.graph.add_track(split, lillestrom, four(), Some(1.4));
+        let mut line = Line::create_from_ids(&["R14".to_string()], 0).remove(0);
+        line.external_id = Some("0x14".to_string());
+        line.forward_route = vec![segment(outer, 0, None), segment(inner, 60, Some(1))];
+        line.return_route = vec![segment(inner, 0, None), segment(outer, 60, Some(3))];
+        project.lines.push(line);
+        let choice = |from: &str, to: &str, km: f64, nth: usize| SidecarTrackChoice {
+            from: from.to_string(),
+            to: to.to_string(),
+            km,
+            nth,
+        };
+        let sidecar = Sidecar {
+            lines: vec![SidecarLine {
+                id: "0x14".to_string(),
+                train_length_m: None,
+                min_turnaround_s: None,
+                trains: None,
+                tracks: vec![
+                    // The second track toward Lillestrøm on the last 1.4 km.
+                    choice("0x1", "0x2", 8.5, 1),
+                    // The second track back from Lillestrøm all the way.
+                    choice("0x2", "0x1", 0.0, 1),
+                    choice("0x1", "0x9", 0.0, 1),
+                ],
+            }],
+            ..Sidecar::default()
+        };
+        let mut report = SidecarReport::default();
+        apply_lines(&mut project.lines, &project.graph, &sidecar, &mut report);
+
+        let tracks = |route: &[RouteSegment]| route.iter().map(|s| s.track_index).collect::<Vec<_>>();
+        let line = &project.lines[0];
+        assert_eq!(tracks(&line.forward_route), [0, 1], "km 8.5 goes to the boundary at 8.6");
+        assert_eq!(tracks(&line.return_route), [3, 3], "the second of the backward tracks");
+        assert_eq!(report.tracks_chosen, 3);
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(report.warnings[0].contains("0x14 0x1 -> 0x9"), "{:?}", report.warnings);
     }
 
     fn edge(graph: &RailwayGraph, from: NodeIndex, to: NodeIndex) -> EdgeIndex {
