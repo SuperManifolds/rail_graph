@@ -274,6 +274,10 @@ pub struct Line {
     /// order, each direction with its own entries.
     #[serde(default)]
     pub path_segments: Vec<PathSegment>,
+    /// The track segments a train of the line stands on at each stop where
+    /// it stands: from its front at the stop point back by its length.
+    #[serde(default)]
+    pub stop_segments: Vec<StopSegments>,
 }
 
 /// A NIMBY Rails path signal and the stretch it reserves: a train passing
@@ -313,6 +317,18 @@ pub struct PathSegment {
     /// Track near a stop with alternative platforms, where the game picks a
     /// free platform: no train waits for it.
     pub alt: bool,
+}
+
+/// The track segments a train stands on at one of its line's stops.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StopSegments {
+    /// Index of the stop in the NIMBY line's stops.
+    pub stop: usize,
+    /// NIMBY station id of the stop.
+    pub station: String,
+    /// First and last position in the line's `path_segments`, both
+    /// included.
+    pub segments: (usize, usize),
 }
 
 /// A point on a line's path between two consecutive stops.
@@ -547,6 +563,7 @@ impl Line {
                     external_baseline: None,
                     path_blocks: Vec::new(),
                     path_segments: Vec::new(),
+                    stop_segments: Vec::new(),
                 }
             })
             .collect()
@@ -1545,6 +1562,7 @@ mod tests {
             external_baseline: None,
             path_blocks: Vec::new(),
             path_segments: Vec::new(),
+            stop_segments: Vec::new(),
         };
 
         assert!(line.uses_edge(1));
@@ -1592,6 +1610,7 @@ mod tests {
             external_baseline: None,
             path_blocks: Vec::new(),
             path_segments: Vec::new(),
+            stop_segments: Vec::new(),
         };
 
         assert!(line.uses_any_edge(&[1, 5, 6]));
@@ -1642,6 +1661,7 @@ mod tests {
             external_baseline: None,
             path_blocks: Vec::new(),
             path_segments: Vec::new(),
+            stop_segments: Vec::new(),
         };
 
         // Simulate deleting a station that used edges 1 and 2, creating bypass edge 10
@@ -1703,6 +1723,7 @@ mod tests {
             external_baseline: None,
             path_blocks: Vec::new(),
             path_segments: Vec::new(),
+            stop_segments: Vec::new(),
         };
 
         // Remove edge 1 but no bypass mapping
@@ -1774,6 +1795,7 @@ mod tests {
             external_baseline: None,
             path_blocks: Vec::new(),
             path_segments: Vec::new(),
+            stop_segments: Vec::new(),
         };
 
         line.fix_track_indices_after_change(edge.index(), 2, &graph);
@@ -1890,6 +1912,7 @@ mod tests {
             external_baseline: None,
             path_blocks: Vec::new(),
             path_segments: Vec::new(),
+            stop_segments: Vec::new(),
         }
     }
 
@@ -2045,6 +2068,7 @@ mod tests {
             external_baseline: None,
             path_blocks: Vec::new(),
             path_segments: Vec::new(),
+            stop_segments: Vec::new(),
         };
 
         // Delete the direct edge B -> C
@@ -2108,6 +2132,7 @@ mod tests {
             external_baseline: None,
             path_blocks: Vec::new(),
             path_segments: Vec::new(),
+            stop_segments: Vec::new(),
         };
 
         // Delete the edge

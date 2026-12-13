@@ -1169,6 +1169,7 @@ mod tests {
             external_baseline: None,
             path_blocks: Vec::new(),
             path_segments: Vec::new(),
+            stop_segments: Vec::new(),
         }
     }
 
@@ -1668,6 +1669,7 @@ mod tests {
             external_baseline: None,
             path_blocks: Vec::new(),
             path_segments: Vec::new(),
+            stop_segments: Vec::new(),
         };
 
         let journeys = TrainJourney::generate_journeys(&[line], &graph, None);
@@ -1728,6 +1730,18 @@ mod tests {
         let edge_de = graph.graph.find_edge(station_d, station_e).expect("edge exists");
         let edge_ef = graph.graph.find_edge(station_e, station_f).expect("edge exists");
 
+        // Each segment waits 30 s; `None` is a gap in the travel times.
+        let gap_segment = |edge: petgraph::stable_graph::EdgeIndex, duration: Option<Duration>| RouteSegment {
+            edge_index: edge.index(),
+            track_index: 0,
+            origin_platform: 0,
+            destination_platform: 0,
+            duration,
+            wait_time: Duration::seconds(30),
+            external_stop_idx: None,
+            alternative_platforms: crate::models::AlternativePlatforms::default(),
+        };
+
         // Create a line with gaps in travel times
         // Forward: A->B (12 min covering A->B, B->C, C->D), D->E (None), E->F (8 min covering E->F)
         let mut line = Line {
@@ -1737,56 +1751,11 @@ mod tests {
             thickness: TEST_THICKNESS,
             visible: true,
             forward_route: vec![
-                RouteSegment {
-                    edge_index: edge_ab.index(),
-                    track_index: 0,
-                    origin_platform: 0,
-                    destination_platform: 0,
-                    duration: Some(Duration::minutes(12)), // Covers segments 0, 1, 2
-                    wait_time: Duration::seconds(30),
-                    external_stop_idx: None,
-                    alternative_platforms: crate::models::AlternativePlatforms::default(),
-                },
-                RouteSegment {
-                    edge_index: edge_bc.index(),
-                    track_index: 0,
-                    origin_platform: 0,
-                    destination_platform: 0,
-                    duration: None, // Gap
-                    wait_time: Duration::seconds(30),
-                    external_stop_idx: None,
-                    alternative_platforms: crate::models::AlternativePlatforms::default(),
-                },
-                RouteSegment {
-                    edge_index: edge_cd.index(),
-                    track_index: 0,
-                    origin_platform: 0,
-                    destination_platform: 0,
-                    duration: None, // Gap
-                    wait_time: Duration::seconds(30),
-                    external_stop_idx: None,
-                    alternative_platforms: crate::models::AlternativePlatforms::default(),
-                },
-                RouteSegment {
-                    edge_index: edge_de.index(),
-                    track_index: 0,
-                    origin_platform: 0,
-                    destination_platform: 0,
-                    duration: Some(Duration::minutes(6)), // Covers segments 3, 4
-                    wait_time: Duration::seconds(30),
-                    external_stop_idx: None,
-                    alternative_platforms: crate::models::AlternativePlatforms::default(),
-                },
-                RouteSegment {
-                    edge_index: edge_ef.index(),
-                    track_index: 0,
-                    origin_platform: 0,
-                    destination_platform: 0,
-                    duration: None, // Gap
-                    wait_time: Duration::seconds(30),
-                    external_stop_idx: None,
-                    alternative_platforms: crate::models::AlternativePlatforms::default(),
-                },
+                gap_segment(edge_ab, Some(Duration::minutes(12))), // Covers segments 0, 1, 2
+                gap_segment(edge_bc, None), // Gap
+                gap_segment(edge_cd, None), // Gap
+                gap_segment(edge_de, Some(Duration::minutes(6))), // Covers segments 3, 4
+                gap_segment(edge_ef, None), // Gap
             ],
             return_route: vec![],
             first_departure: BASE_DATE.and_hms_opt(8, 0, 0).expect("valid time"),
@@ -1818,6 +1787,7 @@ mod tests {
             external_baseline: None,
             path_blocks: Vec::new(),
             path_segments: Vec::new(),
+            stop_segments: Vec::new(),
         };
 
         // Apply sync to create return route
@@ -2025,6 +1995,7 @@ mod tests {
             external_baseline: None,
             path_blocks: Vec::new(),
             path_segments: Vec::new(),
+            stop_segments: Vec::new(),
         };
 
         line.apply_route_sync_if_enabled();

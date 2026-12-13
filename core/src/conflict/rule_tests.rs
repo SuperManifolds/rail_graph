@@ -1678,7 +1678,7 @@ impl Romeriksporten {
         } else {
             Vec::new()
         };
-        ResolvedPaths { segments, blocks }
+        ResolvedPaths { segments, blocks, stands: Vec::new() }
     }
 
     /// The context with the westbound segments on `lines`, their signals
@@ -1835,7 +1835,7 @@ fn a_train_does_not_wait_for_a_segment_near_a_stop_with_alternative_platforms() 
 
 /// Line `line`'s track segments `segments` and no signals.
 fn unsignalled(ctx: &mut SerializableConflictContext, line: uuid::Uuid, segments: Vec<ResolvedPathSegment>) {
-    ctx.path_blocks.insert(line, ResolvedPaths { segments, blocks: Vec::new() });
+    ctx.path_blocks.insert(line, ResolvedPaths { segments, blocks: Vec::new(), stands: Vec::new() });
     ctx.train_lengths_m.insert(line, PATH_TRAIN_M);
 }
 
@@ -1948,6 +1948,107 @@ fn a_segment_that_is_a_point_at_a_station_is_held_while_the_train_stands_there()
         let waits: Vec<i64> = waits_of(&conflicts, "R13 1340").iter().map(|c| c.overlap_s).collect();
         assert_eq!(waits, [72], "{conflicts:#?}");
     }
+}
+
+/// R15, 300 m long, stands at Bryn 12:40-12:42 (or, when `ends_at_bryn`,
+/// ends its run there, its platform segment ending at Bryn, and stays
+/// until 12:50), and R13 reaches 8553.1 at 12:40:30 needing `needs`. R15's
+/// line lists the segments at `listed` as the track it stands on at Bryn,
+/// and none when that is empty. R13's waits.
+fn waits_behind_r15_at_bryn(listed: &[usize], ends_at_bryn: bool, needs: &[usize]) -> Vec<i64> {
+    let net = romeriksporten();
+    let (r15, r13) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let standing = if ends_at_bryn {
+        journey(
+            "R15 2130",
+            r15,
+            true,
+            &[
+                (net.lillestrom, at(12, 30, 0), at(12, 30, 0)),
+                (net.bryn, at(12, 40, 0), at(12, 50, 0)),
+            ],
+            vec![leg(net.tunnel, 0, 0, 0)],
+        )
+    } else {
+        net.west("R15 2130", r15, at(12, 30, 0), 120)
+    };
+    let journeys = vec![standing, net.west("R13 1339", r13, at(12, 39, 30), 60)];
+    let mut ctx = net.context(&[r15, r13], &[r13]);
+    ctx.train_lengths_m.insert(r15, 300.0);
+    if let Some(paths) = ctx.path_blocks.get_mut(&r13) {
+        paths.blocks[0].segments = needs.to_vec();
+    }
+    if let Some(paths) = ctx.path_blocks.get_mut(&r15).filter(|_| ends_at_bryn) {
+        paths.segments[1].exit = anchor_at(net.lillestrom, net.tunnel, 1.0);
+    }
+    if let Some(paths) = ctx.path_blocks.get_mut(&r15).filter(|_| !listed.is_empty()) {
+        paths.stands = vec![ResolvedStand {
+            forward: true,
+            at: anchor_at(net.lillestrom, net.tunnel, 1.0),
+            segments: listed.to_vec(),
+        }];
+    }
+    let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+    waits_of(&conflicts, "R13 1339").iter().map(|c| c.overlap_s).collect()
+}
+
+#[test]
+fn a_train_standing_at_a_stop_holds_the_track_its_line_lists_there() {
+    // Its tail leaves the platform 300 m past Bryn at 12:42:18, and the
+    // tunnel segment, which ends 260 m short of Bryn, at 12:42:02.
+    assert_eq!(waits_behind_r15_at_bryn(&[1], false, &[1]), [108]);
+    assert_eq!(waits_behind_r15_at_bryn(&[0, 1], false, &[0]), [92]);
+}
+
+#[test]
+fn a_train_standing_at_a_stop_lets_go_of_track_its_line_does_not_list_there() {
+    // The tunnel segment ends 260 m short of Bryn, under the 300 m train.
+    // Without stop segments R15 holds it until its tail leaves at 12:42:02.
+    assert!(waits_behind_r15_at_bryn(&[1], false, &[0]).is_empty());
+    assert_eq!(waits_behind_r15_at_bryn(&[], false, &[0]), [92]);
+}
+
+#[test]
+fn a_train_at_the_end_of_its_run_keeps_only_the_listed_track_until_it_leaves() {
+    assert_eq!(waits_behind_r15_at_bryn(&[1], true, &[1]), [570]);
+    assert!(waits_behind_r15_at_bryn(&[1], true, &[0]).is_empty());
+}
+
+#[test]
+fn a_train_at_its_first_stop_holds_the_listed_track_from_arriving() {
+    // R14 arrives at Bryn at 12:40 and leaves at 12:50; its tail leaves the
+    // first 400 m (id 3) at 12:50:36. R13 needs id 3 at 12:45. R14's line
+    // lists the segment at `listed` as the track it stands on at Bryn.
+    let waits = |listed: usize| {
+        let net = romeriksporten();
+        let (r14, r13) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let from_bryn = journey(
+            "R14 1450",
+            r14,
+            true,
+            &[
+                (net.bryn, at(12, 40, 0), at(12, 50, 0)),
+                (net.oslo, at(12, 54, 0), at(12, 54, 0)),
+            ],
+            vec![leg(net.city, 0, 0, 0)],
+        );
+        let journeys = vec![from_bryn, net.west("R13 1344", r13, at(12, 44, 0), 60)];
+        let mut ctx = net.context(&[r13], &[r13]);
+        let platform_end = path_segment(3, anchor_at(net.bryn, net.city, 0.0), anchor_at(net.bryn, net.city, 0.1));
+        let other = path_segment(9, anchor_at(net.bryn, net.city, 0.1), anchor_at(net.bryn, net.city, 1.0));
+        unsignalled(&mut ctx, r14, vec![platform_end, other]);
+        if let Some(paths) = ctx.path_blocks.get_mut(&r14) {
+            paths.stands = vec![ResolvedStand {
+                forward: true,
+                at: anchor_at(net.bryn, net.city, 0.0),
+                segments: vec![listed],
+            }];
+        }
+        let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+        waits_of(&conflicts, "R13 1344").iter().map(|c| c.overlap_s).collect::<Vec<_>>()
+    };
+    assert_eq!(waits(0), [336]);
+    assert!(waits(1).is_empty());
 }
 
 #[test]
@@ -2155,6 +2256,7 @@ impl Bohusbanan {
                 path_signal("8585.1", anchor_at(u, self.south, 0.0), &[self.south, self.north], &[0, 1]),
                 path_signal("1799.3", anchor_at(l, self.north, 0.0), &[self.north], &[2]),
             ],
+            stands: Vec::new(),
         }
     }
 
@@ -2172,6 +2274,7 @@ impl Bohusbanan {
                 path_signal("1802.2", anchor_at(s, self.north, 0.0), &[self.north, self.south], &[0, 1]),
                 path_signal("1795.1", anchor_at(l, self.south, 0.0), &[self.south], &[2]),
             ],
+            stands: Vec::new(),
         }
     }
 }

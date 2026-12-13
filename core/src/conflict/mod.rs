@@ -14,7 +14,7 @@ pub use group::{ConflictGroup, ConflictGroups};
 pub(crate) use path_block::place_paths;
 pub use types::{
     BlockCuts, Conflict, ConflictType, EdgeBlocks, JunctionBranch, PathAnchor, ResolvedPathBlock,
-    ResolvedPathSegment, ResolvedPaths, SerializableConflictContext, StationCrossing, StationInfo,
+    ResolvedPathSegment, ResolvedPaths, ResolvedStand, SerializableConflictContext, StationCrossing, StationInfo,
     DEFAULT_MAX_CONFLICTS,
 };
 use index::RunIndex;

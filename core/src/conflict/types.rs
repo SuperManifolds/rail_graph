@@ -348,6 +348,22 @@ pub struct ResolvedPaths {
     /// In the order of the line's `path_segments`.
     pub segments: Vec<ResolvedPathSegment>,
     pub blocks: Vec<ResolvedPathBlock>,
+    /// The track a train stands on at each stop that lists it.
+    #[serde(default)]
+    pub stands: Vec<ResolvedStand>,
+}
+
+/// The track segments a train stands on at one stop of one direction of a
+/// line's route.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedStand {
+    /// On the forward route, else on the return route.
+    pub forward: bool,
+    /// The stop: the end of the route segment arriving there (fraction 1),
+    /// or the start of the route's first segment (fraction 0).
+    pub at: PathAnchor,
+    /// Positions in the line's [`ResolvedPaths::segments`].
+    pub segments: Vec<usize>,
 }
 
 /// An edge at a junction and its direction from the junction, as a unit

@@ -11,16 +11,18 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{Duration, NaiveDateTime};
+use petgraph::stable_graph::NodeIndex;
 
 use super::segment::scale;
 use super::types::{
     Conflict, ConflictType, PathAnchor, ResolvedPathBlock, ResolvedPathSegment, ResolvedPaths,
+    ResolvedStand,
 };
 use super::{ConflictContext, ConflictResults};
 use crate::constants::BASE_MIDNIGHT;
 use crate::import::nimby::METERS_PER_KM;
 use crate::import::nimby_sidecar::{route_legs, station_id, RouteLeg};
-use crate::models::{Line, RailwayGraph, RouteSegment, StopPosition};
+use crate::models::{Line, RailwayGraph, RouteSegment, StopPosition, StopSegments};
 use crate::train_journey::TrainJourney;
 
 /// Holds that start this long after a train reaches its signal are not
@@ -38,6 +40,10 @@ pub(crate) struct PlacedPaths {
     /// range that are left out: their signal is on neither route, or none
     /// of their segments is on its route.
     pub(crate) dropped_blocks: Vec<usize>,
+    /// Positions in the line's `stop_segments` of the entries with a
+    /// segment range inside its path segments whose stop is on neither
+    /// route.
+    pub(crate) unplaced_stands: Vec<usize>,
 }
 
 /// One route of a line, with its legs between stops.
@@ -145,11 +151,98 @@ pub(crate) fn place_paths(
             segments: covers,
         });
     }
+    let mut stands = Vec::new();
+    let mut unplaced_stands = Vec::new();
+    for (position, stand) in line.stop_segments.iter().enumerate() {
+        let (first, last) = stand.segments;
+        if first > last || last >= placements.len() {
+            continue;
+        }
+        let Some((forward, at)) = stop_anchor(stand, line, &routes, graph) else {
+            unplaced_stands.push(position);
+            continue;
+        };
+        let segments = (first..=last)
+            .flat_map(|i| placements[i].iter().zip(&resolved_at[i]))
+            .filter(|(placement, _)| placement.forward == forward)
+            .map(|(_, &at)| at)
+            .collect();
+        stands.push(ResolvedStand {
+            forward,
+            at,
+            segments,
+        });
+    }
     PlacedPaths {
-        paths: ResolvedPaths { segments, blocks },
+        paths: ResolvedPaths {
+            segments,
+            blocks,
+            stands,
+        },
         unplaced_segments,
         dropped_blocks,
+        unplaced_stands,
     }
+}
+
+/// Where `stand`'s stop is on `line`'s routes: the route's direction and
+/// the stop as the end of the route segment arriving there, or as the start
+/// of the route when it is the route's first stop. A stop listed again
+/// right after an earlier one at the same station (where a train stands
+/// before it turns) is the earlier one's. `None` when no route stops there
+/// at the stop's station.
+fn stop_anchor(
+    stand: &StopSegments,
+    line: &Line,
+    routes: &[Route],
+    graph: &RailwayGraph,
+) -> Option<(bool, PathAnchor)> {
+    let at_station = |node: NodeIndex| station_id(graph, node) == Some(stand.station.as_str());
+    routes.iter().find_map(|route| {
+        let baseline = line.external_baseline.as_ref();
+        let start = if route.forward {
+            baseline.map(|b| b.forward_start_stop)
+        } else {
+            baseline.and_then(|b| b.return_start_stop)
+        };
+        if start == Some(stand.stop) {
+            let from = route.legs.first()?.from;
+            let edge = route.segments.first()?.edge_index;
+            return at_station(from).then_some((
+                route.forward,
+                PathAnchor {
+                    from_node: from.index(),
+                    edge,
+                    fraction: 0.0,
+                },
+            ));
+        }
+        let k = route
+            .segments
+            .iter()
+            .position(|segment| segment.external_stop_idx == Some(stand.stop))
+            .or_else(|| {
+                route
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, segment)| Some((segment.external_stop_idx?, k)))
+                    .filter(|&(stop, _)| stop < stand.stop)
+                    .max()
+                    .map(|(_, k)| k)
+            })?;
+        let step = route.legs.iter().flat_map(|leg| &leg.steps).find(|step| step.segment == k)?;
+        let (source, target) = graph.graph.edge_endpoints(step.edge)?;
+        let (from, to) = if step.backward { (target, source) } else { (source, target) };
+        at_station(to).then_some((
+            route.forward,
+            PathAnchor {
+                from_node: from.index(),
+                edge: step.edge.index(),
+                fraction: 1.0,
+            },
+        ))
+    })
 }
 
 /// Where the stretch from `enter` to `exit` lies: on the first route that
@@ -414,6 +507,96 @@ fn enter_at_time(journey: &TrainJourney, (k, fraction): (usize, f64), alt: bool)
     }
 }
 
+/// The track a journey stands on at its stops.
+enum Standing {
+    /// By station time index, the positions in the line's resolved segments
+    /// of the track the train stands on at that stop, from the line's
+    /// `stop_segments`.
+    Listed(Vec<Vec<usize>>),
+    /// The line lists none: the train stands on the track within its length
+    /// behind its front.
+    ByLength,
+}
+
+impl Standing {
+    /// `journey`'s stands from its line's `paths`.
+    fn of(journey: &TrainJourney, paths: &ResolvedPaths) -> Self {
+        if paths.stands.is_empty() {
+            return Self::ByLength;
+        }
+        let mut at = vec![Vec::new(); journey.station_times.len()];
+        for stand in paths.stands.iter().filter(|stand| stand.forward == journey.is_forward) {
+            let Some(k) = find_anchor(journey, &stand.at, 0) else {
+                continue;
+            };
+            let stop = if stand.at.fraction >= 1.0 { k + 1 } else { k };
+            if let Some(listed) = at.get_mut(stop) {
+                listed.extend(&stand.segments);
+            }
+        }
+        Self::Listed(at)
+    }
+
+    /// When the journey takes segment `s` from `fraction` of journey
+    /// segment `k` on.
+    fn enter(&self, journey: &TrainJourney, (k, fraction): (usize, f64), s: usize, alt: bool) -> NaiveDateTime {
+        match self {
+            Self::ByLength => enter_at_time(journey, (k, fraction), alt),
+            Self::Listed(at) if fraction <= 0.0 && !at[k].contains(&s) => time_at(journey, k, fraction),
+            Self::Listed(_) => reach_at(journey, k, fraction),
+        }
+    }
+
+    /// When the journey lets go of segment `s`, which ends `fraction` along
+    /// journey segment `k`.
+    fn release(
+        &self,
+        journey: &TrainJourney,
+        km: &[f64],
+        (k, fraction): (usize, f64),
+        (length_km, s, alt): (f64, usize, bool),
+    ) -> NaiveDateTime {
+        match self {
+            Self::ByLength => tail_clear(journey, km, (k, fraction), length_km, alt),
+            Self::Listed(at) => stand_clear(journey, km, (k, fraction), length_km, |stop| {
+                at[stop].contains(&s)
+            }),
+        }
+    }
+}
+
+/// When the journey's tail leaves the point `fraction` along segment `k`,
+/// for a line that lists the track its trains stand on: when its head is
+/// `length_km` further on, unless the train stands at a stop before that
+/// without the point under it (`stands_on` false), when it lets go on
+/// arriving there. Past its last stop, on leaving that stop.
+fn stand_clear(
+    journey: &TrainJourney,
+    km: &[f64],
+    (k, fraction): (usize, f64),
+    length_km: f64,
+    stands_on: impl Fn(usize) -> bool,
+) -> NaiveDateTime {
+    let tail = position_km(km, k, fraction) + length_km;
+    let last = legs(journey);
+    let left_behind = (k + 1..=last)
+        .take_while(|&stop| km[stop] < tail)
+        .find(|&stop| {
+            let (_, arrive, leave) = journey.station_times[stop];
+            leave > arrive && !stands_on(stop)
+        });
+    if let Some(stop) = left_behind {
+        return journey.station_times[stop].1;
+    }
+    match (k..last).find(|&j| km[j + 1] > tail) {
+        Some(j) => time_at(journey, j, (tail - km[j]) / (km[j + 1] - km[j])),
+        None => journey
+            .station_times
+            .get(last)
+            .map_or_else(|| time_at(journey, k, fraction), |stop| stop.2),
+    }
+}
+
 /// The first segment from `from` that runs the anchor's edge from its node.
 fn find_anchor(journey: &TrainJourney, anchor: &PathAnchor, from: usize) -> Option<usize> {
     (from..legs(journey)).find(|&k| {
@@ -442,10 +625,10 @@ fn position_km(km: &[f64], k: usize, fraction: f64) -> f64 {
 /// enters it on, when it runs the whole path segment from `from` on.
 fn run_through(
     journey: &TrainJourney,
-    segment: &ResolvedPathSegment,
+    (s, segment): (usize, &ResolvedPathSegment),
     from: usize,
-    km: &[f64],
-    length_km: f64,
+    (km, length_km): (&[f64], f64),
+    standing: &Standing,
 ) -> Option<(usize, SegmentRun)> {
     let enter_at = find_anchor(journey, &segment.enter, from)?;
     let exit_at = find_anchor(journey, &segment.exit, enter_at)
@@ -457,13 +640,12 @@ fn run_through(
     Some((
         enter_at,
         SegmentRun {
-            enter: enter_at_time(journey, (enter_at, segment.enter.fraction), segment.alt),
-            release: tail_clear(
+            enter: standing.enter(journey, (enter_at, segment.enter.fraction), s, segment.alt),
+            release: standing.release(
                 journey,
                 km,
                 (exit_at, segment.exit.fraction),
-                length_km,
-                segment.alt,
+                (length_km, s, segment.alt),
             ),
             middle_km,
         },
@@ -647,15 +829,17 @@ fn place_journey(
         .train_lengths_m
         .get(&journey.line_id)
         .map_or(0.0, |length_m| length_m / METERS_PER_KM);
+    let standing = Standing::of(journey, paths);
     let mut from = 0;
     let runs: Vec<Option<SegmentRun>> = paths
         .segments
         .iter()
-        .map(|segment| {
+        .enumerate()
+        .map(|(s, segment)| {
             if segment.forward != journey.is_forward {
                 return None;
             }
-            let (enter_at, run) = run_through(journey, segment, from, &km, length_km)?;
+            let (enter_at, run) = run_through(journey, (s, segment), from, (&km, length_km), &standing)?;
             from = enter_at;
             Some(run)
         })

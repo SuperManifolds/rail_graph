@@ -185,7 +185,8 @@ sidecar was read alongside. The importer warns when they differ.
       "exit": { "from": "0x3002", "to": "0x3003", "km": 0.335 },
       "segments": [0, 2]
     }
-  ]
+  ],
+  "stop_segments": [{ "stop": 1, "station": "0x3002", "segments": [1, 1] }]
 }
 ```
 
@@ -225,6 +226,16 @@ sidecar was read alongside. The importer warns when they differ.
   its segments that are on the route its signal is on, so a block ending on a stop pair Rail Graph
   did not import (such as a depot leg) still holds its other segments. Conflict detection reports a
   train waiting at a signal as `path_blocked` (see `get_conflicts` in `actions.md`).
+- `stop_segments` (optional): the track a train of the line stands on at each stop where it stands,
+  from its front at the stop point back by the line's train length; at the line's first stop, the
+  one segment at the stop point. `stop` is the stop's index in the NIMBY line's stops, `station`
+  its NIMBY station id, and `segments: [first, last]` the positions in the line's `path_segments`,
+  both included. When the field is given it replaces the line's entries (`Line.stop_segments`), and
+  an empty list clears them. A stop listed again right after an earlier one at the same station
+  (where the train stands before it turns) counts as the earlier one. An entry with a range outside
+  `path_segments` gives the warning "stop segments outside their line's path segments", and one
+  whose stop is not on the line's routes at that station (such as a depot) gives "stop segments
+  whose stop is not on their line's routes"; both are left out.
 
 ## How Rail Graph applies it (agreed 2026-12-11)
 
