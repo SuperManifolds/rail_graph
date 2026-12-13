@@ -3,6 +3,7 @@
 use crate::models::{
     BlockDirection, Junctions, Line, Node, ProjectSettings, RailwayGraph, Stations, TrackDirection,
     TrackHandedness, TrackSegment, DEFAULT_JUNCTION_CLEARANCE_S, DEFAULT_MINIMUM_HEADWAY_S,
+    DEFAULT_MINIMUM_PATH_WAIT_S,
 };
 use crate::train_journey::TrainJourney;
 use chrono::NaiveDateTime;
@@ -316,6 +317,10 @@ pub struct ResolvedPathSegment {
     pub forward: bool,
     pub enter: PathAnchor,
     pub exit: PathAnchor,
+    /// Track near a stop of the line with alternative platforms: the line's
+    /// trains hold it but never wait for it.
+    #[serde(default)]
+    pub alt: bool,
 }
 
 /// A NIMBY path block placed on one direction of a line's route: a train
@@ -331,13 +336,13 @@ pub struct ResolvedPathBlock {
     /// segment, both included.
     pub edges: Vec<usize>,
     /// Positions in the line's [`ResolvedPaths::segments`] of the block's
-    /// segments a train waits for.
+    /// segments: a train passing the signal holds them all and waits for
+    /// those that are not `alt`.
     pub segments: Vec<usize>,
 }
 
 /// A line's NIMBY track segments and path blocks placed on its routes.
-/// Segments near stops with alternative platforms, and segments or blocks
-/// that are not on the routes, are left out.
+/// Segments and blocks that are not on the routes are left out.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedPaths {
     /// In the order of the line's `path_segments`.
@@ -413,6 +418,13 @@ pub struct SerializableConflictContext {
     /// Length in km of each edge with a known length.
     #[serde(default)]
     pub edge_lengths_km: HashMap<usize, f64>,
+    /// Shortest wait at a path signal that is reported.
+    #[serde(default = "default_minimum_path_wait_secs")]
+    pub minimum_path_wait_secs: i64,
+}
+
+fn default_minimum_path_wait_secs() -> i64 {
+    DEFAULT_MINIMUM_PATH_WAIT_S
 }
 
 fn default_check_platform_length() -> bool {
@@ -504,6 +516,7 @@ impl SerializableConflictContext {
             check_platform_length: default_check_platform_length(),
             path_blocks: HashMap::new(),
             edge_lengths_km,
+            minimum_path_wait_secs: DEFAULT_MINIMUM_PATH_WAIT_S,
         }
     }
 
@@ -528,6 +541,7 @@ impl SerializableConflictContext {
         .with_lines(lines)
         .with_path_blocks(graph, lines);
         context.check_platform_length = settings.check_platform_length;
+        context.minimum_path_wait_secs = settings.minimum_path_wait.num_seconds();
         context
     }
 

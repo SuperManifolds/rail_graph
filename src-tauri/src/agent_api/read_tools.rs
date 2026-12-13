@@ -1265,7 +1265,7 @@ Types: head_on, overtaking, block_violation (single track; per block when the se
 invalid_meet (a single-track meet at a station with no loop and under two platforms, on one platform, or on a platform shorter than a train), \
 platform_too_short (a stop at a platform shorter than the train; reported only while the check_platform_length setting is on), headway (same-direction trains on one track closer than the minimum headway, \
 or in one block), junction (crossing or merging movements through a flat junction within the junction clearance), \
-path_blocked (a train waiting at a NIMBY path signal for the track segments of its block, up to the next path signal or block balise: line1 is the waiting train, line2 the train it waits for last, overlap_s the wait; headway and block_violation are not reported inside a path block). \
+path_blocked (a train waiting at a NIMBY path signal for the track segments of its block, up to the next path signal or block balise: line1 is the waiting train, line2 the train it waits for last, overlap_s the wait, from the minimum_path_wait setting up; headway and block_violation are not reported inside a path block). \
 Each item names line1/line2 (line:<uuid>), direction1/direction2 (forward or return) and overlap_s, the seconds the two occupations overlap. \
 cap defaults to 9999, at most 200000. group: true returns one row per type, section or node, line pair and directions \
 with count, first_time and period (seconds between occurrences, null when irregular), plus conflicts (every matching conflict); overlap_s is the group's \

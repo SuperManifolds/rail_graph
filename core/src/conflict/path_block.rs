@@ -74,7 +74,7 @@ pub(crate) fn place_paths(
             legs: route_legs(segments, graph),
         })
         .collect();
-    let placements: Vec<Option<Placement>> = line
+    let placements: Vec<Vec<Placement>> = line
         .path_segments
         .iter()
         .map(|segment| place_segment(&segment.enter, &segment.exit, &routes, graph))
@@ -82,27 +82,27 @@ pub(crate) fn place_paths(
     let unplaced_segments = placements
         .iter()
         .enumerate()
-        .filter(|(_, placement)| placement.is_none())
+        .filter(|(_, placed)| placed.is_empty())
         .map(|(position, _)| position)
         .collect();
     let mut segments = Vec::new();
-    let mut resolved_at = vec![None; placements.len()];
-    for ((segment, placement), at) in line
+    let mut resolved_at = vec![Vec::new(); placements.len()];
+    for ((segment, placed), at) in line
         .path_segments
         .iter()
         .zip(&placements)
         .zip(&mut resolved_at)
     {
-        let Some(placement) = placement.filter(|_| !segment.alt) else {
-            continue;
-        };
-        *at = Some(segments.len());
-        segments.push(ResolvedPathSegment {
-            id: number(&segment.id),
-            forward: placement.forward,
-            enter: placement.enter,
-            exit: placement.exit,
-        });
+        for placement in placed {
+            at.push(segments.len());
+            segments.push(ResolvedPathSegment {
+                id: number(&segment.id),
+                forward: placement.forward,
+                enter: placement.enter,
+                exit: placement.exit,
+                alt: segment.alt,
+            });
+        }
     }
     let mut blocks = Vec::new();
     let mut dropped_blocks = Vec::new();
@@ -117,7 +117,12 @@ pub(crate) fn place_paths(
             continue;
         };
         let on_route: Vec<(usize, Placement)> = range
-            .filter_map(|i| placements[i].map(|placement| (i, placement)))
+            .flat_map(|i| {
+                placements[i]
+                    .iter()
+                    .zip(&resolved_at[i])
+                    .map(|(&placement, &at)| (at, placement))
+            })
             .filter(|(_, placement)| placement.forward == route.forward)
             .collect();
         let Some(last_at) = on_route
@@ -128,13 +133,7 @@ pub(crate) fn place_paths(
             dropped_blocks.push(position);
             continue;
         };
-        let waits_for: Vec<usize> = on_route
-            .iter()
-            .filter_map(|&(i, _)| resolved_at[i])
-            .collect();
-        if waits_for.is_empty() {
-            continue;
-        }
+        let covers: Vec<usize> = on_route.iter().map(|&(at, _)| at).collect();
         blocks.push(ResolvedPathBlock {
             signal: block.signal.clone(),
             forward: route.forward,
@@ -143,7 +142,7 @@ pub(crate) fn place_paths(
                 .iter()
                 .map(|segment| segment.edge_index)
                 .collect(),
-            segments: waits_for,
+            segments: covers,
         });
     }
     PlacedPaths {
@@ -153,24 +152,84 @@ pub(crate) fn place_paths(
     }
 }
 
-/// Where the stretch from `enter` to `exit` lies on the first route that
-/// holds both with `exit` not before `enter`.
+/// Where the stretch from `enter` to `exit` lies: on the first route that
+/// holds both with `exit` not before `enter`, else, for a stretch a train
+/// uses to turn at a terminus, on both routes up to and from the terminus.
 fn place_segment(
     enter: &StopPosition,
     exit: &StopPosition,
     routes: &[Route],
     graph: &RailwayGraph,
+) -> Vec<Placement> {
+    if let Some(placed) = routes
+        .iter()
+        .find_map(|route| place_on(enter, exit, route, graph))
+    {
+        return vec![placed];
+    }
+    routes
+        .iter()
+        .find_map(|route| place_through_terminus(enter, exit, route, routes, graph))
+        .unwrap_or_default()
+}
+
+/// Where the stretch from `enter` to `exit` lies on `route`, when both are
+/// on it with `exit` not before `enter`.
+fn place_on(
+    enter: &StopPosition,
+    exit: &StopPosition,
+    route: &Route,
+    graph: &RailwayGraph,
 ) -> Option<Placement> {
-    routes.iter().find_map(|route| {
-        let (enter_at, enter) = anchor(enter, &route.legs, graph)?;
-        let (exit_at, exit) = anchor(exit, &route.legs, graph)?;
-        ((exit_at, exit.fraction) >= (enter_at, enter.fraction)).then_some(Placement {
-            forward: route.forward,
-            exit_at,
-            enter,
-            exit,
-        })
+    let (enter_at, enter) = anchor(enter, &route.legs, graph)?;
+    let (exit_at, exit) = anchor(exit, &route.legs, graph)?;
+    ((exit_at, exit.fraction) >= (enter_at, enter.fraction)).then_some(Placement {
+        forward: route.forward,
+        exit_at,
+        enter,
+        exit,
     })
+}
+
+/// A stretch from the last stop pair of `arriving` into the first stop pair
+/// of the line's other route: track a train holds while it turns at the
+/// terminus. It is placed on `arriving` up to its end and on the other
+/// route from its start, so the train holds it from arriving until it has
+/// left again.
+fn place_through_terminus(
+    enter: &StopPosition,
+    exit: &StopPosition,
+    arriving: &Route,
+    routes: &[Route],
+    graph: &RailwayGraph,
+) -> Option<Vec<Placement>> {
+    let on = |position: &StopPosition, leg: &RouteLeg| {
+        station_id(graph, leg.from) == Some(position.from.as_str())
+            && station_id(graph, leg.to) == Some(position.to.as_str())
+    };
+    if !arriving.legs.last().is_some_and(|last| on(enter, last)) {
+        return None;
+    }
+    let leaving = routes.iter().find(|other| {
+        other.forward != arriving.forward && other.legs.first().is_some_and(|first| on(exit, first))
+    })?;
+    let end = StopPosition {
+        km: f64::INFINITY,
+        ..enter.clone()
+    };
+    let start = StopPosition {
+        km: 0.0,
+        ..exit.clone()
+    };
+    Some(
+        [
+            place_on(enter, &end, arriving, graph),
+            place_on(&start, exit, leaving, graph),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+    )
 }
 
 /// Where `position` lies on a route with `legs`: the route segment holding
@@ -211,7 +270,8 @@ fn anchor(
     ))
 }
 
-/// The (line, edge) pairs inside the context's path blocks.
+/// The (line, edge) pairs inside the context's path blocks that have a
+/// segment to wait for.
 pub(super) fn path_edges(
     path_blocks: &HashMap<uuid::Uuid, ResolvedPaths>,
 ) -> HashSet<(uuid::Uuid, usize)> {
@@ -221,6 +281,7 @@ pub(super) fn path_edges(
             paths
                 .blocks
                 .iter()
+                .filter(|block| block.segments.iter().any(|&s| !paths.segments[s].alt))
                 .flat_map(move |block| block.edges.iter().map(move |&edge| (line, edge)))
         })
         .collect()
@@ -515,7 +576,8 @@ impl PathBlocks {
             .collect();
         let (until, blocker) = chain(&candidates, when)?;
         let wait = until - when;
-        if wait <= Duration::zero() || wait >= Duration::seconds(HORIZON_S) {
+        let shortest = Duration::seconds(ctx.serializable_ctx.minimum_path_wait_secs);
+        if wait <= Duration::zero() || wait < shortest || wait >= Duration::seconds(HORIZON_S) {
             return None;
         }
         let from = ctx.index.display(journey.station_times[block.first].0)?;
@@ -613,7 +675,7 @@ fn place_journey(
             let needs: Vec<usize> = block
                 .segments
                 .iter()
-                .filter(|&&s| runs[s].is_some())
+                .filter(|&&s| runs[s].is_some() && !paths.segments[s].alt)
                 .map(|&s| paths.segments[s].id)
                 .collect();
             (!needs.is_empty()).then_some(JourneyBlock {

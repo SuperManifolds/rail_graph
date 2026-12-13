@@ -312,6 +312,11 @@ pub fn SettingsChild() -> impl IntoView {
         set_setting(op, "Set junction clearance");
     };
 
+    let handle_minimum_path_wait_change = move |duration: Duration| {
+        let op = SettingsOp::SetMinimumPathWait { seconds: duration.num_seconds() };
+        set_setting(op, "Set minimum path signal wait");
+    };
+
     let handle_ignore_same_direction_change = move |ignore: bool| {
         let op = SettingsOp::SetIgnoreSameDirectionPlatformConflicts { ignore };
         set_setting(op, "Set platform conflict check");
@@ -474,6 +479,19 @@ pub fn SettingsChild() -> impl IntoView {
                                 />
                                 <p class="help-text">
                                     "Minimum time between crossing or merging movements through a junction that is not grade-separated."
+                                </p>
+                            </div>
+
+                            <div class="form-field">
+                                <label>
+                                    "Minimum Path Signal Wait"
+                                </label>
+                                <DurationInput
+                                    duration=Signal::derive(move || settings.get().minimum_path_wait)
+                                    on_change=handle_minimum_path_wait_change
+                                />
+                                <p class="help-text">
+                                    "Shortest wait at a NIMBY Rails path signal that is reported as a conflict. Trains often run a little early and absorb shorter waits."
                                 </p>
                             </div>
 

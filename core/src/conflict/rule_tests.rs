@@ -1557,6 +1557,7 @@ fn path_segment(id: usize, enter: PathAnchor, exit: PathAnchor) -> ResolvedPathS
         forward: true,
         enter,
         exit,
+        alt: false,
     }
 }
 
@@ -1758,6 +1759,81 @@ fn booked_gaps_above_the_headway_can_still_wait_at_a_path_signal() {
 }
 
 #[test]
+fn waits_shorter_than_the_minimum_path_wait_are_not_reported() {
+    // R13 reaches 8553.1 at 12:42:26, 10 s before R15's tail leaves
+    // segment 3.
+    let net = romeriksporten();
+    let (r15, r13) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let journeys = vec![
+        net.west("R15 2130", r15, at(12, 30, 0), 120),
+        net.west("R13 1341", r13, at(12, 41, 26), 60),
+    ];
+    let mut ctx = net.context(&[r15, r13], &[r15, r13]);
+    let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+    assert!(waits_of(&conflicts, "R13 1341").is_empty(), "{conflicts:#?}");
+
+    ctx.minimum_path_wait_secs = 0;
+    let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+    let waits = waits_of(&conflicts, "R13 1341");
+    assert_eq!(waits.len(), 1, "{conflicts:#?}");
+    assert_eq!(waits[0].overlap_s, 10);
+}
+
+/// R15's segments with Bryn platform (id 2) near a stop with alternative
+/// platforms, and its own ids past Bryn, so it shares only the tunnel and
+/// the platform with R13.
+fn r15_with_alt_platform(net: &Romeriksporten) -> ResolvedPaths {
+    let mut paths = net.paths(true);
+    paths.segments[1].alt = true;
+    paths.segments[2].id = 30;
+    paths.segments[3].id = 40;
+    paths
+}
+
+/// R15 on `r15` and R13 on `r13`, westbound, the first leaving Lillestrøm
+/// at `first` and standing two minutes at Bryn, the second five minutes
+/// later; R15 has `r15_with_alt_platform`.
+fn alt_platform_pair(
+    net: &Romeriksporten,
+    (r15, r13): (uuid::Uuid, uuid::Uuid),
+    (first, second): (&str, &str),
+) -> (Vec<TrainJourney>, SerializableConflictContext) {
+    let line_of = |name: &str| if name.starts_with("R15") { r15 } else { r13 };
+    let journeys = vec![
+        net.west(first, line_of(first), at(12, 30, 0), 120),
+        net.west(second, line_of(second), at(12, 35, 0), 60),
+    ];
+    let mut ctx = net.context(&[r15, r13], &[r15, r13]);
+    ctx.path_blocks.insert(r15, r15_with_alt_platform(net));
+    (journeys, ctx)
+}
+
+#[test]
+fn a_train_holds_a_segment_near_a_stop_with_alternative_platforms() {
+    // R15 holds Bryn platform from 8553.1 until its tail is 200 m past
+    // Bryn at 12:42:12, though it never waits for it itself.
+    let net = romeriksporten();
+    let lines = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let (journeys, ctx) = alt_platform_pair(&net, lines, ("R15 2130", "R13 1335"));
+    let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+    let waits = waits_of(&conflicts, "R13 1335");
+    assert_eq!(waits.len(), 1, "{conflicts:#?}");
+    assert_eq!(waits[0].overlap_s, 372);
+}
+
+#[test]
+fn a_train_does_not_wait_for_a_segment_near_a_stop_with_alternative_platforms() {
+    // R15 needs only the tunnel, which R13 leaves at 12:39:57.
+    let net = romeriksporten();
+    let lines = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let (journeys, ctx) = alt_platform_pair(&net, lines, ("R13 1330", "R15 2135"));
+    let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+    let waits = waits_of(&conflicts, "R15 2135");
+    assert_eq!(waits.len(), 1, "{conflicts:#?}");
+    assert_eq!(waits[0].overlap_s, 237);
+}
+
+#[test]
 fn a_segment_no_signal_covers_is_held_only_from_entering_it() {
     // L1 has no signals and leaves Lillestrøm 30 s after R13, entering the
     // tunnel segment as R13 reaches 8553.1: it holds nothing before that.
@@ -1841,6 +1917,35 @@ fn headway_inside_a_path_block_is_left_to_the_path_block_check() {
 
     let (unblocked, _) = detect_line_conflicts(&journeys, &context(&net.graph));
     assert_eq!(headway_edges(&unblocked).len(), 2, "{unblocked:#?}");
+}
+
+#[test]
+fn headway_stays_inside_a_path_block_with_nothing_to_wait_for() {
+    // R13's block covers only the tunnel segment, near a stop with
+    // alternative platforms, so the tunnel keeps its headway check.
+    let net = romeriksporten();
+    let (r15, r13) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let journeys = vec![
+        net.west("R15 2130", r15, at(12, 30, 0), 0),
+        net.west("R13 1331", r13, at(12, 31, 0), 0),
+    ];
+    let mut ctx = net.context(&[r15, r13], &[]);
+    if let Some(paths) = ctx.path_blocks.get_mut(&r13) {
+        paths.segments[0].alt = true;
+        paths.blocks = vec![path_signal(
+            "8553.1",
+            anchor_at(net.lillestrom, net.tunnel, 0.1),
+            &[net.tunnel],
+            &[0],
+        )];
+    }
+    let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+    let mut edges: Vec<Option<usize>> = of_type(&conflicts, ConflictType::Headway)
+        .iter()
+        .map(|c| c.edge_index)
+        .collect();
+    edges.sort_unstable();
+    assert_eq!(edges, [Some(net.tunnel.index()), Some(net.city.index())], "{conflicts:#?}");
 }
 
 /// Uddevalla - Ljungskile - Svenshögen on single track, 10 km each side,

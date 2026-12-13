@@ -2762,6 +2762,41 @@ mod tests {
     }
 
     #[test]
+    fn a_segment_through_a_terminus_is_placed_on_both_routes() {
+        // From 1 km before Arna on the way in to 1 km out again: the train
+        // holds it from arriving until it has left on the return route.
+        let (mut project, _) = vossebanen();
+        let at = |from: &str, to: &str, km: f64| crate::models::StopPosition {
+            from: from.to_string(),
+            to: to.to_string(),
+            km,
+        };
+        let line = &mut project.lines[0];
+        line.path_segments = vec![crate::models::PathSegment {
+            id: "104".to_string(),
+            enter: at("0x3", "0x2", 29.0),
+            exit: at("0x2", "0x3", 1.0),
+            alt: false,
+        }];
+        let arna_dale = line.forward_route[1].edge_index;
+        let placed = place_paths(&project.lines[0], &project.graph, &mut |_| 0);
+
+        assert!(placed.unplaced_segments.is_empty());
+        let on_routes: Vec<(bool, usize, f64, f64)> = placed
+            .paths
+            .segments
+            .iter()
+            .map(|s| (s.forward, s.enter.edge, s.enter.fraction * 30.0, s.exit.fraction * 30.0))
+            .collect();
+        assert_eq!(on_routes.len(), 2, "{on_routes:?}");
+        let close = |(forward, edge, enter, exit): (bool, usize, f64, f64), want: (bool, f64, f64)| {
+            forward == want.0 && edge == arna_dale && (enter - want.1).abs() < 1e-9 && (exit - want.2).abs() < 1e-9
+        };
+        assert!(close(on_routes[0], (true, 29.0, 30.0)), "{on_routes:?}");
+        assert!(close(on_routes[1], (false, 0.0, 1.0)), "{on_routes:?}");
+    }
+
+    #[test]
     fn a_sidecar_line_without_paths_keeps_them_and_empty_lists_clear_them() {
         let (mut project, _) = vossebanen();
         apply_lines(&mut project.lines, &project.graph, &path_sidecar(false), &mut SidecarReport::default());

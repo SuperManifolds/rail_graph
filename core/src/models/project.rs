@@ -12,6 +12,8 @@ const OLDEST_PROJECT_VERSION: u32 = 1;
 pub const DEFAULT_MINIMUM_HEADWAY_S: i64 = 120;
 /// Default least time between conflicting movements through a junction.
 pub const DEFAULT_JUNCTION_CLEARANCE_S: i64 = 60;
+/// Default shortest wait at a NIMBY path signal that is reported.
+pub const DEFAULT_MINIMUM_PATH_WAIT_S: i64 = 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectMetadata {
@@ -68,6 +70,9 @@ pub struct ProjectSettings {
     /// imports turn it off.
     #[serde(default = "default_check_platform_length")]
     pub check_platform_length: bool,
+    /// Shortest wait at a NIMBY path signal that conflict detection reports.
+    #[serde(with = "crate::models::line::duration_serde", default = "default_minimum_path_wait")]
+    pub minimum_path_wait: Duration,
 }
 
 fn default_auto_layout_enabled() -> bool {
@@ -98,6 +103,10 @@ fn default_junction_clearance() -> Duration {
     Duration::seconds(DEFAULT_JUNCTION_CLEARANCE_S)
 }
 
+fn default_minimum_path_wait() -> Duration {
+    Duration::seconds(DEFAULT_MINIMUM_PATH_WAIT_S)
+}
+
 impl Default for ProjectSettings {
     fn default() -> Self {
         Self {
@@ -111,6 +120,7 @@ impl Default for ProjectSettings {
             minimum_headway: default_minimum_headway(),
             junction_clearance: default_junction_clearance(),
             check_platform_length: default_check_platform_length(),
+            minimum_path_wait: default_minimum_path_wait(),
         }
     }
 }

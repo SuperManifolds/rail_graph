@@ -1,4 +1,4 @@
-//! Project settings ops (inventory P2-P6, P21, P22, P24, S11, S15). Automatic layout is
+//! Project settings ops (inventory P2-P6, P21, P22, P24, P25, S11, S15). Automatic layout is
 //! `LayoutOp::SetAutoLayoutEnabled`.
 
 use chrono::Duration;
@@ -53,6 +53,11 @@ pub enum SettingsOp {
     SetCheckPlatformLength {
         check: bool,
     },
+    /// Shortest wait at a NIMBY path signal that conflict detection
+    /// reports.
+    SetMinimumPathWait {
+        seconds: i64,
+    },
 }
 
 impl SettingsOp {
@@ -70,6 +75,7 @@ impl SettingsOp {
         "SetMinimumHeadway",
         "SetJunctionClearance",
         "SetCheckPlatformLength",
+        "SetMinimumPathWait",
     ];
 
     /// The variant name, as in the `op` tag.
@@ -86,6 +92,7 @@ impl SettingsOp {
             Self::SetMinimumHeadway { .. } => "SetMinimumHeadway",
             Self::SetJunctionClearance { .. } => "SetJunctionClearance",
             Self::SetCheckPlatformLength { .. } => "SetCheckPlatformLength",
+            Self::SetMinimumPathWait { .. } => "SetMinimumPathWait",
         }
     }
 }
@@ -113,6 +120,7 @@ fn field_name(op: &SettingsOp) -> &'static str {
         SettingsOp::SetMinimumHeadway { .. } => "minimum_headway",
         SettingsOp::SetJunctionClearance { .. } => "junction_clearance",
         SettingsOp::SetCheckPlatformLength { .. } => "check_platform_length",
+        SettingsOp::SetMinimumPathWait { .. } => "minimum_path_wait",
     }
 }
 
@@ -160,6 +168,9 @@ pub(super) fn apply(project: &mut Project, op: &SettingsOp) -> Result<OpOutcome,
             settings.junction_clearance = non_negative_duration(*seconds, "junction clearance")?;
         }
         SettingsOp::SetCheckPlatformLength { check } => settings.check_platform_length = *check,
+        SettingsOp::SetMinimumPathWait { seconds } => {
+            settings.minimum_path_wait = non_negative_duration(*seconds, "minimum path wait")?;
+        }
     }
     Ok(OpOutcome {
         coalesce_key: Some(format!("{COALESCE_KEY_PREFIX}{}", field_name(op))),
@@ -207,6 +218,15 @@ mod tests {
         assert!(outcome.undoable);
         assert_eq!(outcome.changed, FieldSet::SETTINGS);
         assert!(apply(&mut project, &SettingsOp::SetStationMargin { seconds: -1 }).is_err());
+    }
+
+    #[test]
+    fn minimum_path_wait_is_set_in_seconds() {
+        let mut project = Project::empty();
+        assert_eq!(project.settings.minimum_path_wait, Duration::seconds(20));
+        apply(&mut project, &SettingsOp::SetMinimumPathWait { seconds: 0 }).expect("apply");
+        assert_eq!(project.settings.minimum_path_wait, Duration::zero());
+        assert!(apply(&mut project, &SettingsOp::SetMinimumPathWait { seconds: -1 }).is_err());
     }
 
     #[test]

@@ -491,6 +491,8 @@ pub struct SettingsDto {
     pub auto_layout_enabled: bool,
     /// Whether stops at platforms shorter than the train are reported.
     pub check_platform_length: bool,
+    /// Shortest wait at a NIMBY path signal that is reported.
+    pub minimum_path_wait_s: i64,
 }
 
 impl SettingsDto {
@@ -507,6 +509,7 @@ impl SettingsDto {
             junction_clearance_s: duration_s(settings.junction_clearance),
             auto_layout_enabled: settings.auto_layout_enabled,
             check_platform_length: settings.check_platform_length,
+            minimum_path_wait_s: duration_s(settings.minimum_path_wait),
         }
     }
 }
