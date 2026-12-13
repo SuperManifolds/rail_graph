@@ -172,12 +172,14 @@ fn read_sidecar(ctx: &ApplyCtx, path: Option<&String>) -> Result<Option<Sidecar>
         .transpose()
 }
 
-/// The sidecar's platforms and lines, after the lines exist.
+/// The sidecar's through routes, platforms and lines, after the lines
+/// exist.
 fn apply_sidecar_stations_and_lines(
     project: &mut Project,
     sidecar: &Sidecar,
     report: &mut SidecarReport,
 ) {
+    nimby_sidecar::apply_through_routes(project, sidecar, report);
     nimby_sidecar::apply_stations(&mut project.graph, sidecar, report);
     nimby_sidecar::apply_lines(&mut project.lines, &project.graph, sidecar, report);
 }

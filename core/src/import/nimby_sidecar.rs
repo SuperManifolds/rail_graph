@@ -169,6 +169,10 @@ pub struct SidecarSection {
     pub blocks: Vec<SidecarBlock>,
     #[serde(default)]
     pub junctions: Vec<SidecarJunction>,
+    /// Stations trains between `from` and `to` pass without stopping, in
+    /// order from `from`. An entry with `via` describes no track of its own.
+    #[serde(default)]
+    pub via: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -214,9 +218,12 @@ pub struct SidecarReport {
     pub lines_matched: usize,
     /// Route segments given a track by `lines[].tracks`.
     pub tracks_chosen: usize,
-    /// Edges of the importer's path from a section end to a branch station
-    /// removed once their lines run through the junction.
+    /// Edges of the importer's direct paths removed once their lines run
+    /// another way: through a branch's junction or a through route's
+    /// stations.
     pub direct_edges_removed: usize,
+    /// `sections[]` entries with `via` whose lines were rerouted.
+    pub through_routes: usize,
     /// Node and edge slots removed, for their generations: a removed slot
     /// can be refilled by a node of the same name before the import ends.
     pub removed: RemovedSlots,
@@ -227,8 +234,9 @@ impl SidecarReport {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "sections={} loops_replaced={} loops_inserted={} junctions_inserted={} branches={} direct_edges_removed={} direct_nodes_removed={} blocks={} edges_retracked={} platforms={} lines={} tracks_chosen={} warnings={}",
+            "sections={} through_routes={} loops_replaced={} loops_inserted={} junctions_inserted={} branches={} direct_edges_removed={} direct_nodes_removed={} blocks={} edges_retracked={} platforms={} lines={} tracks_chosen={} warnings={}",
             self.sections_applied,
+            self.through_routes,
             self.loops_replaced,
             self.loops_inserted,
             self.junctions_inserted,
@@ -329,7 +337,7 @@ fn stations_by_id(graph: &RailwayGraph) -> HashMap<String, NodeIndex> {
 pub fn apply_sections(project: &mut Project, sidecar: &Sidecar, report: &mut SidecarReport) {
     let stations = stations_by_id(&project.graph);
     let mut retracked: HashSet<usize> = HashSet::new();
-    for section in &sidecar.sections {
+    for section in sidecar.sections.iter().filter(|section| section.via.is_empty()) {
         let Some((from, to)) = section_ends(section, &stations, report) else {
             continue;
         };
@@ -1114,6 +1122,81 @@ fn reroute_route(
     *route = rerouted;
 }
 
+/// Run every line on the direct chain of a `sections[]` entry with `via`
+/// over its stations instead, without stopping at them, as
+/// [`reroute_direct_branch`] reroutes a branch. One entry covers both
+/// directions. An entry with no direct chain in the graph has nothing to
+/// reroute.
+pub fn apply_through_routes(project: &mut Project, sidecar: &Sidecar, report: &mut SidecarReport) {
+    let stations = stations_by_id(&project.graph);
+    for section in sidecar.sections.iter().filter(|section| !section.via.is_empty()) {
+        let ids = std::iter::once(&section.from)
+            .chain(&section.via)
+            .chain(std::iter::once(&section.to));
+        let Some(nodes) = ids.map(|id| stations.get(id).copied()).collect::<Option<Vec<_>>>() else {
+            report.warn(format!(
+                "through route {} -> {} names a station the project does not have; skipped",
+                section.from, section.to
+            ));
+            continue;
+        };
+        let (Some(&from), Some(&to)) = (nodes.first(), nodes.last()) else {
+            continue;
+        };
+        let Some(direct) = find_chain(&project.graph, from, to) else {
+            continue;
+        };
+        let Some(path) = through_path(&project.graph, &nodes) else {
+            report.warn(format!(
+                "through route {} -> {} has no chain of edges through its via stations; skipped",
+                section.from, section.to
+            ));
+            continue;
+        };
+        let branch = DirectBranch {
+            shared: direct.iter().map(|&(edge, _)| edge).collect(),
+            inner: chain_inner_nodes(&project.graph, from, &direct),
+            end: from,
+            branch_end: to,
+            length: path_length(&project.graph, &path),
+        };
+        reroute_direct_branch(project, &path, &branch, report);
+        report.through_routes += 1;
+    }
+}
+
+/// The edges from the first of `nodes` to the last through each of them,
+/// passing only loops and junctions between two of them.
+fn through_path(graph: &RailwayGraph, nodes: &[NodeIndex]) -> Option<Vec<EdgeIndex>> {
+    nodes.windows(2).try_fold(Vec::new(), |mut path, pair| {
+        let chain = find_chain(graph, pair[0], pair[1])?;
+        path.extend(chain.into_iter().map(|(edge, _)| edge));
+        Some(path)
+    })
+}
+
+/// The nodes between the edges of `chain`, walked from `from`.
+fn chain_inner_nodes(graph: &RailwayGraph, from: NodeIndex, chain: &[(EdgeIndex, bool)]) -> Vec<NodeIndex> {
+    let mut at = from;
+    let mut nodes: Vec<NodeIndex> = chain
+        .iter()
+        .filter_map(|&(edge, _)| {
+            let (source, target) = graph.graph.edge_endpoints(edge)?;
+            at = if source == at { target } else { source };
+            Some(at)
+        })
+        .collect();
+    nodes.pop();
+    nodes
+}
+
+/// The summed distance of `path`, in km.
+fn path_length(graph: &RailwayGraph, path: &[EdgeIndex]) -> f64 {
+    path.iter()
+        .filter_map(|&edge| graph.graph.edge_weight(edge).and_then(|segment| segment.distance))
+        .sum()
+}
+
 /// Whether `route` starts with every shared edge, in either order.
 fn starts_with_run(route: &[RouteSegment], shared: &[usize]) -> bool {
     let Some(run) = route.get(..shared.len()) else {
@@ -1602,6 +1685,60 @@ mod tests {
         ];
         project.lines.push(line);
         (project, [arna, dale, voss])
+    }
+
+    #[test]
+    fn a_through_route_runs_the_express_over_the_stations_it_passes() {
+        // RE10 runs Tønsberg - Holmestrand on its own edge; F5 stops at
+        // Skoppum between them on the same track.
+        let mut project = Project::empty();
+        let tonsberg = add_station(&mut project, "Tønsberg", "0x1", 0.0);
+        let skoppum = add_station(&mut project, "Skoppum", "0x2", 100.0);
+        let holmestrand = add_station(&mut project, "Holmestrand", "0x3", 250.0);
+        let single = || create_tracks_with_count(1, TrackHandedness::RightHand);
+        let first = project.graph.add_track(tonsberg, skoppum, single(), Some(10.0));
+        let second = project.graph.add_track(skoppum, holmestrand, single(), Some(15.5));
+        let express = project.graph.add_track(tonsberg, holmestrand, single(), Some(25.7));
+        let mut re10 = Line::create_from_ids(&["RE10".to_string()], 0).remove(0);
+        re10.forward_route = vec![RouteSegment {
+            duration: Some(Duration::seconds(1020)),
+            ..segment(express, 60, Some(4))
+        }];
+        re10.return_route = vec![segment(express, 60, Some(9))];
+        let mut f5 = Line::create_from_ids(&["F5".to_string()], 0).remove(0);
+        f5.forward_route = vec![segment(first, 30, Some(1)), segment(second, 30, Some(2))];
+        project.lines = vec![re10, f5];
+        let sidecar = Sidecar {
+            sections: vec![SidecarSection {
+                from: "0x1".to_string(),
+                to: "0x3".to_string(),
+                length_km: None,
+                tracks: None,
+                track_changes: Vec::new(),
+                loops: Vec::new(),
+                blocks: Vec::new(),
+                junctions: Vec::new(),
+                via: vec!["0x2".to_string()],
+            }],
+            ..Sidecar::default()
+        };
+        let mut report = SidecarReport::default();
+        apply_sections(&mut project, &sidecar, &mut report);
+        assert_eq!(report.sections_applied, 0, "a through route describes no track");
+        apply_through_routes(&mut project, &sidecar, &mut report);
+
+        let re10 = &project.lines[0];
+        let edges = |route: &[RouteSegment]| route.iter().map(|s| s.edge_index).collect::<Vec<_>>();
+        assert_eq!(edges(&re10.forward_route), [first.index(), second.index()]);
+        assert_eq!(edges(&re10.return_route), [second.index(), first.index()]);
+        let waits: Vec<i64> = re10.forward_route.iter().map(|s| s.wait_time.num_seconds()).collect();
+        assert_eq!(waits, [0, 60], "no stop at Skoppum, the Holmestrand wait stays");
+        assert_eq!(re10.forward_route[1].external_stop_idx, Some(4));
+        let run_s: i64 = re10.forward_route.iter().filter_map(|s| s.duration).map(|d| d.num_seconds()).sum();
+        assert_eq!(run_s, 1020, "the run time is kept, split by distance");
+        assert!(project.graph.graph.edge_weight(express).is_none(), "the express edge goes");
+        assert_eq!(report.through_routes, 1);
+        assert_eq!(report.direct_edges_removed, 1);
     }
 
     #[test]

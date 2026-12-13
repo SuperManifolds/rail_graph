@@ -138,6 +138,16 @@ sidecar was read alongside. The importer warns when they differ.
   (+180), the branch edge `branch_bearing_deg`. The checker takes a junction's sides from bearings
   only when every edge there has one. Optional in v1: the hook needs a corridor walk to find
   these reliably, so the first sidecars may leave the list empty.
+- `via` (optional): an entry `{from, to, via: [<station id>, ...]}` with no other fields says that
+  trains between `from` and `to` run through these stations, listed in order from `from`, without
+  stopping. One entry covers both directions. It describes no track. After the lines exist (in
+  `ImportNimby` and `ApplySidecar`), every line on the direct chain from `from` to `to` (through
+  passing loops and junctions only) runs over `from`, the `via` stations and `to` instead: its run
+  time is spread over the new edges by distance, it waits nowhere on the way, and it keeps its
+  wait and stop at the end. At a passed station it takes the platform for its direction by track
+  handedness, with the station's other platforms as alternatives. Direct edges no line uses any
+  more are removed. A pair with no direct chain has nothing to reroute; a pair whose stations are
+  not joined in order gives a warning. Through routes apply before `lines[].tracks`.
 
 ## lines[]
 
