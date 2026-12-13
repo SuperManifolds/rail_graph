@@ -1199,6 +1199,7 @@ fn import_single_line(
         fleet_in_save: None,
         external_template: stop_template(nimby_line),
         external_baseline: None,
+        path_blocks: Vec::new(),
     };
 
     // Import schedule data from NIMBY schedules

@@ -5,17 +5,20 @@ pub(crate) mod junction;
 mod meet;
 #[cfg(not(target_arch = "wasm32"))]
 mod parallel;
+mod path_block;
 mod platform;
 mod segment;
 mod types;
 
 pub use group::{ConflictGroup, ConflictGroups};
+pub(crate) use path_block::resolve_path_blocks;
 pub use types::{
-    BlockCuts, Conflict, ConflictType, EdgeBlocks, JunctionBranch, SerializableConflictContext,
-    StationCrossing, StationInfo, DEFAULT_MAX_CONFLICTS,
+    BlockCuts, Conflict, ConflictType, EdgeBlocks, JunctionBranch, PathAnchor, ResolvedPathBlock,
+    SerializableConflictContext, StationCrossing, StationInfo, DEFAULT_MAX_CONFLICTS,
 };
 use index::RunIndex;
 use junction::JunctionPassage;
+use path_block::PathBlocks;
 use platform::PlatformOccupancy;
 use segment::{CachedSegment, HeadwaySegment};
 
@@ -75,7 +78,8 @@ struct ConflictResults {
     conflicts: Vec<Conflict>,
     station_crossings: Vec<StationCrossing>,
     /// The most conflicts held before an invalid meet's platform
-    /// violations were dropped, the only step that removes conflicts.
+    /// violations, or headway and block conflicts inside path blocks, were
+    /// dropped, the only steps that remove conflicts.
     peak: usize,
 }
 
@@ -366,10 +370,13 @@ impl SweepCache {
     }
 }
 
-/// Sweep-line algorithm for detecting conflicts in large datasets.
+/// Sweep-line algorithm for detecting conflicts in large datasets, then the
+/// path block check over all journeys when the context has path blocks
+/// placed on a route.
 /// `pair_done` runs on the results after each journey's own conflicts and
 /// after each journey pair, or after each piece of the sweep checked on
-/// another thread, when no later check changes what is there.
+/// another thread, and after the path block check, when no later check
+/// changes what is there.
 fn detect_conflicts_sweep_line(
     train_journeys: &[TrainJourney],
     ctx: &ConflictContext,
@@ -390,7 +397,11 @@ fn detect_conflicts_sweep_line(
     }
 
     let comparison_start = std::time::Instant::now();
-    let comparisons = sweep(&cache, train_journeys, ctx, results, &mut pair_done);
+    let comparisons = if ctx.serializable_ctx.path_blocks.is_empty() {
+        sweep(&cache, train_journeys, ctx, results, &mut pair_done)
+    } else {
+        sweep_with_path_blocks(&cache, train_journeys, ctx, results, &mut pair_done)
+    };
 
     {
         let comparison_time = comparison_start.elapsed();
@@ -399,6 +410,47 @@ fn detect_conflicts_sweep_line(
         let naive_comparisons = n.saturating_mul(n.saturating_sub(1)) / 2;
         log::debug!("Made {comparisons} comparisons (vs {naive_comparisons} for naive O(n²))");
     }
+}
+
+/// The whole sweep with the headway and block conflicts inside path blocks
+/// dropped, then the path block check. Returns the journey pairs compared.
+fn sweep_with_path_blocks(
+    cache: &SweepCache,
+    train_journeys: &[TrainJourney],
+    ctx: &ConflictContext,
+    results: &mut ConflictResults,
+    pair_done: &mut impl FnMut(&mut ConflictResults),
+) -> usize {
+    let path_edges = path_block::path_edges(&ctx.serializable_ctx.path_blocks);
+    let mut checked = 0;
+    let mut done = |results: &mut ConflictResults| {
+        path_block::drop_covered(&path_edges, results, checked);
+        pair_done(results);
+        checked = results.conflicts.len();
+    };
+    let comparisons = sweep(cache, train_journeys, ctx, results, &mut done);
+    check_path_blocks(cache, train_journeys, ctx, results, &mut done);
+    comparisons
+}
+
+/// Report the trains that wait at a path signal, unless the cap is reached.
+fn check_path_blocks(
+    cache: &SweepCache,
+    train_journeys: &[TrainJourney],
+    ctx: &ConflictContext,
+    results: &mut ConflictResults,
+    pair_done: &mut impl FnMut(&mut ConflictResults),
+) {
+    if ctx.is_full(results) {
+        return;
+    }
+    let occupancies = |journey: usize| cache.facts[journey].occupancies.as_slice();
+    let Some(blocks) = PathBlocks::new(train_journeys, occupancies, ctx) else {
+        return;
+    };
+    let order = cache.order.iter().map(|&(_, _, journey)| journey);
+    blocks.check(train_journeys, order, ctx, results);
+    pair_done(results);
 }
 
 /// The whole sweep, one journey after another. Returns the journey pairs

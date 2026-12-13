@@ -406,7 +406,7 @@ fn block_fractions<'a>(ctx: &'a ConflictContext, cached: &CachedSegment) -> Opti
 }
 
 /// A segment's duration scaled by a fraction between 0 and 1.
-fn scale(duration: std::time::Duration, fraction: f64) -> chrono::Duration {
+pub(super) fn scale(duration: std::time::Duration, fraction: f64) -> chrono::Duration {
     chrono::Duration::from_std(duration.mul_f64(fraction)).unwrap_or_else(|_| chrono::Duration::zero())
 }
 

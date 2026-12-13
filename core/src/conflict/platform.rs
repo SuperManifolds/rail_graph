@@ -25,6 +25,24 @@ pub(super) struct PlatformOccupancy {
     pub alternatives: Vec<usize>,
 }
 
+/// The stops of `journey` at a platform, in order: each one's position in
+/// `station_times` and its station's display index. Junctions and nodes
+/// without a display index have no platform.
+pub(super) fn platform_stops<'a>(
+    journey: &'a TrainJourney,
+    ctx: &'a ConflictContext,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    journey
+        .station_times
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (node_idx, _, _))| {
+            let station_idx = ctx.index.display(*node_idx)?;
+            // Junctions don't have platforms
+            (!ctx.index.is_junction(*node_idx)).then_some((i, station_idx))
+        })
+}
+
 /// Extract all platform occupancies from a journey
 pub(super) fn extract_platform_occupancies(
     journey: &TrainJourney,
@@ -33,17 +51,8 @@ pub(super) fn extract_platform_occupancies(
     let mut occupancies = Vec::new();
     let buffer = ctx.minimum_separation;
 
-    for (i, (node_idx, arrival_time, departure_time)) in
-        journey.station_times.iter().enumerate()
-    {
-        let Some(station_idx) = ctx.index.display(*node_idx) else {
-            continue;
-        };
-
-        // Skip junctions - they don't have platforms
-        if ctx.index.is_junction(*node_idx) {
-            continue;
-        }
+    for (i, station_idx) in platform_stops(journey, ctx) {
+        let (_, arrival_time, departure_time) = &journey.station_times[i];
 
         // Determine which platform this journey uses at this station
         // A train can only occupy ONE platform at a time during a stop

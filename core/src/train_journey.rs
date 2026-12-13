@@ -1167,6 +1167,7 @@ mod tests {
             fleet_in_save: None,
             external_template: Vec::new(),
             external_baseline: None,
+            path_blocks: Vec::new(),
         }
     }
 
@@ -1664,6 +1665,7 @@ mod tests {
             fleet_in_save: None,
             external_template: Vec::new(),
             external_baseline: None,
+            path_blocks: Vec::new(),
         };
 
         let journeys = TrainJourney::generate_journeys(&[line], &graph, None);
@@ -1812,6 +1814,7 @@ mod tests {
             fleet_in_save: None,
             external_template: Vec::new(),
             external_baseline: None,
+            path_blocks: Vec::new(),
         };
 
         // Apply sync to create return route
@@ -2017,6 +2020,7 @@ mod tests {
             fleet_in_save: None,
             external_template: Vec::new(),
             external_baseline: None,
+            path_blocks: Vec::new(),
         };
 
         line.apply_route_sync_if_enabled();

@@ -24,6 +24,7 @@ pub enum ConflictType {
     PlatformTooShort,  // Train longer than the platform it stops at
     Headway,           // Same-direction trains on one track closer than the minimum headway
     Junction,          // Conflicting movements through a flat junction within the clearance
+    PathBlocked,       // Train waiting at a path signal for the track and platforms up to the next one
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -139,6 +140,12 @@ impl Conflict {
                     self.journey1_id, self.journey2_id, station1_name
                 )
             }
+            ConflictType::PathBlocked => {
+                format!(
+                    "{} waits {} s at a path signal between {} and {} for {}",
+                    self.journey1_id, self.overlap_s, station1_name, station2_name, self.journey2_id
+                )
+            }
         };
 
         with_uncertainty(base_message, self.timing_uncertain)
@@ -156,6 +163,10 @@ impl Conflict {
             ConflictType::InvalidMeet => format!(
                 "{} cannot meet {} at {} Platform {}",
                 self.journey1_id, self.journey2_id, station1_name, platform_name
+            ),
+            ConflictType::PathBlocked => format!(
+                "{} waits {} s at a path signal near {} for {}, which holds Platform {}",
+                self.journey1_id, self.overlap_s, station1_name, self.journey2_id, platform_name
             ),
             _ => format!(
                 "{} conflicts with {} at {} Platform {}",
@@ -178,6 +189,7 @@ impl Conflict {
             ConflictType::PlatformTooShort => "Platform Too Short",
             ConflictType::Headway => "Headway",
             ConflictType::Junction => "Junction Conflict",
+            ConflictType::PathBlocked => "Path Blocked",
         }
     }
 }
@@ -284,6 +296,31 @@ fn governs(direction: BlockDirection, forward: bool) -> bool {
     }
 }
 
+/// A point on a line's route: on the edge a train enters from `from_node`,
+/// a fraction of the way along it in the direction of travel.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PathAnchor {
+    /// Node index (as usize) the train enters the edge from.
+    pub from_node: usize,
+    pub edge: usize,
+    /// From 0 at `from_node` to 1 at the edge's other end.
+    pub fraction: f64,
+}
+
+/// A NIMBY path block placed on one direction of a line's route: a train
+/// passing `enter` needs the track up to `exit` and the platforms between.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedPathBlock {
+    /// NIMBY id of the signal at `enter`.
+    pub signal: String,
+    /// On the forward route, else on the return route.
+    pub forward: bool,
+    pub enter: PathAnchor,
+    pub exit: PathAnchor,
+    /// The route's edges from `enter` to `exit`, both included.
+    pub edges: Vec<usize>,
+}
+
 /// An edge at a junction and its direction from the junction, as a unit
 /// vector `(x, y)` in canvas coordinates.
 pub type JunctionBranch = (usize, (f64, f64));
@@ -345,6 +382,12 @@ pub struct SerializableConflictContext {
     /// Meets are checked against train lengths either way.
     #[serde(default = "default_check_platform_length")]
     pub check_platform_length: bool,
+    /// NIMBY path blocks by line, placed on the lines' routes.
+    #[serde(default)]
+    pub path_blocks: HashMap<uuid::Uuid, Vec<ResolvedPathBlock>>,
+    /// Length in km of each edge with a known length.
+    #[serde(default)]
+    pub edge_lengths_km: HashMap<usize, f64>,
 }
 
 fn default_check_platform_length() -> bool {
@@ -368,9 +411,13 @@ impl SerializableConflictContext {
         let mut edge_info = HashMap::new();
         let mut track_directions = HashMap::new();
         let mut edge_blocks = HashMap::new();
+        let mut edge_lengths_km = HashMap::new();
         for edge in graph.graph.edge_references() {
             let edge_idx = edge.id().index();
             let track_segment = edge.weight();
+            if let Some(length_km) = track_segment.distance.filter(|d| d.is_finite() && *d > 0.0) {
+                edge_lengths_km.insert(edge_idx, length_km);
+            }
             let is_single_bidirectional = track_segment.tracks.len() == 1
                 && matches!(track_segment.tracks[0].direction, TrackDirection::Bidirectional);
             edge_info.insert(edge_idx, (is_single_bidirectional, track_segment.tracks.len()));
@@ -430,6 +477,8 @@ impl SerializableConflictContext {
             junction_branches,
             handedness: TrackHandedness::default(),
             check_platform_length: default_check_platform_length(),
+            path_blocks: HashMap::new(),
+            edge_lengths_km,
         }
     }
 
@@ -451,7 +500,8 @@ impl SerializableConflictContext {
         )
         .with_spacing(settings.minimum_headway, settings.junction_clearance)
         .with_handedness(settings.track_handedness)
-        .with_lines(lines);
+        .with_lines(lines)
+        .with_path_blocks(graph, lines);
         context.check_platform_length = settings.check_platform_length;
         context
     }
@@ -482,6 +532,22 @@ impl SerializableConflictContext {
             .iter()
             .filter_map(|line| Some((line.id, line.train_length_m?)))
             .filter(|(_, length)| length.is_finite() && *length > 0.0)
+            .collect();
+        self
+    }
+
+    /// Check the lines' NIMBY path blocks, placed on their routes. Blocks
+    /// that do not resolve on a route are left out.
+    #[must_use]
+    pub fn with_path_blocks(mut self, graph: &RailwayGraph, lines: &[Line]) -> Self {
+        self.path_blocks = lines
+            .iter()
+            .filter(|line| !line.path_blocks.is_empty())
+            .filter_map(|line| {
+                let resolved: Vec<ResolvedPathBlock> =
+                    super::path_block::resolve_path_blocks(line, graph).into_iter().flatten().collect();
+                (!resolved.is_empty()).then_some((line.id, resolved))
+            })
             .collect();
         self
     }

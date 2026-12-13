@@ -266,6 +266,33 @@ pub struct Line {
     /// The import's routes and schedule, for the NIMBY timetable export.
     #[serde(default)]
     pub external_baseline: Option<ExternalBaseline>,
+    /// NIMBY Rails path blocks along the line's routes, each direction with
+    /// its own entries.
+    #[serde(default)]
+    pub path_blocks: Vec<PathBlock>,
+}
+
+/// A NIMBY Rails path signal and the stretch it reserves: a train passing
+/// `enter` needs the track up to `exit`, the station platforms between
+/// them included.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PathBlock {
+    /// NIMBY id of the signal at `enter`.
+    pub signal: String,
+    pub enter: StopPosition,
+    /// The next path signal facing the train, or the next block balise.
+    pub exit: StopPosition,
+}
+
+/// A point on a line's path between two consecutive stops.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StopPosition {
+    /// NIMBY station id of the stop the train leaves.
+    pub from: String,
+    /// NIMBY station id of the next stop, in travel order.
+    pub to: String,
+    /// Distance along the line's path from `from`.
+    pub km: f64,
 }
 
 fn default_visible() -> bool {
@@ -487,6 +514,7 @@ impl Line {
                     fleet_in_save: None,
                     external_template: Vec::new(),
                     external_baseline: None,
+                    path_blocks: Vec::new(),
                 }
             })
             .collect()
@@ -1483,6 +1511,7 @@ mod tests {
             fleet_in_save: None,
             external_template: Vec::new(),
             external_baseline: None,
+            path_blocks: Vec::new(),
         };
 
         assert!(line.uses_edge(1));
@@ -1528,6 +1557,7 @@ mod tests {
             fleet_in_save: None,
             external_template: Vec::new(),
             external_baseline: None,
+            path_blocks: Vec::new(),
         };
 
         assert!(line.uses_any_edge(&[1, 5, 6]));
@@ -1576,6 +1606,7 @@ mod tests {
             fleet_in_save: None,
             external_template: Vec::new(),
             external_baseline: None,
+            path_blocks: Vec::new(),
         };
 
         // Simulate deleting a station that used edges 1 and 2, creating bypass edge 10
@@ -1635,6 +1666,7 @@ mod tests {
             fleet_in_save: None,
             external_template: Vec::new(),
             external_baseline: None,
+            path_blocks: Vec::new(),
         };
 
         // Remove edge 1 but no bypass mapping
@@ -1704,6 +1736,7 @@ mod tests {
             fleet_in_save: None,
             external_template: Vec::new(),
             external_baseline: None,
+            path_blocks: Vec::new(),
         };
 
         line.fix_track_indices_after_change(edge.index(), 2, &graph);
@@ -1818,6 +1851,7 @@ mod tests {
             fleet_in_save: None,
             external_template: Vec::new(),
             external_baseline: None,
+            path_blocks: Vec::new(),
         }
     }
 
@@ -1971,6 +2005,7 @@ mod tests {
             fleet_in_save: None,
             external_template: Vec::new(),
             external_baseline: None,
+            path_blocks: Vec::new(),
         };
 
         // Delete the direct edge B -> C
@@ -2032,6 +2067,7 @@ mod tests {
             fleet_in_save: None,
             external_template: Vec::new(),
             external_baseline: None,
+            path_blocks: Vec::new(),
         };
 
         // Delete the edge

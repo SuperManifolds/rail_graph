@@ -592,11 +592,12 @@ pub fn conflict_type_name(kind: ConflictType) -> &'static str {
         ConflictType::PlatformTooShort => "platform_too_short",
         ConflictType::Headway => "headway",
         ConflictType::Junction => "junction",
+        ConflictType::PathBlocked => "path_blocked",
     }
 }
 
 /// Every conflict type name `conflict_type_name` returns.
-pub const CONFLICT_TYPE_NAMES: [&str; 8] = [
+pub const CONFLICT_TYPE_NAMES: [&str; 9] = [
     "head_on",
     "overtaking",
     "block_violation",
@@ -605,6 +606,7 @@ pub const CONFLICT_TYPE_NAMES: [&str; 8] = [
     "platform_too_short",
     "headway",
     "junction",
+    "path_blocked",
 ];
 
 #[derive(Debug, Serialize)]

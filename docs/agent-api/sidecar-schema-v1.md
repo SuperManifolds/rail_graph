@@ -158,7 +158,14 @@ sidecar was read alongside. The importer warns when they differ.
   "train_length_m": 214.6,
   "min_turnaround_s": 300,
   "trains": 12,
-  "tracks": [{ "from": "0x3001", "to": "0x3002", "km": 12.7, "nth": 1 }]
+  "tracks": [{ "from": "0x3001", "to": "0x3002", "km": 12.7, "nth": 1 }],
+  "path_blocks": [
+    {
+      "signal": "8553.1",
+      "enter": { "from": "0x3001", "to": "0x3002", "km": 1.007 },
+      "exit": { "from": "0x3002", "to": "0x3003", "km": 0.335 }
+    }
+  ]
 }
 ```
 
@@ -173,6 +180,17 @@ sidecar was read alongside. The importer warns when they differ.
   boundary; the entry applies from there to the next entry for the same pair, or to `to`. Several
   entries per pair are allowed. Sections before a pair's first entry, and pairs not listed, keep
   their track. An entry for a pair the line does not run gives a warning.
+- `path_blocks` (optional): the path signals the line passes and what each reserves. `signal` is the
+  signal's NIMBY id. `enter` is where the signal stands and `exit` where its path ends: the next
+  path signal facing the train, or the next block balise facing either way. Each gives `from` and
+  `to`, NIMBY station ids of consecutive stops in travel order, and `km` measured along the line's
+  path from `from`, as in `tracks`. A `km` past the pair's end is its end. `enter` and `exit` may lie
+  in different stop pairs, and the block then holds the platforms of the stations between. Each
+  direction has its own entries. When the field is given it replaces the line's path blocks
+  (`Line.path_blocks`), and an empty list clears them. An entry whose `enter` or `exit` is on
+  neither of the line's routes, or whose `exit` comes before its `enter`, gives a warning and is
+  left out of conflict detection, which reports a train waiting at such a signal as
+  `path_blocked`.
 
 ## How Rail Graph applies it (agreed 2026-12-11)
 
