@@ -249,6 +249,12 @@ pub struct SegmentDto {
     pub destination_platform: usize,
     pub duration_s: Option<i64>,
     pub wait_s: i64,
+    /// Platforms the train may take at the origin when its own is held.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub origin_alternatives: Vec<usize>,
+    /// Platforms the train may take at the destination when its own is held.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub destination_alternatives: Vec<usize>,
 }
 
 impl SegmentDto {
@@ -260,6 +266,8 @@ impl SegmentDto {
             destination_platform: segment.destination_platform,
             duration_s: segment.duration.map(duration_s),
             wait_s: duration_s(segment.wait_time),
+            origin_alternatives: segment.alternative_platforms.origin.clone(),
+            destination_alternatives: segment.alternative_platforms.destination.clone(),
         }
     }
 }

@@ -109,6 +109,8 @@ struct EdgeUse {
 struct PlatformUse {
     node: NodeIndex,
     platform: usize,
+    /// Platforms the train takes instead when `platform` is held.
+    alternatives: Vec<usize>,
     /// Arrival less the platform buffer to departure plus the buffer.
     occupied: Interval,
     /// Arrival to departure.
@@ -289,9 +291,14 @@ fn platform_uses(patterns: &Patterns, index: usize, rules: &Rules) -> Vec<Platfo
         .map(|i| {
             let arrival = &pattern.arrivals[i];
             let departure = &pattern.departures[i];
-            let platform = match i.checked_sub(1) {
-                Some(previous) => pattern.segments[previous].destination_platform,
-                None => pattern.segments.first().map_or(0, |s| s.origin_platform),
+            let (platform, alternatives) = match i.checked_sub(1) {
+                Some(previous) => {
+                    let segment = &pattern.segments[previous];
+                    (segment.destination_platform, segment.alternative_platforms.destination.clone())
+                }
+                None => pattern.segments.first().map_or((0, Vec::new()), |s| {
+                    (s.origin_platform, s.alternative_platforms.origin.clone())
+                }),
             };
             let start = if i == 0 {
                 arrival.clone()
@@ -309,6 +316,7 @@ fn platform_uses(patterns: &Patterns, index: usize, rules: &Rules) -> Vec<Platfo
             PlatformUse {
                 node: pattern.nodes[i],
                 platform,
+                alternatives,
                 occupied: Interval { start, end },
                 standing: Interval {
                     start: arrival.clone(),
@@ -395,7 +403,9 @@ fn block_pairs(a: &EdgeUse, b: &EdgeUse, fractions: &[f64]) -> Vec<Pair> {
 }
 
 /// Whether two trains at one station meet there on single track and the
-/// station cannot hold them both on the platforms they use.
+/// station cannot hold them both on different platforms among their own and
+/// their alternatives (long enough for them, when the project checks
+/// platform lengths).
 fn bad_meet(
     a: &PlatformUse,
     b: &PlatformUse,
@@ -416,9 +426,27 @@ fn bad_meet(
     let Some(station) = station else { return true };
     let too_long = |line: uuid::Uuid, platform: usize| {
         let train = rules.context.train_lengths_m.get(&line);
-        matches!((train, station.platform_length_m(platform)), (Some(t), Some(p)) if *t > p)
+        rules.context.check_platform_length
+            && matches!((train, station.platform_length_m(platform)), (Some(t), Some(p)) if *t > p)
     };
-    a.platform == b.platform || too_long(lines.0, a.platform) || too_long(lines.1, b.platform)
+    !a.candidates().any(|pa| {
+        b.candidates()
+            .any(|pb| pa != pb && !too_long(lines.0, pa) && !too_long(lines.1, pb))
+    })
+}
+
+impl PlatformUse {
+    /// Its platform, then its alternatives.
+    fn candidates(&self) -> impl Iterator<Item = usize> + '_ {
+        std::iter::once(self.platform).chain(self.alternatives.iter().copied())
+    }
+
+    /// Whether it holds its platform for itself: it has no alternative to
+    /// move to. A stop with alternatives is left to the conflict check,
+    /// which assigns them across every train.
+    fn holds_its_platform(&self) -> bool {
+        self.alternatives.is_empty()
+    }
 }
 
 /// Spacings between two different patterns.
@@ -452,7 +480,7 @@ fn pair_spacings(
     for u in &a.occupations.platforms {
         for v in b.occupations.platforms.iter().filter(|v| v.node == u.node) {
             let place = Place::Node(u.node.index());
-            if v.platform == u.platform {
+            if v.platform == u.platform && u.holds_its_platform() && v.holds_its_platform() {
                 if ignore_same_way && u.arrival_edge.is_some() && u.arrival_edge == v.arrival_edge {
                     continue;
                 }
@@ -504,7 +532,7 @@ fn own_spacings(a: &Side, rules: &Rules, program: &mut Program, spacings: &mut V
         let (kind, pairs) = edge_rule(u, u, rules);
         add(kind, Place::Section(u.edge), pairs);
     }
-    for u in &a.occupations.platforms {
+    for u in a.occupations.platforms.iter().filter(|u| u.holds_its_platform()) {
         let kind = if u.turnaround {
             RuleKind::Turnaround
         } else {

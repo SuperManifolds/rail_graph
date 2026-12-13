@@ -42,7 +42,10 @@ pub struct NimbyImportOptions {
     /// With `schedules`, update existing lines that have the same code
     /// instead of adding new ones. An updated line takes its routes and
     /// runs from the export: departures from an earlier import are replaced,
-    /// and manual departures added by hand stay.
+    /// and manual departures added by hand stay. Each stop takes the
+    /// export's wait, except a wait changed since the earlier import, which
+    /// stays. A line without an import baseline keeps its waits by station,
+    /// per direction.
     #[serde(default)]
     pub update_existing: bool,
 }
@@ -802,6 +805,59 @@ mod tests {
         assert!(r40.external_baseline.is_some());
         assert!(outcome.touched.contains(&ObjectId::Line(r40_id)));
         assert!(outcome.created.is_empty());
+    }
+
+    /// The wait R40's `route` makes at NIMBY stop `stop`.
+    fn wait_at(route: &[crate::models::RouteSegment], stop: usize) -> i64 {
+        route
+            .iter()
+            .find(|segment| segment.external_stop_idx == Some(stop))
+            .map(|segment| segment.wait_time.num_seconds())
+            .expect("a segment at the stop")
+    }
+
+    #[test]
+    fn a_line_update_keeps_waits_edited_since_the_import_and_takes_the_rest() {
+        let (mut project, _) = import_with_sidecar(&bergensbanen_files(BERGENSBANEN_SIDECAR));
+        let r40_id = line(&project, "0x10").id;
+        let r40_index = project.lines.iter().position(|l| l.id == r40_id).expect("R40");
+        // The owner makes R40 wait two minutes at Dale on the way out.
+        project.lines[r40_index]
+            .forward_route
+            .iter_mut()
+            .find(|segment| segment.external_stop_idx == Some(3))
+            .expect("Dale")
+            .wait_time = chrono::Duration::seconds(120);
+
+        // The game retimes the Voss stop on the way out to two minutes.
+        let mut export: serde_json::Value =
+            serde_json::from_str(BERGENSBANEN_EXPORT).expect("fixture");
+        let voss = export
+            .as_array_mut()
+            .and_then(|records| records.iter_mut().find(|record| record["id"] == "0x10"))
+            .and_then(|r40| r40["stops"].get_mut(4))
+            .expect("R40's Voss stop");
+        voss["departure"] = serde_json::json!(3720);
+        let files = MemoryFiles(HashMap::from([(
+            "update.json".to_string(),
+            export.to_string(),
+        )]));
+        let op = ImportOp::ImportNimby {
+            path: "update.json".to_string(),
+            options: NimbyImportOptions {
+                infrastructure: false,
+                update_existing: true,
+                ..NimbyImportOptions::default()
+            },
+            sidecar_path: None,
+        };
+        run(&mut project, &op, &files).expect("update");
+
+        let r40 = &project.lines[r40_index];
+        assert_eq!(wait_at(&r40.forward_route, 3), 120, "the owner's Dale wait stays");
+        assert_eq!(wait_at(&r40.forward_route, 4), 120, "the game's new Voss wait wins");
+        assert_eq!(wait_at(&r40.forward_route, 1), 60);
+        assert_eq!(wait_at(&r40.return_route, 7), 60, "Dale on the way back keeps its own wait");
     }
 
     #[test]

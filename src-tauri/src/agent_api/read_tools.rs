@@ -1343,6 +1343,7 @@ pub mod tests {
             duration: Some(chrono::Duration::minutes(RUN_MINUTES)),
             wait_time: chrono::Duration::seconds(30),
             external_stop_idx: None,
+            alternative_platforms: railgraph_core::models::AlternativePlatforms::default(),
         };
         line.forward_route = vec![segment(ab), segment(bc)];
         line.frequency = chrono::Duration::minutes(HEADWAY_MINUTES);

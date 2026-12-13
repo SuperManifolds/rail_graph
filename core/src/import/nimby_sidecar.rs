@@ -15,8 +15,9 @@ use super::nimby::{
     METERS_PER_KM, PASSING_LOOP_WAYPOINT_TOLERANCE,
 };
 use crate::models::{
-    BlockBoundary, BlockDirection, Junction, Junctions, Line, Node, Platform, Project,
-    RailwayGraph, RouteSegment, StationNode, Track, TrackDirection, Tracks,
+    AlternativePlatforms, BlockBoundary, BlockDirection, Junction, Junctions, Line, Node,
+    Platform, Project, RailwayGraph, RouteSegment, StationNode, Track, TrackDirection,
+    TrackHandedness, Tracks,
 };
 use crate::ops::{split_edge_with_node, RemovedSlots};
 
@@ -1019,9 +1020,10 @@ fn reroute_direct_branch(
     report: &mut SidecarReport,
 ) {
     let graph = &project.graph;
+    let handedness = project.settings.track_handedness;
     for line in &mut project.lines {
-        reroute_route(&mut line.forward_route, graph, direct, path, false);
-        reroute_route(&mut line.return_route, graph, direct, path, true);
+        reroute_route(&mut line.forward_route, graph, (direct, path), false, handedness);
+        reroute_route(&mut line.return_route, graph, (direct, path), true, handedness);
     }
     for &edge in &direct.shared {
         if project
@@ -1051,9 +1053,9 @@ fn reroute_direct_branch(
 fn reroute_route(
     route: &mut Vec<RouteSegment>,
     graph: &RailwayGraph,
-    direct: &DirectBranch,
-    path: &[EdgeIndex],
+    (direct, path): (&DirectBranch, &[EdgeIndex]),
     against_by_default: bool,
+    handedness: TrackHandedness,
 ) {
     let shared: Vec<usize> = direct.shared.iter().map(|edge| edge.index()).collect();
     if !route
@@ -1083,7 +1085,7 @@ fn reroute_route(
             arrives_at[last] != Some(direct.end)
         };
         let run = &route[index..=last];
-        rerouted.extend(rerouted_run(graph, run, toward_branch, direct, path));
+        rerouted.extend(rerouted_run(graph, run, toward_branch, (direct, path), handedness));
         index = last + 1;
     }
     *route = rerouted;
@@ -1105,8 +1107,8 @@ fn rerouted_run(
     graph: &RailwayGraph,
     run: &[RouteSegment],
     toward_branch: bool,
-    direct: &DirectBranch,
-    path: &[EdgeIndex],
+    (direct, path): (&DirectBranch, &[EdgeIndex]),
+    handedness: TrackHandedness,
 ) -> Vec<RouteSegment> {
     let (Some(first), Some(last)) = (run.first(), run.last()) else {
         return Vec::new();
@@ -1123,8 +1125,12 @@ fn rerouted_run(
         travel: run.iter().map(|segment| segment.duration).sum(),
         wait: last.wait_time,
         stop: last.external_stop_idx,
+        alternatives: AlternativePlatforms {
+            origin: first.alternative_platforms.origin.clone(),
+            destination: last.alternative_platforms.destination.clone(),
+        },
     };
-    leg_segments(graph, &edges, &leg)
+    leg_segments(graph, &edges, &leg, handedness)
 }
 
 /// Give the edges at a sidecar junction the track bearings the sidecar
@@ -1407,6 +1413,7 @@ mod tests {
             duration: Some(Duration::minutes(20)),
             wait_time: Duration::seconds(wait_s),
             external_stop_idx: stop,
+            alternative_platforms: AlternativePlatforms::default(),
         }
     }
 

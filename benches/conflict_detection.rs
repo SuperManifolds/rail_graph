@@ -200,6 +200,7 @@ impl Pattern {
                         track_index: track,
                         origin_platform: origin,
                         destination_platform: destination,
+                        alternative_platforms: nimby_graph::models::AlternativePlatforms::default(),
                     })
                     .collect(),
                 color: "#1F77B4".to_string(),

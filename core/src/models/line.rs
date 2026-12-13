@@ -50,6 +50,31 @@ pub struct RouteSegment {
     /// segment of each imported leg.
     #[serde(default)]
     pub external_stop_idx: Option<usize>,
+    /// Platforms the train may use at either end when its own is taken.
+    #[serde(default)]
+    pub alternative_platforms: AlternativePlatforms,
+}
+
+/// Platforms a train may use instead of its origin or destination platform
+/// when that one is taken, in order of preference, as NIMBY Rails stops list
+/// them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlternativePlatforms {
+    #[serde(default)]
+    pub origin: Vec<usize>,
+    #[serde(default)]
+    pub destination: Vec<usize>,
+}
+
+impl AlternativePlatforms {
+    /// The same platforms for a train running the segment the other way.
+    #[must_use]
+    pub fn reversed(&self) -> Self {
+        Self {
+            origin: self.destination.clone(),
+            destination: self.origin.clone(),
+        }
+    }
 }
 
 /// One NIMBY Rails run: the schedule and shift it belongs to and its
@@ -352,6 +377,10 @@ impl EdgeSplit {
                 duration: durations.map(|(arrive, _)| arrive),
                 wait_time: Duration::zero(),
                 external_stop_idx: None,
+                alternative_platforms: AlternativePlatforms {
+                    origin: segment.alternative_platforms.origin.clone(),
+                    destination: Vec::new(),
+                },
             });
             new_route.push(RouteSegment {
                 edge_index: depart,
@@ -361,6 +390,10 @@ impl EdgeSplit {
                 duration: durations.map(|(_, depart)| depart),
                 wait_time: segment.wait_time,
                 external_stop_idx: segment.external_stop_idx,
+                alternative_platforms: AlternativePlatforms {
+                    origin: Vec::new(),
+                    destination: segment.alternative_platforms.destination.clone(),
+                },
             });
         }
         *route = new_route;
@@ -513,6 +546,10 @@ impl Line {
                 duration: combined_duration,
                 wait_time: next_segment.wait_time,
                 external_stop_idx: next_segment.external_stop_idx,
+                alternative_platforms: AlternativePlatforms {
+                    origin: segment.alternative_platforms.origin.clone(),
+                    destination: next_segment.alternative_platforms.destination.clone(),
+                },
             });
 
             i += 2; // Skip both segments
@@ -848,11 +885,11 @@ impl Line {
 
         // Build a map of edge_index -> (track_index, origin_platform, destination_platform, wait_time)
         // This preserves user-configured tracks, platforms, and wait times from the existing return route
-        let existing_settings: HashMap<usize, (usize, usize, usize, Duration)> = self.return_route
+        let existing_settings: HashMap<usize, (usize, usize, usize, Duration, AlternativePlatforms)> = self.return_route
             .iter()
             .map(|seg| (
                 seg.edge_index,
-                (seg.track_index, seg.origin_platform, seg.destination_platform, seg.wait_time)
+                (seg.track_index, seg.origin_platform, seg.destination_platform, seg.wait_time, seg.alternative_platforms.clone())
             ))
             .collect();
 
@@ -861,7 +898,7 @@ impl Line {
 
         for (i, forward_seg) in self.forward_route.iter().rev().enumerate() {
             // If we have existing settings for this edge in return route, preserve tracks/platforms/wait_time
-            if let Some((track_index, origin_platform, destination_platform, wait_time)) =
+            if let Some((track_index, origin_platform, destination_platform, wait_time, alternative_platforms)) =
                 existing_settings.get(&forward_seg.edge_index) {
                 // Preserve user-configured tracks, platforms, and wait time, clear duration
                 new_return_route.push(RouteSegment {
@@ -872,6 +909,7 @@ impl Line {
                     duration: None,
                     wait_time: *wait_time,
                     external_stop_idx: None,
+                    alternative_platforms: alternative_platforms.clone(),
                 });
             } else {
                 // This is a new edge not in the return route, use defaults from forward route
@@ -894,6 +932,7 @@ impl Line {
                     duration: None,
                     wait_time,
                     external_stop_idx: None,
+                    alternative_platforms: forward_seg.alternative_platforms.reversed(),
                 });
             }
         }
@@ -946,6 +985,10 @@ impl Line {
                     duration: segment.duration.map(|d| d / path.len().max(1) as i32),
                     wait_time: if i == 0 { segment.wait_time } else { Duration::zero() },
                     external_stop_idx: if i == path.len() - 1 { segment.external_stop_idx } else { None },
+                    alternative_platforms: AlternativePlatforms {
+                        origin: if i == 0 { segment.alternative_platforms.origin.clone() } else { Vec::new() },
+                        destination: if i == path.len() - 1 { segment.alternative_platforms.destination.clone() } else { Vec::new() },
+                    },
                 };
                 new_segments.push(new_segment);
             }
@@ -1044,6 +1087,7 @@ impl Line {
                 duration: None,
                 wait_time: default_wait,
                 external_stop_idx: None,
+                alternative_platforms: AlternativePlatforms::default(),
             };
 
             match direction {
@@ -1214,6 +1258,7 @@ impl Line {
                 duration: None,
                 wait_time: default_wait,
                 external_stop_idx: None,
+                alternative_platforms: AlternativePlatforms::default(),
             });
 
             current_node = next_node;
@@ -1373,6 +1418,7 @@ mod tests {
             duration: Some(Duration::minutes(5)),
             wait_time: Duration::seconds(30),
             external_stop_idx: None,
+            alternative_platforms: AlternativePlatforms::default(),
         }
     }
 
@@ -1634,6 +1680,7 @@ mod tests {
                 duration: Some(Duration::minutes(5)),
                 wait_time: Duration::seconds(30),
                 external_stop_idx: None,
+                alternative_platforms: AlternativePlatforms::default(),
             }],
             return_route: vec![],
             sync_routes: true,

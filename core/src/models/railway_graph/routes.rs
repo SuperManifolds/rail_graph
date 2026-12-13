@@ -464,6 +464,7 @@ mod tests {
             duration: Some(Duration::minutes(5)),
             wait_time: Duration::seconds(30),
             external_stop_idx: None,
+            alternative_platforms: crate::models::AlternativePlatforms::default(),
         }
     }
 
@@ -769,6 +770,7 @@ mod tests {
                     duration: Some(Duration::minutes(5)),
                     wait_time: Duration::seconds(30),
                     external_stop_idx: None,
+                    alternative_platforms: crate::models::AlternativePlatforms::default(),
                 });
             }
         }

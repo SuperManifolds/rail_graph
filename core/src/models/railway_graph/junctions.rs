@@ -598,6 +598,7 @@ mod tests {
                 duration: Some(Duration::minutes(5)),
                 wait_time: Duration::seconds(0),
                 external_stop_idx: None,
+                alternative_platforms: crate::models::AlternativePlatforms::default(),
             },
             RouteSegment {
                 edge_index: e2.index(),
@@ -607,6 +608,7 @@ mod tests {
                 duration: Some(Duration::minutes(5)),
                 wait_time: Duration::seconds(30),
                 external_stop_idx: None,
+                alternative_platforms: crate::models::AlternativePlatforms::default(),
             },
         ];
 
@@ -654,6 +656,7 @@ mod tests {
                 duration: Some(Duration::minutes(5)),
                 wait_time: Duration::seconds(0),
                 external_stop_idx: None,
+                alternative_platforms: crate::models::AlternativePlatforms::default(),
             },
             RouteSegment {
                 edge_index: e2.index(),
@@ -663,6 +666,7 @@ mod tests {
                 duration: Some(Duration::minutes(5)),
                 wait_time: Duration::seconds(30),
                 external_stop_idx: None,
+                alternative_platforms: crate::models::AlternativePlatforms::default(),
             },
         ];
 
@@ -854,6 +858,7 @@ mod tests {
                 duration: Some(Duration::minutes(5)),
                 wait_time: Duration::seconds(0),
                 external_stop_idx: None,
+                alternative_platforms: crate::models::AlternativePlatforms::default(),
             },
             RouteSegment {
                 edge_index: e2.index(),
@@ -863,6 +868,7 @@ mod tests {
                 duration: Some(Duration::minutes(5)),
                 wait_time: Duration::seconds(30),
                 external_stop_idx: None,
+                alternative_platforms: crate::models::AlternativePlatforms::default(),
             },
         ];
 
@@ -878,6 +884,7 @@ mod tests {
                 duration: Some(Duration::minutes(5)),
                 wait_time: Duration::seconds(0),
                 external_stop_idx: None,
+                alternative_platforms: crate::models::AlternativePlatforms::default(),
             },
             RouteSegment {
                 edge_index: e1_rev.index(),
@@ -887,6 +894,7 @@ mod tests {
                 duration: Some(Duration::minutes(5)),
                 wait_time: Duration::seconds(30),
                 external_stop_idx: None,
+                alternative_platforms: crate::models::AlternativePlatforms::default(),
             },
         ];
 

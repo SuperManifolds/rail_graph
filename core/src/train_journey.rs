@@ -41,6 +41,8 @@ pub struct JourneySegment {
     pub track_index: usize,
     pub origin_platform: usize,
     pub destination_platform: usize,
+    #[serde(default)]
+    pub alternative_platforms: crate::models::AlternativePlatforms,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -122,6 +124,7 @@ impl TrainJourney {
                     track_index: seg.track_index,
                     origin_platform: seg.origin_platform,
                     destination_platform: seg.destination_platform,
+                    alternative_platforms: seg.alternative_platforms.clone(),
                 });
             }
         }
@@ -238,6 +241,7 @@ impl TrainJourney {
                     track_index: seg.track_index,
                     origin_platform: seg.origin_platform,
                     destination_platform: seg.destination_platform,
+                    alternative_platforms: seg.alternative_platforms.clone(),
                 });
             }
         }
@@ -1122,6 +1126,7 @@ mod tests {
                     duration: Some(Duration::minutes(10)),
                     wait_time: Duration::seconds(30),
                     external_stop_idx: None,
+                    alternative_platforms: crate::models::AlternativePlatforms::default(),
                 },
                 RouteSegment {
                     edge_index: edge2.index(),
@@ -1131,6 +1136,7 @@ mod tests {
                     duration: Some(Duration::minutes(15)),
                     wait_time: Duration::seconds(30),
                     external_stop_idx: None,
+                    alternative_platforms: crate::models::AlternativePlatforms::default(),
                 },
             ],
             return_route: vec![],
@@ -1223,6 +1229,7 @@ mod tests {
             track_index: 1,
             origin_platform: 2,
             destination_platform: 3,
+            alternative_platforms: crate::models::AlternativePlatforms::default(),
         };
 
         assert_eq!(segment.edge_index, 0);
@@ -1363,6 +1370,7 @@ mod tests {
                     duration: Some(Duration::minutes(15)),
                     wait_time: Duration::seconds(30),
                     external_stop_idx: None,
+                    alternative_platforms: crate::models::AlternativePlatforms::default(),
                 },
                 RouteSegment {
                     edge_index: e2.index(),
@@ -1372,6 +1380,7 @@ mod tests {
                     duration: Some(Duration::minutes(10)),
                     wait_time: Duration::seconds(30),
                     external_stop_idx: None,
+                    alternative_platforms: crate::models::AlternativePlatforms::default(),
                 },
             ];
 
@@ -1614,6 +1623,7 @@ mod tests {
                     duration: Some(Duration::minutes(5)),
                     wait_time: Duration::seconds(0), // No wait at junction,
                     external_stop_idx: None,
+                    alternative_platforms: crate::models::AlternativePlatforms::default(),
                 },
                 RouteSegment {
                     edge_index: edge2.index(),
@@ -1623,6 +1633,7 @@ mod tests {
                     duration: Some(Duration::minutes(5)),
                     wait_time: Duration::seconds(30),
                     external_stop_idx: None,
+                    alternative_platforms: crate::models::AlternativePlatforms::default(),
                 },
             ],
             return_route: vec![],
@@ -1730,6 +1741,7 @@ mod tests {
                     duration: Some(Duration::minutes(12)), // Covers segments 0, 1, 2
                     wait_time: Duration::seconds(30),
                     external_stop_idx: None,
+                    alternative_platforms: crate::models::AlternativePlatforms::default(),
                 },
                 RouteSegment {
                     edge_index: edge_bc.index(),
@@ -1739,6 +1751,7 @@ mod tests {
                     duration: None, // Gap
                     wait_time: Duration::seconds(30),
                     external_stop_idx: None,
+                    alternative_platforms: crate::models::AlternativePlatforms::default(),
                 },
                 RouteSegment {
                     edge_index: edge_cd.index(),
@@ -1748,6 +1761,7 @@ mod tests {
                     duration: None, // Gap
                     wait_time: Duration::seconds(30),
                     external_stop_idx: None,
+                    alternative_platforms: crate::models::AlternativePlatforms::default(),
                 },
                 RouteSegment {
                     edge_index: edge_de.index(),
@@ -1757,6 +1771,7 @@ mod tests {
                     duration: Some(Duration::minutes(6)), // Covers segments 3, 4
                     wait_time: Duration::seconds(30),
                     external_stop_idx: None,
+                    alternative_platforms: crate::models::AlternativePlatforms::default(),
                 },
                 RouteSegment {
                     edge_index: edge_ef.index(),
@@ -1766,6 +1781,7 @@ mod tests {
                     duration: None, // Gap
                     wait_time: Duration::seconds(30),
                     external_stop_idx: None,
+                    alternative_platforms: crate::models::AlternativePlatforms::default(),
                 },
             ],
             return_route: vec![],
@@ -1917,6 +1933,7 @@ mod tests {
                 duration: Some(Duration::minutes(10)), // Only covers segment 0
                 wait_time: Duration::seconds(30),
                 external_stop_idx: None,
+                alternative_platforms: crate::models::AlternativePlatforms::default(),
             },
             RouteSegment {
                 edge_index: edge_bc.index(),
@@ -1926,6 +1943,7 @@ mod tests {
                 duration: None, // Standalone gap - not covered by anything
                 wait_time: Duration::seconds(30),
                 external_stop_idx: None,
+                alternative_platforms: crate::models::AlternativePlatforms::default(),
             },
             RouteSegment {
                 edge_index: edge_cd.index(),
@@ -1935,6 +1953,7 @@ mod tests {
                 duration: Some(Duration::minutes(6)), // Covers segments 2-3 (but there's only seg 2, so just itself)
                 wait_time: Duration::seconds(30),
                 external_stop_idx: None,
+                alternative_platforms: crate::models::AlternativePlatforms::default(),
             },
         ];
 

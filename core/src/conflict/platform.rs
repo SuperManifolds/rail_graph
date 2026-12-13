@@ -5,6 +5,7 @@ use crate::constants::BASE_MIDNIGHT;
 use crate::train_journey::TrainJourney;
 use crate::conflict::types::{Conflict, ConflictType};
 use chrono::NaiveDateTime;
+use std::collections::{HashMap, HashSet};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::timing;
@@ -20,6 +21,8 @@ pub(super) struct PlatformOccupancy {
     // Actual arrival/departure without buffer (for visualization)
     pub actual_arrival: NaiveDateTime,
     pub actual_departure: NaiveDateTime,
+    /// Platforms the train may use instead of `platform_idx` when it is taken.
+    pub alternatives: Vec<usize>,
 }
 
 /// Extract all platform occupancies from a journey
@@ -45,17 +48,19 @@ pub(super) fn extract_platform_occupancies(
         // Determine which platform this journey uses at this station
         // A train can only occupy ONE platform at a time during a stop
         // Priority: use arrival platform (where train stops), or departure platform if no arrival
-        let (platform_idx, arrival_edge_index) = if i > 0 && i - 1 < journey.segments.len() {
+        let (platform_idx, arrival_edge_index, alternatives) = if i > 0 && i - 1 < journey.segments.len() {
             // Not the first station: use the destination platform of the previous segment (arrival platform)
             // and capture the edge index the train arrived on
-            (journey.segments[i - 1].destination_platform, Some(journey.segments[i - 1].edge_index))
+            let segment = &journey.segments[i - 1];
+            (segment.destination_platform, Some(segment.edge_index), &segment.alternative_platforms.destination)
         } else if i < journey.segments.len() {
             // First station: use the origin platform of the current segment (departure platform)
             // No arrival edge since this is the origin
-            (journey.segments[i].origin_platform, None)
+            let segment = &journey.segments[i];
+            (segment.origin_platform, None, &segment.alternative_platforms.origin)
         } else {
             // Single station (no segments) - use platform 0, no arrival edge
-            (0, None)
+            (0, None, &Vec::new())
         };
 
         let departure_edge_index = journey.segments.get(i).map(|s| s.edge_index);
@@ -90,10 +95,55 @@ pub(super) fn extract_platform_occupancies(
             departure_edge_index,
             actual_arrival: *arrival_time,
             actual_departure: *departure_time,
+            alternatives: alternatives.clone(),
         });
     }
 
     occupancies
+}
+
+/// Moves each stop at a station where some train has alternative platforms
+/// to the first of its platform and alternatives that no train before it
+/// holds, as NIMBY Rails dispatches them. Stops are taken in order of
+/// arrival across all journeys. A stop whose platforms are all held keeps
+/// its own, where the platform check reports it.
+pub(super) fn assign_alternative_platforms(occupancies: &mut [Vec<PlatformOccupancy>]) {
+    let stations: HashSet<usize> = occupancies
+        .iter()
+        .flatten()
+        .filter(|occ| !occ.alternatives.is_empty())
+        .map(|occ| occ.station_idx)
+        .collect();
+    if stations.is_empty() {
+        return;
+    }
+    let mut stops: Vec<(usize, NaiveDateTime, usize, usize)> = occupancies
+        .iter()
+        .enumerate()
+        .flat_map(|(journey, list)| {
+            list.iter()
+                .enumerate()
+                .filter(|(_, occ)| stations.contains(&occ.station_idx))
+                .map(move |(stop, occ)| (occ.station_idx, occ.time_start, journey, stop))
+        })
+        .collect();
+    stops.sort_unstable();
+    let mut held_until: HashMap<(usize, usize), NaiveDateTime> = HashMap::new();
+    for (station, start, journey, stop) in stops {
+        let occ = &mut occupancies[journey][stop];
+        let free = |platform: &usize| {
+            held_until
+                .get(&(station, *platform))
+                .is_none_or(|&end| end <= start)
+        };
+        let platform = std::iter::once(occ.platform_idx)
+            .chain(occ.alternatives.iter().copied())
+            .find(free)
+            .unwrap_or(occ.platform_idx);
+        occ.platform_idx = platform;
+        let end = held_until.entry((station, platform)).or_insert(occ.time_end);
+        *end = (*end).max(occ.time_end);
+    }
 }
 
 /// Check for platform conflicts using pre-cached occupancies
@@ -217,8 +267,8 @@ fn check_dwell_meet(
     let Some(problem) = meet::problem(
         ctx,
         occ1.station_idx,
-        (journey1.line_id, occ1.platform_idx),
-        (journey2.line_id, occ2.platform_idx),
+        meet::MeetTrain { line: journey1.line_id, platform: occ1.platform_idx, alternatives: &[] },
+        meet::MeetTrain { line: journey2.line_id, platform: occ2.platform_idx, alternatives: &[] },
         [
             occ1.arrival_edge_index,
             occ1.departure_edge_index,

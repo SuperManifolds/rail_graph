@@ -28,17 +28,34 @@ impl MeetProblem {
     }
 }
 
-/// Why trains of `line1` at `platform1` and `line2` at `platform2` cannot
-/// meet at the node with display index `station_idx`, or `None` when they
-/// can. `edges` are the edges either train arrives over or departs onto at
-/// that node. A junction is a passing place without platforms when one of
-/// those edges has two or more tracks: a train can wait there clear of the
-/// other.
+/// One train at a meet: its line, its platform and the platforms it may
+/// use instead when that one is taken.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MeetTrain<'a> {
+    pub line: uuid::Uuid,
+    pub platform: usize,
+    pub alternatives: &'a [usize],
+}
+
+impl MeetTrain<'_> {
+    /// Its platform, then its alternatives.
+    fn candidates(&self) -> impl Iterator<Item = usize> + '_ {
+        std::iter::once(self.platform).chain(self.alternatives.iter().copied())
+    }
+}
+
+/// Why `train1` and `train2` cannot meet at the node with display index
+/// `station_idx`, or `None` when they can. They can when each has a
+/// platform among its own and its alternatives that differs from the
+/// other's and, when the context checks platform lengths, is long enough.
+/// `edges` are the edges either train arrives over or departs onto at that
+/// node. A junction is a passing place without platforms when one of those
+/// edges has two or more tracks: a train can wait there clear of the other.
 pub(super) fn problem(
     ctx: &ConflictContext,
     station_idx: usize,
-    (line1, platform1): (uuid::Uuid, usize),
-    (line2, platform2): (uuid::Uuid, usize),
+    train1: MeetTrain,
+    train2: MeetTrain,
     edges: impl IntoIterator<Item = usize>,
 ) -> Option<MeetProblem> {
     if is_passing_junction(ctx, station_idx, edges) {
@@ -51,18 +68,27 @@ pub(super) fn problem(
     else {
         return Some(MeetProblem::NoPassingPlace);
     };
-    if platform1 == platform2 {
-        return Some(MeetProblem::SharedPlatform(platform1));
-    }
     let too_long = |line: uuid::Uuid, platform: usize| {
         let train = ctx.serializable_ctx.train_lengths_m.get(&line);
         let platform_length = station.platform_length_m(platform);
-        matches!((train, platform_length), (Some(train), Some(platform)) if *train > platform)
+        ctx.serializable_ctx.check_platform_length
+            && matches!((train, platform_length), (Some(train), Some(platform)) if *train > platform)
     };
-    [(line1, platform1), (line2, platform2)]
-        .into_iter()
-        .find(|&(line, platform)| too_long(line, platform))
-        .map(|(_, platform)| MeetProblem::PlatformTooShort(platform))
+    let mut first_too_short = None;
+    for platform1 in train1.candidates() {
+        for platform2 in train2.candidates().filter(|&platform2| platform2 != platform1) {
+            let short = [(train1.line, platform1), (train2.line, platform2)]
+                .into_iter()
+                .find(|&(line, platform)| too_long(line, platform));
+            match short {
+                None => return None,
+                Some((_, platform)) => {
+                    first_too_short.get_or_insert(MeetProblem::PlatformTooShort(platform));
+                }
+            }
+        }
+    }
+    Some(first_too_short.unwrap_or(MeetProblem::SharedPlatform(train1.platform)))
 }
 
 /// Whether the node with display index `station_idx` is a junction next to

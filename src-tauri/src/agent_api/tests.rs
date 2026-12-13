@@ -800,6 +800,7 @@ fn clashing_single_track_lines() -> Project {
         duration: Some(chrono::Duration::minutes(5)),
         wait_time: chrono::Duration::seconds(wait_s),
         external_stop_idx: None,
+        alternative_platforms: railgraph_core::models::AlternativePlatforms::default(),
     };
     project.lines = Line::create_from_ids(&["R10".to_string(), "R11".to_string()], 0)
         .into_iter()

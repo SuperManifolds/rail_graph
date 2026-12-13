@@ -83,6 +83,19 @@ fn leg(edge: EdgeIndex, track: usize, from: usize, to: usize) -> Leg {
         track_index: track,
         origin_platform: from,
         destination_platform: to,
+        alternative_platforms: crate::models::AlternativePlatforms::default(),
+    }
+}
+
+/// `leg` with `origin` and `destination` as the alternatives to its
+/// platforms.
+fn with_alternatives(leg: &Leg, origin: &[usize], destination: &[usize]) -> Leg {
+    Leg {
+        alternative_platforms: crate::models::AlternativePlatforms {
+            origin: origin.to_vec(),
+            destination: destination.to_vec(),
+        },
+        ..leg.clone()
     }
 }
 
@@ -216,6 +229,68 @@ fn a_meet_at_a_station_without_a_loop_is_invalid() {
     assert_eq!(meet.overlap_s, 60);
     assert_eq!((meet.line1_id, meet.line2_id), lines);
     assert_eq!((meet.forward1, meet.forward2), (true, false));
+}
+
+#[test]
+fn a_dwell_meet_on_one_loop_track_moves_to_its_alternative() {
+    let net = single_track(true, &[None, None]);
+    let lines = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let shared = dwell_meet(&net, lines, 0, (at(10, 0, 30), at(10, 1, 30)));
+    let (conflicts, _) = detect_line_conflicts(&shared, &context(&net.graph));
+    assert_eq!(of_type(&conflicts, ConflictType::InvalidMeet).len(), 1, "{conflicts:#?}");
+
+    let mut journeys = shared;
+    let west = &mut journeys[1].segments;
+    west[0] = with_alternatives(&west[0], &[], &[1]);
+    west[1] = with_alternatives(&west[1], &[1], &[]);
+    let (conflicts, _) = detect_line_conflicts(&journeys, &context(&net.graph));
+    assert!(of_type(&conflicts, ConflictType::InvalidMeet).is_empty(), "{conflicts:#?}");
+    assert!(of_type(&conflicts, ConflictType::PlatformViolation).is_empty(), "{conflicts:#?}");
+}
+
+#[test]
+fn a_platform_is_violated_only_when_its_alternatives_are_taken_too() {
+    // Three trains wait at Arna (two platforms) at once, each on platform
+    // 1 with platform 2 as its alternative.
+    let mut graph = RailwayGraph::new();
+    let bergen = station(&mut graph, "Bergen", false, &[None]);
+    let arna = station(&mut graph, "Arna", false, &[None, None]);
+    let edge = graph.add_track(bergen, arna, double(), Some(8.0));
+    let line = uuid::Uuid::new_v4();
+    let run = |number: u32, minute: u32| {
+        journey(
+            &format!("R40 10{number:02}"),
+            line,
+            true,
+            &[
+                (bergen, at(8, minute, 0), at(8, minute, 0)),
+                (arna, at(8, minute + 8, 0), at(8, 40, 0)),
+            ],
+            vec![with_alternatives(&leg(edge, 0, 0, 0), &[], &[1])],
+        )
+    };
+    let journeys = [run(1, 0), run(2, 5), run(3, 10)];
+    let (conflicts, _) = detect_line_conflicts(&journeys, &context(&graph));
+    let violations = of_type(&conflicts, ConflictType::PlatformViolation);
+    assert_eq!(violations.len(), 1, "{conflicts:#?}");
+    assert_eq!(violations[0].platform_idx, Some(0), "the third train stays on its own");
+    assert_eq!(violations[0].journey2_id, "R40 1003");
+}
+
+#[test]
+fn a_crossing_at_a_loop_meets_on_an_alternative_track() {
+    let net = single_track(true, &[None, None]);
+    let (east, west) = crossing_at_takvam(&net);
+    let (conflicts, _) = detect_line_conflicts(&[east.clone(), west.clone()], &context(&net.graph));
+    assert_eq!(of_type(&conflicts, ConflictType::InvalidMeet).len(), 1, "{conflicts:#?}");
+
+    let west = TrainJourney {
+        segments: vec![with_alternatives(&west.segments[0], &[1], &[])],
+        ..west
+    };
+    let (conflicts, _) = detect_line_conflicts(&[east, west], &context(&net.graph));
+    assert!(of_type(&conflicts, ConflictType::InvalidMeet).is_empty(), "{conflicts:#?}");
+    assert!(of_type(&conflicts, ConflictType::PlatformViolation).is_empty(), "{conflicts:#?}");
 }
 
 /// The westbound train leaves Takvam ten seconds before the eastbound one
@@ -452,7 +527,7 @@ fn a_meet_on_a_loop_platform_shorter_than_the_train_is_invalid() {
 }
 
 #[test]
-fn without_platform_length_checks_a_loop_too_short_for_a_meet_still_counts() {
+fn without_platform_length_checks_a_meet_on_a_short_loop_track_is_valid() {
     let net = single_track(true, &[Some(300.0), Some(200.0)]);
     let mut lines = crate::models::Line::create_from_ids(&["R40".to_string(), "R41".to_string()], 0);
     lines[0].train_length_m = Some(SHORT_TRAIN_M);
@@ -477,7 +552,7 @@ fn without_platform_length_checks_a_loop_too_short_for_a_meet_still_counts() {
     };
     assert_eq!(counts(&settings), (1, 1));
     settings.check_platform_length = false;
-    assert_eq!(counts(&settings), (1, 0), "the meet still fails, the stop is not reported");
+    assert_eq!(counts(&settings), (0, 0), "the track beside a platform may be longer");
 }
 
 /// R40 Bergen - Voss on double track, waiting at Arna (platform 1 is

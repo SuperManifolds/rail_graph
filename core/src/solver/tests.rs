@@ -74,6 +74,7 @@ fn segment(edge: EdgeIndex, platform: usize, minutes: i64, wait_s: i64) -> Route
         duration: Some(Duration::minutes(minutes)),
         wait_time: Duration::seconds(wait_s),
         external_stop_idx: None,
+        alternative_platforms: crate::models::AlternativePlatforms::default(),
     }
 }
 
@@ -582,8 +583,58 @@ fn the_junction_rule_separates_only_movements_the_checker_says_cross() {
     assert_eq!(junction_spacings(&left), 1);
 }
 
+/// R40 and R41 both run Bergen - Arna on double track and end at Arna
+/// platform 1, which has `alternatives` beside it.
+fn two_lines_ending_on_one_platform(alternatives: &[usize]) -> (Project, NodeIndex) {
+    let mut project = Project::empty();
+    let graph = &mut project.graph;
+    let bergen = graph.add_or_get_station("Bergen".to_string());
+    let arna = graph.add_or_get_station("Arna".to_string());
+    let edge = graph.add_track(bergen, arna, double(), Some(8.0));
+    set_platforms(&mut project, bergen, 2);
+    set_platforms(&mut project, arna, 2);
+    project.lines = ["R40", "R41"]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let mut line = Line::create_from_ids(&[(*name).to_string()], 0).remove(0);
+            line.sync_routes = false;
+            line.frequency = Duration::minutes(60);
+            line.forward_route = vec![RouteSegment {
+                origin_platform: i,
+                alternative_platforms: crate::models::AlternativePlatforms {
+                    origin: Vec::new(),
+                    destination: alternatives.to_vec(),
+                },
+                ..segment(edge, 0, RUN_MIN, 0)
+            }];
+            line.return_route = Vec::new();
+            line.first_departure = at(6, 0);
+            line.last_departure = at(20, 0);
+            line
+        })
+        .collect();
+    (project, arna)
+}
+
 #[test]
-fn the_solver_checks_meets_against_train_lengths_with_platform_length_checks_off() {
+fn a_stop_with_alternative_platforms_is_not_held_to_its_platform() {
+    let platform_spacings_at = |(project, node): (Project, NodeIndex)| {
+        let limits = Limits::resolve(&project, &request(line_ids(&project))).expect("limits");
+        let mut program = expr::Program::default();
+        let patterns = pattern::build(&project, &limits, &mut program).expect("patterns");
+        rules::build(&project, &patterns, &mut program)
+            .iter()
+            .filter(|spacing| spacing.place == rules::Place::Node(node.index()))
+            .filter(|spacing| matches!(spacing.kind, RuleKind::Platform | RuleKind::Turnaround))
+            .count()
+    };
+    assert!(platform_spacings_at(two_lines_ending_on_one_platform(&[])) > 0);
+    assert_eq!(platform_spacings_at(two_lines_ending_on_one_platform(&[1])), 0);
+}
+
+#[test]
+fn the_solver_context_carries_train_lengths_with_platform_length_checks_off() {
     let mut project = single_track_network().project;
     project.settings.check_platform_length = false;
     let mut lines = Line::create_from_ids(&["R40".to_string()], 0);

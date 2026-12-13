@@ -334,12 +334,18 @@ impl SweepCache {
             .collect();
         let (pair_numbers, pair_count) = station_pair_numbers(&segment_lists);
 
+        let mut occupancy_lists: Vec<Vec<PlatformOccupancy>> = train_journeys
+            .iter()
+            .map(|journey| platform::extract_platform_occupancies(journey, ctx))
+            .collect();
+        platform::assign_alternative_platforms(&mut occupancy_lists);
+
         let facts = train_journeys
             .iter()
             .zip(segment_lists)
             .zip(pair_numbers)
-            .map(|((journey, segments), pairs)| {
-                let occupancies = platform::extract_platform_occupancies(journey, ctx);
+            .zip(occupancy_lists)
+            .map(|(((journey, segments), pairs), occupancies)| {
                 let headway = segment::headway_segments(&segments, ctx);
                 JourneyFacts {
                     stations: bitmap(max_station_idx, occupancies.iter().map(|occ| occ.station_idx)),
@@ -835,6 +841,7 @@ mod tests {
                 track_index: 0,
                 origin_platform: 0,
                 destination_platform: 0,
+                alternative_platforms: crate::models::AlternativePlatforms::default(),
             }],
             color: TEST_COLOR.to_string(),
             thickness: TEST_THICKNESS,

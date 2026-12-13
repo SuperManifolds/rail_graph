@@ -468,6 +468,7 @@ fn create_route_segments(
             duration,
             wait_time,
             external_stop_idx: None,
+            alternative_platforms: crate::models::AlternativePlatforms::default(),
         });
     }
 

@@ -1002,6 +1002,7 @@ fn generate_return_route(
             duration: forward_segment.duration,
             wait_time: return_wait_time,
             external_stop_idx: None,
+            alternative_platforms: crate::models::AlternativePlatforms::default(),
         });
     }
     return_route
@@ -1076,6 +1077,7 @@ fn create_pathfound_segments(
             duration: segment_duration,
             wait_time: segment_wait_time,
             external_stop_idx: None,
+            alternative_platforms: crate::models::AlternativePlatforms::default(),
         }
     }).collect()
 }
@@ -1358,6 +1360,7 @@ fn build_routes(
                     duration: Some(travel_time),
                     wait_time: station_wait_time,
                     external_stop_idx: None,
+                    alternative_platforms: crate::models::AlternativePlatforms::default(),
                 });
             }
 

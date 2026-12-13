@@ -11,12 +11,16 @@ use crate::auto_layout::{self, GeographicHints};
 use crate::constants::BASE_MIDNIGHT;
 use crate::export::nimby::{route_timings, seconds_from_midnight};
 use crate::models::{
-    ExternalBaseline, ExternalRunGroup, ExternalRunRef, Line, Node, ProjectSettings, RailwayGraph,
-    RouteSegment, Routes, ScheduleMode, StationNode, Stations, TrackHandedness, Tracks,
+    AlternativePlatforms, ExternalBaseline, ExternalRunGroup, ExternalRunRef, Line, Node,
+    ProjectSettings, RailwayGraph, RouteSegment, Routes, ScheduleMode, StationNode, Stations,
+    TrackHandedness, Tracks,
 };
 
 /// The shortest gap between departures an auto schedule repeats at.
 const MIN_HEADWAY_S: i64 = 300;
+/// Smallest change, in seconds, that counts a stop's wait as edited since
+/// the import.
+const WAIT_TOLERANCE_S: f64 = 0.5;
 /// Run time of a leg whose NIMBY times don't make sense.
 const FALLBACK_LEG_S: i64 = 60;
 pub(crate) const MILLIS_PER_SECOND: i64 = 1000;
@@ -1127,7 +1131,6 @@ fn import_single_line(
     let forward = match build_route(
         nimby_line,
         line_stops.forward(),
-        Direction::Forward,
         data,
         config,
         graph,
@@ -1375,8 +1378,104 @@ fn apply_preserved_waits(
     }
 }
 
+/// The waits a line update keeps from the line's current routes, forward
+/// route first.
+enum PreservedWaits {
+    /// For a line with an import baseline: the waits changed since that
+    /// import, by NIMBY stop index, with the station key of the stop. Every
+    /// other stop takes the export's wait.
+    Edited([HashMap<usize, (String, Duration)>; 2]),
+    /// For a line without one: every wait, by station key.
+    ByStation([HashMap<String, Duration>; 2]),
+}
+
+impl PreservedWaits {
+    /// The waits to keep from `line`. A line that does not turn round runs
+    /// its return route through the forward route's stations, so it takes
+    /// the forward route's waits by station.
+    fn of(line: &Line, graph: &RailwayGraph, turns_round: bool) -> Self {
+        if let Some(edited) = edited_waits(line, graph) {
+            return Self::Edited(edited);
+        }
+        let mut forward = HashMap::new();
+        collect_segment_wait_times(&line.forward_route, graph, &mut forward);
+        let back = if turns_round {
+            let mut back = HashMap::new();
+            collect_segment_wait_times(&line.return_route, graph, &mut back);
+            back
+        } else {
+            forward.clone()
+        };
+        Self::ByStation([forward, back])
+    }
+
+    /// Give `route`, the forward route when `forward`, the waits kept for it.
+    fn apply(&self, route: &mut [RouteSegment], graph: &RailwayGraph, forward: bool) {
+        let index = usize::from(!forward);
+        match self {
+            Self::Edited(edited) => apply_edited_waits(route, graph, &edited[index]),
+            Self::ByStation(by_station) => apply_preserved_waits(route, graph, &by_station[index]),
+        }
+    }
+}
+
+/// The waits on `line` that differ from its import baseline, per route
+/// (forward first) by NIMBY stop index, with the station key of each stop.
+/// `None` when the line has no baseline or its routes have no timing.
+fn edited_waits(line: &Line, graph: &RailwayGraph) -> Option<[HashMap<usize, (String, Duration)>; 2]> {
+    let baseline = line.external_baseline.as_ref()?;
+    let [forward_now, return_now] = crate::export::nimby::route_timings(
+        line,
+        graph,
+        baseline.forward_start_stop,
+        baseline.return_start_stop,
+    )
+    .ok()?;
+    let routes = [
+        (&line.forward_route, &baseline.forward_times, forward_now),
+        (&line.return_route, &baseline.return_times, return_now),
+    ];
+    Some(routes.map(|(route, then, now)| {
+        let waits = |times: &[(usize, f64, f64)]| -> HashMap<usize, f64> {
+            times.iter().map(|&(stop, arrival, departure)| (stop, departure - arrival)).collect()
+        };
+        let (then, now) = (waits(then), waits(&now));
+        let changed = |stop: usize| {
+            matches!((then.get(&stop), now.get(&stop)), (Some(then), Some(now)) if (then - now).abs() >= WAIT_TOLERANCE_S)
+        };
+        route
+            .iter()
+            .zip(segment_destinations(route, graph))
+            .filter_map(|(segment, to)| {
+                let stop = segment.external_stop_idx.filter(|&stop| changed(stop))?;
+                Some((stop, (station_wait_key(graph, to?), segment.wait_time)))
+            })
+            .collect()
+    }))
+}
+
+/// Give each stop on `route` the wait `edited` keeps for its NIMBY stop
+/// index, when the stop is still at the station it was at.
+fn apply_edited_waits(
+    route: &mut [RouteSegment],
+    graph: &RailwayGraph,
+    edited: &HashMap<usize, (String, Duration)>,
+) {
+    let destinations = segment_destinations(route, graph);
+    for (segment, to) in route.iter_mut().zip(destinations) {
+        let (Some(stop), Some(to)) = (segment.external_stop_idx, to) else {
+            continue;
+        };
+        if let Some((station, wait)) = edited.get(&stop) {
+            if *station == station_wait_key(graph, to) {
+                segment.wait_time = *wait;
+            }
+        }
+    }
+}
+
 /// Update an existing line's routes with new stops and timing from NIMBY data,
-/// while preserving the existing wait times at stations.
+/// keeping the waits [`PreservedWaits`] keeps.
 fn update_existing_line(
     existing_line: &mut Line,
     nimby_line: &NimbyLine,
@@ -1385,24 +1484,12 @@ fn update_existing_line(
     graph: &mut RailwayGraph,
     edge_map: &mut HashMap<(NodeIndex, NodeIndex), Vec<EdgeIndex>>,
 ) -> Result<(), String> {
-    // Build a map of stable station key -> wait_time from existing routes.
-    //
-    // The key is the station's external id (falling back to a node-derived key),
-    // so stations that share a display name keep distinct wait times. Each
-    // segment's destination is read from its live edge endpoint.
-    let mut wait_time_map: HashMap<String, Duration> = HashMap::new();
-
-    collect_segment_wait_times(&existing_line.forward_route, graph, &mut wait_time_map);
-
     let line_stops = LineStops::new(&nimby_line.stops, data);
-    if line_stops.turnaround.is_some() {
-        collect_segment_wait_times(&existing_line.return_route, graph, &mut wait_time_map);
-    }
+    let preserved = PreservedWaits::of(existing_line, graph, line_stops.turnaround.is_some());
 
     let mut forward = build_route(
         nimby_line,
         line_stops.forward(),
-        Direction::Forward,
         data,
         config,
         graph,
@@ -1414,12 +1501,12 @@ fn update_existing_line(
             nimby_line.name
         ));
     }
-    apply_preserved_waits(&mut forward.segments, graph, &wait_time_map);
+    preserved.apply(&mut forward.segments, graph, true);
 
     let (return_route, return_route_first_wait, return_start, return_ends) =
         match build_return(nimby_line, &line_stops, data, config, graph, edge_map)? {
             Some(mut back) => {
-                apply_preserved_waits(&mut back.segments, graph, &wait_time_map);
+                preserved.apply(&mut back.segments, graph, false);
                 (back.segments, back.first_wait, Some(back.start_stop), Some(back.ends))
             }
             None => (Vec::new(), Duration::zero(), None, None),
@@ -1553,26 +1640,26 @@ pub(crate) fn normalize_platform_name(name: &str) -> String {
     name.to_string()
 }
 
-/// Direction of travel through a stop, used to select the matching platform.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Direction {
-    Forward,
-    Return,
-}
-
-/// Extract the platform name for the given direction from a stop's areas.
+/// The platform names a stop lists, main platform first.
 ///
-/// `stop.areas` is a list of per-direction area-lists (typically 2: forward and
-/// return). The forward direction uses the first list, the return direction the
-/// second. When only one area-list exists, both directions fall back to it.
-fn get_platform_from_stop(stop: &NimbyStop, direction: Direction) -> Option<String> {
-    let area_list = match direction {
-        Direction::Forward => stop.areas.first(),
-        Direction::Return => stop.areas.get(1).or_else(|| stop.areas.first()),
-    };
-    area_list?
-        .first()
+/// `stop.areas` holds one area list per platform the train may use at this
+/// visit: the first is its platform, the rest are alternatives NIMBY Rails
+/// sends it to when that one is taken. A turnaround line has a separate stop
+/// for each direction, so the lists do not differ by direction. Lists that
+/// name no platform are skipped, and a name is listed once.
+fn stop_platform_names(stop: &NimbyStop) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in stop
+        .areas
+        .iter()
+        .filter_map(|areas| areas.first())
         .map(|area| normalize_platform_name(&area.platform_name))
+    {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// Check if a connection exists between two stations, either directly or through passing loops.
@@ -2130,7 +2217,6 @@ fn build_return(
     build_route(
         nimby_line,
         line_stops.return_(),
-        Direction::Return,
         data,
         config,
         graph,
@@ -2149,7 +2235,6 @@ fn build_return(
 fn build_route(
     nimby_line: &NimbyLine,
     visits: &[Visit],
-    direction: Direction,
     data: &NimbyImportData,
     config: &NimbyImportConfig,
     graph: &mut RailwayGraph,
@@ -2173,9 +2258,9 @@ fn build_route(
         start_stop: first.last,
         ends: (origin, origin),
     };
-    let mut from = (origin, *first, platform_at(graph, origin, start, direction));
+    let mut from = (origin, *first, platforms_at(graph, origin, start));
     for (index, visit) in rest.iter().enumerate() {
-        let (prev_node, prev_visit, prev_platform) = from;
+        let (prev_node, prev_visit, (prev_platform, prev_alternatives)) = from;
         let arrival = &stops[visit.first];
         let leg_distance: f64 = stops[prev_visit.last + 1..=visit.first]
             .iter()
@@ -2209,24 +2294,25 @@ fn build_route(
         } else {
             Duration::seconds((departure.departure - arrival.arrival).max(0))
         };
+        let (destination_platform, destination_alternatives) = platforms_at(graph, station, arrival);
         let leg = Leg {
             from: prev_node,
             origin_platform: prev_platform,
-            destination_platform: platform_at(graph, station, arrival, direction),
+            destination_platform,
             travel: Some(Duration::seconds(leg_seconds(
                 stops[prev_visit.last].departure,
                 arrival.arrival,
             ))),
             wait,
             stop: Some(visit.first),
+            alternatives: AlternativePlatforms {
+                origin: prev_alternatives,
+                destination: destination_alternatives,
+            },
         };
-        route.segments.extend(leg_segments(graph, &edges, &leg));
+        route.segments.extend(leg_segments(graph, &edges, &leg, config.handedness));
         route.ends.1 = station;
-        from = (
-            station,
-            *visit,
-            platform_at(graph, station, departure, direction),
-        );
+        from = (station, *visit, platforms_at(graph, station, departure));
     }
     Ok(route)
 }
@@ -2241,17 +2327,15 @@ fn leg_seconds(departure: i64, arrival: i64) -> i64 {
     }
 }
 
-/// The platform a stop names at `station`, added when missing; platform 0
-/// when the stop names none.
-fn platform_at(
-    graph: &mut RailwayGraph,
-    station: NodeIndex,
-    stop: &NimbyStop,
-    direction: Direction,
-) -> usize {
-    get_platform_from_stop(stop, direction).map_or(0, |name| {
-        super::shared::get_or_add_platform(graph, station, &name)
-    })
+/// The platform a stop names at `station` and its alternatives, each added
+/// when missing; platform 0 when the stop names none.
+fn platforms_at(graph: &mut RailwayGraph, station: NodeIndex, stop: &NimbyStop) -> (usize, Vec<usize>) {
+    let mut platforms = stop_platform_names(stop)
+        .into_iter()
+        .map(|name| super::shared::get_or_add_platform(graph, station, &name));
+    let platform = platforms.next().unwrap_or(0);
+    let alternatives = platforms.filter(|&alternative| alternative != platform).collect();
+    (platform, alternatives)
 }
 
 /// Give a leg's single edge the leg's distance when it has none.
@@ -2284,20 +2368,27 @@ pub(crate) struct Leg {
     pub wait: Duration,
     /// The NIMBY stop the leg ends at.
     pub stop: Option<usize>,
+    /// The alternatives to `origin_platform` and `destination_platform`.
+    pub alternatives: AlternativePlatforms,
 }
 
 /// The route segments of `leg` over `edges`, walked from `leg.from`: each
 /// on the track for its travel direction, the run time spread over the
-/// edges by distance, and the wait and stop on the last.
+/// edges by distance, and the wait and stop on the last. The leg's
+/// platforms go on its ends. At a station inside the leg, such as a passing
+/// loop, the train takes the track `handedness` gives its direction, and
+/// may take any other track there when that one is taken.
 pub(crate) fn leg_segments(
     graph: &RailwayGraph,
     edges: &[EdgeIndex],
     leg: &Leg,
+    handedness: TrackHandedness,
 ) -> Vec<RouteSegment> {
     let durations = leg
         .travel
         .map(|travel| split_by_distance(graph, edges, travel));
     let mut at_node = leg.from;
+    let mut origin = (leg.origin_platform, leg.alternatives.origin.clone());
     edges
         .iter()
         .enumerate()
@@ -2305,17 +2396,49 @@ pub(crate) fn leg_segments(
             let is_last = i + 1 == edges.len();
             let (traveling_backward, next_node) = step_along_edge(graph, edge, at_node);
             at_node = next_node;
+            let destination = if is_last {
+                (leg.destination_platform, leg.alternatives.destination.clone())
+            } else {
+                through_platforms(graph, edge, next_node, !traveling_backward, handedness)
+            };
+            let (origin_platform, origin_alternatives) =
+                std::mem::replace(&mut origin, destination.clone());
             RouteSegment {
                 edge_index: edge.index(),
                 track_index: graph.select_track_for_direction(edge, traveling_backward),
-                origin_platform: leg.origin_platform,
-                destination_platform: leg.destination_platform,
+                origin_platform,
+                destination_platform: destination.0,
                 duration: durations.as_ref().map(|d| d[i]),
                 wait_time: if is_last { leg.wait } else { Duration::zero() },
                 external_stop_idx: leg.stop.filter(|_| is_last),
+                alternative_platforms: AlternativePlatforms {
+                    origin: origin_alternatives,
+                    destination: destination.1,
+                },
             }
         })
         .collect()
+}
+
+/// The platform a train passing through `node` takes on arriving over
+/// `edge`, by `handedness` for its direction, and the node's other
+/// platforms as its alternatives. Platform 0 and none at a junction.
+fn through_platforms(
+    graph: &RailwayGraph,
+    edge: EdgeIndex,
+    node: NodeIndex,
+    arriving_at_target: bool,
+    handedness: TrackHandedness,
+) -> (usize, Vec<usize>) {
+    let count = graph.graph[node].as_station().map_or(0, |station| station.platforms.len());
+    if count == 0 {
+        return (0, Vec::new());
+    }
+    let platform = graph
+        .get_default_platform_for_arrival(edge, arriving_at_target, count, handedness)
+        .min(count - 1);
+    let alternatives = (0..count).filter(|&other| other != platform).collect();
+    (platform, alternatives)
 }
 
 /// `travel` spread over `edges` by their distances (equally when none has
@@ -3388,48 +3511,104 @@ mod tests {
         assert_ne!(idx, sinsen_rail);
     }
 
-    #[test]
-    fn test_platform_direction_selection() {
-        // A stop with two per-direction area lists: forward platform "2", return "1".
-        let stop = NimbyStop {
-            idx: 0,
+    /// A stop at Stavanger as L5 lists it: platform 4, or 6 when 4 is taken.
+    fn stavanger_stop(idx: usize) -> NimbyStop {
+        let areas = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| NimbyTrackArea { platform_name: (*name).to_string() })
+                .collect()
+        };
+        NimbyStop {
+            idx,
             leg_distance: 0.0,
             station_id: "0x1".to_string(),
-            arrival: 0,
-            departure: 0,
-            areas: vec![
-                vec![NimbyTrackArea {
-                    platform_name: "2".to_string(),
-                }],
-                vec![NimbyTrackArea {
-                    platform_name: "1".to_string(),
-                }],
-            ],
-        };
-        assert_eq!(
-            get_platform_from_stop(&stop, Direction::Forward).as_deref(),
-            Some("2")
-        );
-        assert_eq!(
-            get_platform_from_stop(&stop, Direction::Return).as_deref(),
-            Some("1")
-        );
+            arrival: 1289,
+            departure: 1319,
+            areas: vec![areas(&["4S", "4", "4"]), areas(&["6S", "6", "6"])],
+        }
+    }
 
-        // With only one area list, both directions fall back to it.
-        let single = NimbyStop {
-            areas: vec![vec![NimbyTrackArea {
-                platform_name: "3".to_string(),
-            }]],
-            ..stop.clone()
+    #[test]
+    fn a_leg_through_a_loop_takes_the_loop_track_for_its_direction() {
+        use crate::models::{Platform, Track, TrackDirection};
+        let mut graph = RailwayGraph::default();
+        let mut station = |name: &str, platforms: usize, passing_loop: bool| {
+            let node = graph.add_or_get_station(name.to_string());
+            let station = graph.graph[node].as_station_mut().unwrap();
+            station.passing_loop = passing_loop;
+            station.platforms = (1..=platforms)
+                .map(|n| Platform { name: n.to_string(), length_m: None, arrive_from: Vec::new() })
+                .collect();
+            node
         };
+        let (hell, skatval, stjordal) =
+            (station("Hell", 3, false), station("Skatval", 2, true), station("Stjørdal", 4, false));
+        let single = || vec![Track { direction: TrackDirection::Bidirectional }];
+        let north = graph.add_track(hell, skatval, single(), Some(4.0));
+        let south = graph.add_track(skatval, stjordal, single(), Some(5.0));
+        let leg = |from| Leg {
+            from,
+            origin_platform: 2,
+            destination_platform: 3,
+            travel: None,
+            wait: Duration::zero(),
+            stop: Some(1),
+            alternatives: AlternativePlatforms { origin: vec![1], destination: vec![0] },
+        };
+        let platforms = |segments: &[RouteSegment]| -> Vec<(usize, usize, AlternativePlatforms)> {
+            segments
+                .iter()
+                .map(|s| (s.origin_platform, s.destination_platform, s.alternative_platforms.clone()))
+                .collect()
+        };
+        let alternatives = |origin: &[usize], destination: &[usize]| AlternativePlatforms {
+            origin: origin.to_vec(),
+            destination: destination.to_vec(),
+        };
+
+        let outbound = leg_segments(&graph, &[north, south], &leg(hell), TrackHandedness::RightHand);
         assert_eq!(
-            get_platform_from_stop(&single, Direction::Forward).as_deref(),
-            Some("3")
+            platforms(&outbound),
+            [(2, 1, alternatives(&[1], &[0])), (1, 3, alternatives(&[0], &[0]))],
+            "right-hand running arrives on the loop's last track"
         );
+        let inbound = leg_segments(&graph, &[south, north], &leg(stjordal), TrackHandedness::RightHand);
         assert_eq!(
-            get_platform_from_stop(&single, Direction::Return).as_deref(),
-            Some("3")
+            platforms(&inbound),
+            [(2, 0, alternatives(&[1], &[1])), (0, 3, alternatives(&[1], &[0]))],
+            "the other direction takes the first track"
         );
+    }
+
+    #[test]
+    fn a_stop_lists_its_platform_first_and_then_its_alternatives() {
+        assert_eq!(stop_platform_names(&stavanger_stop(8)), ["4", "6"]);
+        let repeated = NimbyStop {
+            areas: vec![
+                vec![NimbyTrackArea { platform_name: "7S".to_string() }],
+                vec![NimbyTrackArea { platform_name: "7N".to_string() }],
+                Vec::new(),
+            ],
+            ..stavanger_stop(8)
+        };
+        assert_eq!(stop_platform_names(&repeated), ["7"]);
+        let none = NimbyStop { areas: Vec::new(), ..stavanger_stop(8) };
+        assert!(stop_platform_names(&none).is_empty());
+    }
+
+    #[test]
+    fn both_directions_of_a_turnaround_stop_at_its_first_platform() {
+        let mut graph = RailwayGraph::default();
+        let station = graph.add_or_get_station("Stavanger".to_string());
+        for stop in [stavanger_stop(8), stavanger_stop(9)] {
+            let (platform, alternatives) = platforms_at(&mut graph, station, &stop);
+            let names: Vec<String> = std::iter::once(platform)
+                .chain(alternatives)
+                .map(|index| graph.graph[station].as_station().unwrap().platforms[index].name.clone())
+                .collect();
+            assert_eq!(names, ["4", "6"]);
+        }
     }
 
     /// A direction schedule with departures at each time of day on every
@@ -3613,36 +3792,6 @@ mod tests {
         graph.graph[to].display_name()
     }
 
-    /// A stop's forward and return platforms both resolve and differ.
-    fn stop_has_directional_platforms(stop: &NimbyStop) -> bool {
-        if stop.areas.len() < 2 {
-            return false;
-        }
-        let fwd = get_platform_from_stop(stop, Direction::Forward);
-        let ret = get_platform_from_stop(stop, Direction::Return);
-        matches!((fwd, ret), (Some(f), Some(r)) if f != r)
-    }
-
-    #[test]
-    fn test_real_data_forward_return_platforms_differ() {
-        let Some(json) = load_real_timetable() else {
-            return;
-        };
-        let data = parse_nimby_json(&json).unwrap();
-
-        // At least one real stop must expose different forward/return platforms,
-        // proving direction is threaded through platform selection.
-        let found = data
-            .lines
-            .iter()
-            .flat_map(|line| &line.stops)
-            .any(stop_has_directional_platforms);
-        assert!(
-            found,
-            "real export should contain a stop whose forward/return platforms differ"
-        );
-    }
-
     #[test]
     fn test_update_existing_line_with_passing_loop() {
         use crate::models::{
@@ -3683,6 +3832,7 @@ mod tests {
             duration: Some(Duration::minutes(5)),
             wait_time: Duration::minutes(wait_min),
             external_stop_idx: None,
+            alternative_platforms: AlternativePlatforms::default(),
         };
 
         // Create an existing line A -> B -> C with custom wait times
@@ -3787,8 +3937,8 @@ mod tests {
 
         // Second update pass: the route already contains the passing-loop
         // segment (A->Loop, Loop->B, B->C), so segment count differs from stop
-        // count. The endpoint-based mapping must keep wait times on the correct
-        // stations instead of shifting C's wait onto B.
+        // count. The line now has an import baseline, so only B, edited since
+        // the first pass, keeps its wait; C takes the export's.
         let result2 = update_existing_line(
             &mut existing_line,
             &nimby_data.lines[0],
@@ -3817,8 +3967,8 @@ mod tests {
         assert_eq!(dest_name(&graph, seg_to_c), "Station C");
         assert_eq!(
             seg_to_c.wait_time.num_minutes(),
-            3,
-            "Wait time at C must stay 3 after the second pass"
+            1,
+            "C was not edited since the first pass, so the export's wait wins"
         );
     }
 
@@ -3858,6 +4008,7 @@ mod tests {
             duration: Some(Duration::minutes(5)),
             wait_time: Duration::minutes(wait_min),
             external_stop_idx: None,
+            alternative_platforms: AlternativePlatforms::default(),
         };
 
         let mut existing_line = Line::create_from_ids(&["Bybanen 1".to_string()], 0)
@@ -3990,6 +4141,7 @@ mod tests {
             duration: Some(Duration::minutes(5)),
             wait_time: Duration::minutes(wait_min),
             external_stop_idx: None,
+            alternative_platforms: AlternativePlatforms::default(),
         };
 
         let mut existing_line = Line::create_from_ids(&["Test Line".to_string()], 0)

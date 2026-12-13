@@ -599,15 +599,18 @@ struct Meet {
     time: NaiveDateTime,
 }
 
-/// The platform a train uses at one end of its segment.
-fn platform_at(journey: &TrainJourney, cached: &CachedSegment, station_idx: usize) -> usize {
-    journey.segments.get(cached.segment_idx).map_or(0, |segment| {
-        if cached.segment.idx_end == station_idx {
-            segment.destination_platform
+/// A train of `journey` at one end of its segment, at the platform it uses
+/// there with that platform's alternatives.
+fn meet_train<'a>(journey: &'a TrainJourney, cached: &CachedSegment, station_idx: usize) -> meet::MeetTrain<'a> {
+    let at_end = cached.segment.idx_end == station_idx;
+    let (platform, alternatives) = journey.segments.get(cached.segment_idx).map_or((0, &[][..]), |segment| {
+        if at_end {
+            (segment.destination_platform, &segment.alternative_platforms.destination[..])
         } else {
-            segment.origin_platform
+            (segment.origin_platform, &segment.alternative_platforms.origin[..])
         }
-    })
+    });
+    meet::MeetTrain { line: journey.line_id, platform, alternatives }
 }
 
 /// The edges a train uses at the station at one end of its segment: the
@@ -639,8 +642,8 @@ fn check_crossing_meet(
     let Some(problem) = meet::problem(
         ctx,
         meet.station_idx,
-        (journey1.line_id, platform_at(journey1, cached1, meet.station_idx)),
-        (journey2.line_id, platform_at(journey2, cached2, meet.station_idx)),
+        meet_train(journey1, cached1, meet.station_idx),
+        meet_train(journey2, cached2, meet.station_idx),
         edges_at(journey1, cached1, meet.station_idx)
             .into_iter()
             .chain(edges_at(journey2, cached2, meet.station_idx))
