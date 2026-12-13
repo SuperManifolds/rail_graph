@@ -70,6 +70,9 @@ pub struct SidecarStation {
     pub id: String,
     #[serde(default)]
     pub platforms: Vec<SidecarPlatform>,
+    /// (longitude, latitude) in degrees.
+    #[serde(default)]
+    pub lonlat: Option<(f64, f64)>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -754,6 +757,7 @@ fn new_loop(sidecar_loop: &SidecarLoop) -> StationNode {
         ),
         label_position: None,
         external_id: None,
+        lonlat: None,
     }
 }
 
@@ -1309,8 +1313,8 @@ fn apply_blocks(
     }
 }
 
-/// Set platform lengths and arrival sides on the stations' platforms,
-/// matched by normalized platform name.
+/// Set station coordinates, and platform lengths and arrival sides on the
+/// stations' platforms, matched by normalized platform name.
 pub fn apply_stations(graph: &mut RailwayGraph, sidecar: &Sidecar, report: &mut SidecarReport) {
     let stations = stations_by_id(graph);
     let mut missing: Vec<&str> = Vec::new();
@@ -1324,6 +1328,9 @@ pub fn apply_stations(graph: &mut RailwayGraph, sidecar: &Sidecar, report: &mut 
             missing.push(&sidecar_station.id);
             continue;
         };
+        if sidecar_station.lonlat.is_some() {
+            station.lonlat = sidecar_station.lonlat;
+        }
         for sidecar_platform in &sidecar_station.platforms {
             let name = normalize_platform_name(&sidecar_platform.name);
             let Some(platform) = station
@@ -1557,6 +1564,7 @@ mod tests {
             platforms: loop_platforms(&[], 2, None),
             label_position: None,
             external_id: Some(id.to_string()),
+            lonlat: None,
         }))
     }
 
@@ -1818,6 +1826,7 @@ mod tests {
             platforms: loop_platforms(&[], 2, None),
             label_position: None,
             external_id: None,
+            lonlat: None,
         }));
         let fork = project.graph.add_junction(Junction {
             name: None,
@@ -2063,6 +2072,7 @@ mod tests {
             platforms: loop_platforms(&[], 2, None),
             label_position: None,
             external_id: None,
+            lonlat: None,
         }))
     }
 
@@ -2336,5 +2346,28 @@ mod tests {
         assert_eq!(bearings(myrdal, junction), (Some(10.0), Some(200.0)));
         assert_eq!(bearings(junction, voss), (Some(20.0), Some(95.0)));
         assert_eq!(bearings(junction, flam), (Some(75.0), None));
+    }
+
+    #[test]
+    fn sidecar_stations_give_their_coordinates() {
+        let mut project = Project::empty();
+        let voss = add_station(&mut project, "Voss", "0x3", 0.0);
+        let dale = add_station(&mut project, "Dale", "0x4", 100.0);
+        let sidecar = parse_sidecar(
+            r#"{
+            "schema": "nimby-railgraph-sidecar",
+            "version": 1,
+            "stations": [
+                {"id": "0x3", "name": "Voss", "lonlat": [6.4157, 60.6289]},
+                {"id": "0x4", "name": "Dale"}
+            ]
+        }"#,
+        )
+        .expect("parse");
+        let mut report = SidecarReport::default();
+        apply_stations(&mut project.graph, &sidecar, &mut report);
+        let lonlat = |node: NodeIndex| project.graph.graph[node].as_station().and_then(|s| s.lonlat);
+        assert_eq!(lonlat(voss), Some((6.4157, 60.6289)));
+        assert_eq!(lonlat(dale), None, "a station the sidecar gives no lonlat keeps its own");
     }
 }

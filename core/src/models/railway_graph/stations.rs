@@ -67,6 +67,7 @@ impl Stations for RailwayGraph {
                 platforms: default_platforms(),
                 label_position: None,
                 external_id: None,
+                lonlat: None,
             }));
             self.station_name_to_index.insert(name, index);
             index

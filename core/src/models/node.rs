@@ -88,6 +88,7 @@ mod tests {
             platforms: default_platforms(),
             label_position: None,
             external_id: None,
+            lonlat: None,
         };
         let node = Node::Station(station);
 
@@ -139,6 +140,7 @@ mod tests {
             platforms: default_platforms(),
             label_position: None,
             external_id: None,
+            lonlat: None,
         };
         let mut node = Node::Station(station);
 
@@ -155,6 +157,7 @@ mod tests {
             platforms: default_platforms(),
             label_position: None,
             external_id: None,
+            lonlat: None,
         };
         let node = Node::Station(station);
 

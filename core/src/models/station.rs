@@ -47,6 +47,10 @@ pub struct StationNode {
     /// External ID for imported stations (e.g., NIMBY Rails hex ID)
     #[serde(default)]
     pub external_id: Option<String>,
+    /// Real-world (longitude, latitude) in degrees, from an import, for
+    /// the geographic layout.
+    #[serde(default)]
+    pub lonlat: Option<(f64, f64)>,
 }
 
 #[cfg(test)]
@@ -70,6 +74,7 @@ mod tests {
             platforms: vec![Platform { name: "A".to_string(), length_m: None, arrive_from: Vec::new() }],
             label_position: None,
             external_id: None,
+            lonlat: None,
         };
 
         assert_eq!(station.name, "Test Station");

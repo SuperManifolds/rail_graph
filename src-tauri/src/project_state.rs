@@ -1971,6 +1971,7 @@ pub(crate) mod tests {
             Op::Layout(railgraph_core::ops::LayoutOp::SetAutoLayoutEnabled { enabled: true }),
             Op::Layout(railgraph_core::ops::LayoutOp::AutoLayout {
                 scope: railgraph_core::ops::LayoutScope::All,
+                geographic: None,
             }),
         ];
         assert!(ops.iter().any(is_heavy));
@@ -2787,6 +2788,7 @@ pub(crate) mod tests {
         state.read(|view| assert_eq!(view.rev, rev(0)));
         let ops = vec![Op::Layout(railgraph_core::ops::LayoutOp::AutoLayout {
             scope: railgraph_core::ops::LayoutScope::All,
+            geographic: None,
         })];
         let cancelled = tauri::async_runtime::block_on(Arc::clone(&state).commit_ops(
             window(),

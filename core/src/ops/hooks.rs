@@ -4,7 +4,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::folder::init_sort_indices;
-use super::layout::{auto_layout, LayoutScope};
+use super::layout::{geographic_layout, schematic_layout, LayoutScope};
 use super::FieldSet;
 use crate::models::{
     main_line_ends, GraphView, Line, LineSortMode, Node, Project, RailwayGraph, Routes, Stations,
@@ -106,7 +106,9 @@ pub fn run_commit_hooks(project: &mut Project, before: HookBaseline) -> FieldSet
 }
 
 /// Lay out the graph when automatic layout is on and some node has no
-/// position. Returns whether it ran.
+/// position: when stations have coordinates, place only the nodes without
+/// a position, from coordinates; otherwise lay out the whole graph
+/// schematically. Returns whether it ran.
 fn relayout_unpositioned(project: &mut Project) -> bool {
     if !project.settings.auto_layout_enabled || project.graph.graph.node_count() == 0 {
         return false;
@@ -119,7 +121,9 @@ fn relayout_unpositioned(project: &mut Project) -> bool {
     if !has_unpositioned {
         return false;
     }
-    auto_layout(project, LayoutScope::All);
+    if !geographic_layout(project, LayoutScope::Unpositioned) {
+        schematic_layout(project, LayoutScope::All);
+    }
     true
 }
 
@@ -289,6 +293,37 @@ mod tests {
             .graph
             .node_indices()
             .all(|node| project.graph.get_station_position(node).is_some()));
+    }
+
+    #[test]
+    fn topology_relayout_places_new_nodes_from_coordinates_and_keeps_the_rest() {
+        let mut project = fixture();
+        let set_lonlat = |project: &mut Project, name: &str, lonlat: (f64, f64)| {
+            let node = project.graph.get_station_index(name).expect("station");
+            if let Node::Station(station) = &mut project.graph.graph[node] {
+                station.lonlat = Some(lonlat);
+            }
+            node
+        };
+        let bergen = set_lonlat(&mut project, "Bergen", (5.3351, 60.3895));
+        let arna = set_lonlat(&mut project, "Arna", (5.4645, 60.4199));
+        let voss = set_lonlat(&mut project, "Voss", (6.4157, 60.6289));
+        let myrdal = set_lonlat(&mut project, "Myrdal", (7.1225, 60.7353));
+        assert!(geographic_layout(&mut project, LayoutScope::All));
+        let placed = |project: &Project| {
+            [bergen, arna, voss, myrdal].map(|node| project.graph.graph[node].position())
+        };
+        let before_positions = placed(&project);
+
+        let before = HookBaseline::of(&project);
+        project.graph.add_or_get_station("Dale".to_string());
+        let dale = set_lonlat(&mut project, "Dale", (5.7934, 60.5866));
+        project.graph.add_track(arna, dale, single(), None);
+        let changed = run_commit_hooks(&mut project, before);
+        assert!(changed.contains(FieldSet::GRAPH));
+        assert_eq!(placed(&project), before_positions);
+        let x = |node: petgraph::stable_graph::NodeIndex| project.graph.graph[node].position().expect("placed").0;
+        assert!(x(arna) < x(dale) && x(dale) < x(voss), "Dale lies between Arna and Voss");
     }
 
     #[test]

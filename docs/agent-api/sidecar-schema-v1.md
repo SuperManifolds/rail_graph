@@ -59,6 +59,7 @@ sidecar was read alongside. The importer warns when they differ.
 }
 ```
 
+- `lonlat` (optional): the station's longitude and latitude in degrees. Rail Graph stores it on the station (`StationNode.lonlat`) for the geographic layout. A station without it keeps the coordinates it has.
 - `platforms[].name` matches the area names in the export's `Line.stops[].areas`.
 - `length_m` is the usable stopping length (the platform area's track length).
 - `arrive_from` (optional): when signals let trains use the platform in one direction only, the

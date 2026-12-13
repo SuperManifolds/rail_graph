@@ -6,7 +6,7 @@ use petgraph::stable_graph::NodeIndex;
 use serde::{Deserialize, Serialize};
 
 use super::{ApplyCtx, FieldSet, ObjectId, OpError, OpOutcome};
-use crate::auto_layout::{self, LayoutPinning};
+use crate::auto_layout::{self, GeographicOutcome, LayoutPinning};
 use crate::models::{LabelPosition, Node, Project, Stations};
 
 /// Canvas height, in canvas units, that backend layouts arrange nodes for.
@@ -65,8 +65,16 @@ pub enum LayoutOp {
         nodes: Vec<ObjectId>,
         position: Option<LabelPosition>,
     },
-    /// Run the automatic layout.
-    AutoLayout { scope: LayoutScope },
+    /// Run the automatic layout. `geographic`: omitted lays the graph out
+    /// from station coordinates when at least two stations have them and
+    /// schematically otherwise; `true` always lays it out from coordinates
+    /// (an error with fewer than two such stations); `false` always
+    /// schematically.
+    AutoLayout {
+        scope: LayoutScope,
+        #[serde(default)]
+        geographic: Option<bool>,
+    },
     /// Turn automatic layout of new nodes on or off. Turning it on does not
     /// move anything by itself; the UI follows it with `AutoLayout`.
     SetAutoLayoutEnabled { enabled: bool },
@@ -154,8 +162,8 @@ pub(super) fn apply(
         LayoutOp::SetLabelPosition { nodes, position } => {
             set_label_position(project, ctx, nodes, *position)
         }
-        LayoutOp::AutoLayout { scope } => {
-            auto_layout(project, *scope);
+        LayoutOp::AutoLayout { scope, geographic } => {
+            auto_layout(project, *scope, *geographic)?;
             Ok(OpOutcome::changed(FieldSet::GRAPH))
         }
         LayoutOp::SetAutoLayoutEnabled { enabled } => {
@@ -254,18 +262,56 @@ fn set_label_position(
     })
 }
 
-/// Run the automatic layout over the project's graph.
-pub(super) fn auto_layout(project: &mut Project, scope: LayoutScope) {
-    let pinning = match scope {
+/// Run the automatic layout over the project's graph: from station
+/// coordinates or schematically, as `geographic` asks (see
+/// [`LayoutOp::AutoLayout`]).
+///
+/// # Errors
+/// `InvalidArgument` when `geographic` is `Some(true)` and fewer than two
+/// stations have coordinates.
+pub(super) fn auto_layout(
+    project: &mut Project,
+    scope: LayoutScope,
+    geographic: Option<bool>,
+) -> Result<(), OpError> {
+    if geographic != Some(false) && geographic_layout(project, scope) {
+        return Ok(());
+    }
+    if geographic == Some(true) {
+        return Err(OpError::InvalidArgument(
+            "a geographic layout needs at least two stations with coordinates".to_string(),
+        ));
+    }
+    schematic_layout(project, scope);
+    Ok(())
+}
+
+fn pinning(scope: LayoutScope) -> LayoutPinning {
+    match scope {
         LayoutScope::All => LayoutPinning::RearrangeAll,
         LayoutScope::Unpositioned => LayoutPinning::PreservePositioned,
-    };
+    }
+}
+
+/// Lay the graph out from station coordinates. Returns false, leaving the
+/// graph as it was, when fewer than two stations have coordinates.
+pub(super) fn geographic_layout(project: &mut Project, scope: LayoutScope) -> bool {
+    let outcome = auto_layout::apply_geographic_layout(
+        &mut project.graph,
+        &project.settings,
+        pinning(scope),
+    );
+    outcome == GeographicOutcome::Placed
+}
+
+/// Lay the graph out schematically.
+pub(super) fn schematic_layout(project: &mut Project, scope: LayoutScope) {
     auto_layout::apply_layout(
         &mut project.graph,
         LAYOUT_CANVAS_HEIGHT,
         &project.settings,
         None,
-        pinning,
+        pinning(scope),
     );
 }
 
@@ -471,6 +517,7 @@ mod tests {
             &mut project,
             &LayoutOp::AutoLayout {
                 scope: LayoutScope::All,
+                geographic: None,
             },
         )
         .expect("layout");
@@ -486,5 +533,64 @@ mod tests {
         .expect("flag");
         assert!(!project.settings.auto_layout_enabled);
         assert_eq!(outcome.changed, FieldSet::SETTINGS);
+    }
+
+    /// Real coordinates of the fixture's stations.
+    const VOSSEBANEN: [(&str, (f64, f64)); 4] = [
+        ("Bergen", (5.3351, 60.3895)),
+        ("Arna", (5.4645, 60.4199)),
+        ("Voss", (6.4157, 60.6289)),
+        ("Myrdal", (7.1225, 60.7353)),
+    ];
+
+    fn with_coordinates() -> Project {
+        let mut project = fixture();
+        for (name, lonlat) in VOSSEBANEN {
+            let index = project.graph.get_station_index(name).expect("station");
+            if let Node::Station(station) = &mut project.graph.graph[index] {
+                station.lonlat = Some(lonlat);
+            }
+        }
+        project
+    }
+
+    fn auto_layout_op(geographic: Option<bool>) -> LayoutOp {
+        LayoutOp::AutoLayout {
+            scope: LayoutScope::All,
+            geographic,
+        }
+    }
+
+    #[test]
+    fn auto_layout_with_coordinates_follows_the_map() {
+        let mut project = with_coordinates();
+        run!(&mut project, &auto_layout_op(None)).expect("layout");
+        let positions: Vec<(f64, f64)> = VOSSEBANEN
+            .iter()
+            .map(|(name, _)| position(&project, name))
+            .collect();
+        for pair in positions.windows(2) {
+            let ((x0, y0), (x1, y1)) = (pair[0], pair[1]);
+            assert!(x1 > x0, "each station is east of the last: {positions:?}");
+            assert!(y1 < y0, "and north of it: {positions:?}");
+        }
+    }
+
+    #[test]
+    fn auto_layout_can_be_told_to_be_schematic_or_geographic() {
+        let mut schematic = with_coordinates();
+        run!(&mut schematic, &auto_layout_op(Some(false))).expect("schematic");
+        let mut plain = fixture();
+        run!(&mut plain, &auto_layout_op(None)).expect("plain");
+        let mut geographic = with_coordinates();
+        run!(&mut geographic, &auto_layout_op(Some(true))).expect("geographic");
+        for (name, _) in VOSSEBANEN {
+            assert_eq!(position(&schematic, name), position(&plain, name), "{name}");
+        }
+        assert_ne!(position(&geographic, "Voss"), position(&plain, "Voss"));
+        assert!(matches!(
+            run!(&mut plain, &auto_layout_op(Some(true))),
+            Err(OpError::InvalidArgument(_))
+        ));
     }
 }

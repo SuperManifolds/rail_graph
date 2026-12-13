@@ -6,6 +6,7 @@
 
 mod constants;
 mod constraints;
+mod geographic;
 mod geographic_hints;
 mod init;
 #[cfg(feature = "solver")]
@@ -16,6 +17,7 @@ mod types;
 
 // Re-export public API
 pub use constants::GRID_SIZE;
+pub use geographic::GeographicOutcome;
 pub use geographic_hints::GeographicHints;
 
 use crate::models::{Node, ProjectSettings, RailwayGraph, Stations};
@@ -48,11 +50,37 @@ pub fn apply_layout(
     geo_hints: Option<&GeographicHints>,
     pinning: LayoutPinning,
 ) {
-    let pinned_nodes = match pinning {
+    let pinned_nodes = pinned_nodes(graph, pinning);
+    solver::compute_and_apply_layout(graph, height, settings, geo_hints, &pinned_nodes);
+}
+
+/// Lay the graph out from station coordinates (see
+/// [`geographic::apply_geographic_layout`]), pinning nodes according to
+/// `pinning`.
+pub fn apply_geographic_layout(
+    graph: &mut RailwayGraph,
+    settings: &ProjectSettings,
+    pinning: LayoutPinning,
+) -> GeographicOutcome {
+    let pinned_nodes = pinned_nodes(graph, pinning);
+    geographic::apply_geographic_layout(graph, settings, &pinned_nodes)
+}
+
+/// Lay the graph out from station coordinates, keeping `pinned_nodes`.
+pub fn apply_geographic_layout_with_pinned(
+    graph: &mut RailwayGraph,
+    settings: &ProjectSettings,
+    pinned_nodes: &HashSet<NodeIndex>,
+) -> GeographicOutcome {
+    geographic::apply_geographic_layout(graph, settings, pinned_nodes)
+}
+
+/// The nodes `pinning` keeps fixed.
+fn pinned_nodes(graph: &RailwayGraph, pinning: LayoutPinning) -> HashSet<NodeIndex> {
+    match pinning {
         LayoutPinning::PreservePositioned => positioned_nodes(graph),
         LayoutPinning::RearrangeAll => HashSet::new(),
-    };
-    solver::compute_and_apply_layout(graph, height, settings, geo_hints, &pinned_nodes);
+    }
 }
 
 /// Collect nodes that already have a non-origin position, to preserve them

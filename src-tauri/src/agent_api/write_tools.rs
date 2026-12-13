@@ -545,6 +545,7 @@ mod tests {
         let layout = || {
             vec![Op::Layout(LayoutOp::AutoLayout {
                 scope: LayoutScope::All,
+                geographic: None,
             })]
         };
         let agent = Source::Agent("railgraph-test".to_string());

@@ -3,18 +3,13 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{
-    ApplyCtx, FieldSet, ObjectId, OpError, OpOutcome, RemovedSlots, LAYOUT_CANVAS_HEIGHT,
-};
-use crate::auto_layout::{self, LayoutPinning, GRID_SIZE};
+use super::{ApplyCtx, FieldSet, ObjectId, OpError, OpOutcome, RemovedSlots};
+use crate::auto_layout::GRID_SIZE;
 use crate::import::csv::{
     parse_csv_with_existing_infrastructure, parse_csv_with_mapping, CsvImportConfig,
 };
 use crate::import::jtraingraph::{import_jtraingraph, parse_jtraingraph};
-use crate::import::nimby::{
-    build_geographic_hints, import_nimby_lines, parse_nimby_json, NimbyImportConfig,
-    NimbyImportData,
-};
+use crate::import::nimby::{import_nimby_lines, parse_nimby_json, NimbyImportConfig};
 use crate::import::nimby_sidecar::{self, parse_sidecar, Sidecar, SidecarReport};
 use crate::models::{Line, Project, RailwayGraph};
 
@@ -172,22 +167,6 @@ fn lines_changed(before: &[Line], after: &[Line]) -> Vec<ObjectId> {
         .collect()
 }
 
-/// Lay the imported stations out from their NIMBY coordinates, keeping
-/// stations that already have a position.
-fn layout_from_coordinates(project: &mut Project, data: &NimbyImportData) {
-    let hints = build_geographic_hints(&project.graph, data);
-    if hints.is_empty() {
-        return;
-    }
-    auto_layout::apply_layout(
-        &mut project.graph,
-        LAYOUT_CANVAS_HEIGHT,
-        &project.settings,
-        Some(&hints),
-        LayoutPinning::PreservePositioned,
-    );
-}
-
 fn read_sidecar(ctx: &ApplyCtx, path: Option<&String>) -> Result<Option<Sidecar>, OpError> {
     path.map(|path| parse_sidecar(&read_text(ctx, path)?).map_err(OpError::InvalidArgument))
         .transpose()
@@ -222,7 +201,6 @@ fn import_nimby(
         let existing = project.lines.len();
         import_nimby_lines(&data, &config, &mut project.graph, existing, None)
             .map_err(OpError::InvalidArgument)?;
-        layout_from_coordinates(project, &data);
         project.settings.check_platform_length = false;
         changed |= FieldSet::GRAPH | FieldSet::SETTINGS;
     }

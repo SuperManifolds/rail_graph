@@ -7,7 +7,7 @@ use petgraph::stable_graph::{EdgeIndex, NodeIndex};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
-use crate::auto_layout::{self, GeographicHints};
+use crate::auto_layout;
 use crate::constants::BASE_MIDNIGHT;
 use crate::export::nimby::{route_timings, seconds_from_midnight};
 use crate::models::{
@@ -478,33 +478,31 @@ pub fn import_nimby_lines(
             &earlier_edges,
         );
 
-        // Apply geographic-aware layout only to new nodes (preserve existing positions)
-        let geo_hints = build_geographic_hints(graph, data);
-        log::info!(
-            "NIMBY import: built geographic hints for {} stations",
-            geo_hints.len()
-        );
-
+        // Lay out only the new nodes (preserve existing positions), from the
+        // stations' coordinates when they have them
         let settings = ProjectSettings {
             default_node_distance_grid_squares: config.station_spacing / GRID_SIZE,
             ..Default::default()
         };
+        let outcome =
+            auto_layout::apply_geographic_layout_with_pinned(graph, &settings, &pinned_nodes);
+        if outcome == auto_layout::GeographicOutcome::TooFewCoordinates {
+            // Build edge usage map for spine detection (uses ALL lines, not just selected)
+            let edge_usage = build_edge_usage_map(data, &station_id_to_node, graph);
+            log::info!(
+                "NIMBY import: built edge usage map with {} edges",
+                edge_usage.len()
+            );
 
-        // Build edge usage map for spine detection (uses ALL lines, not just selected)
-        let edge_usage = build_edge_usage_map(data, &station_id_to_node, graph);
-        log::info!(
-            "NIMBY import: built edge usage map with {} edges",
-            edge_usage.len()
-        );
-
-        auto_layout::apply_layout_with_edge_weights(
-            graph,
-            1000.0,
-            &settings,
-            Some(&geo_hints),
-            &pinned_nodes,
-            &edge_usage,
-        );
+            auto_layout::apply_layout_with_edge_weights(
+                graph,
+                1000.0,
+                &settings,
+                None,
+                &pinned_nodes,
+                &edge_usage,
+            );
+        }
 
         // Infrastructure mode: return empty vec (no Line objects created)
         return Ok(Vec::new());
@@ -1077,6 +1075,7 @@ fn create_passing_loops_from_segment_map(
             let loop_station = StationNode {
                 name: "Passing Loop".to_string(),
                 external_id: None,
+                lonlat: None,
                 position: None,
                 passing_loop: true,
                 platforms: vec![
@@ -1547,13 +1546,30 @@ struct ConnectionContext {
     leg_distance: f64,
 }
 
+/// Find or create a station by NIMBY ID (see [`match_or_create_station`])
+/// and give it the export's coordinates.
+fn find_or_create_station(
+    graph: &mut RailwayGraph,
+    nimby_id: &str,
+    data: &NimbyImportData,
+    create_if_missing: bool,
+    connection: Option<&ConnectionContext>,
+) -> Result<NodeIndex, String> {
+    let idx = match_or_create_station(graph, nimby_id, data, create_if_missing, connection)?;
+    let lonlat = data.stations.get(nimby_id).map(|station| station.lonlat);
+    if let Some(station) = graph.graph[idx].as_station_mut() {
+        station.lonlat = lonlat.or(station.lonlat);
+    }
+    Ok(idx)
+}
+
 /// Find or create a station by NIMBY ID
 ///
 /// Matching priority:
 /// 1. `external_id` exact match
 /// 2. Name match + edge distance match (if connection context provided)
 /// 3. Name match only
-fn find_or_create_station(
+fn match_or_create_station(
     graph: &mut RailwayGraph,
     nimby_id: &str,
     data: &NimbyImportData,
@@ -1609,6 +1625,7 @@ fn find_or_create_station(
     let station = StationNode {
         name: nimby_station.name.clone(),
         external_id: Some(nimby_id.to_string()),
+        lonlat: None,
         position: None,
         passing_loop: false,
         platforms: Vec::new(),
@@ -1988,28 +2005,6 @@ fn build_segment_map(lines: &[&NimbyLine], data: &NimbyImportData) -> SegmentMap
         }
     }
     map
-}
-
-/// Build geographic hints from NIMBY lonlat data for use with `auto_layout`
-#[must_use]
-pub fn build_geographic_hints(graph: &RailwayGraph, data: &NimbyImportData) -> GeographicHints {
-    let mut lonlat_map = HashMap::new();
-
-    for node_idx in graph.graph.node_indices() {
-        if let Some(station) = graph
-            .graph
-            .node_weight(node_idx)
-            .and_then(|n| n.as_station())
-        {
-            if let Some(ext_id) = &station.external_id {
-                if let Some(nimby_station) = data.stations.get(ext_id) {
-                    lonlat_map.insert(node_idx, nimby_station.lonlat);
-                }
-            }
-        }
-    }
-
-    GeographicHints::new(lonlat_map)
 }
 
 /// Check if existing graph distance matches NIMBY distance within tolerance
@@ -3468,6 +3463,7 @@ mod tests {
             Node::Station(StationNode {
                 name: name.to_string(),
                 external_id: Some(ext.to_string()),
+                lonlat: None,
                 position: Some((0.0, 0.0)),
                 passing_loop: false,
                 platforms: vec![],
@@ -3806,6 +3802,7 @@ mod tests {
             graph.graph.add_node(Node::Station(StationNode {
                 name: name.to_string(),
                 external_id: Some(ext.to_string()),
+                lonlat: None,
                 position: Some((x, 0.0)),
                 passing_loop: false,
                 platforms: vec![],
@@ -3856,6 +3853,7 @@ mod tests {
         let passing_loop = graph.graph.add_node(Node::Station(StationNode {
             name: "Passing Loop".to_string(),
             external_id: None,
+            lonlat: None,
             position: Some((50.0, 0.0)),
             passing_loop: true,
             platforms: vec![
@@ -3984,6 +3982,7 @@ mod tests {
             graph.graph.add_node(Node::Station(StationNode {
                 name: name.to_string(),
                 external_id: Some(ext.to_string()),
+                lonlat: None,
                 position: Some((x, 0.0)),
                 passing_loop: false,
                 platforms: vec![],
@@ -4117,6 +4116,7 @@ mod tests {
             graph.graph.add_node(Node::Station(StationNode {
                 name: name.to_string(),
                 external_id: Some(ext.to_string()),
+                lonlat: None,
                 position: Some((x, 0.0)),
                 passing_loop: false,
                 platforms: vec![],
@@ -4286,6 +4286,7 @@ mod tests {
             graph.graph.add_node(Node::Station(StationNode {
                 name: name.to_string(),
                 external_id: Some(ext.to_string()),
+                lonlat: None,
                 position: Some((0.0, 0.0)),
                 passing_loop: false,
                 platforms: vec![],
@@ -4326,5 +4327,35 @@ mod tests {
             resolve_stop_to_node(99, 99, &nimby_line, &data, &station_id_to_node),
             None
         );
+    }
+
+    #[test]
+    fn imported_stations_keep_the_export_coordinates() {
+        let json = r#"[
+            {"class":"Station", "id":"0x1", "name":"Bergen", "lonlat":[5.3351, 60.3895]},
+            {"class":"Station", "id":"0x2", "name":"Voss", "lonlat":[6.4157, 60.6289]},
+            {"class":"Line", "id":"0x100", "name":"L1", "code":"L1", "color":"0xff112233", "stops":[
+                {"class":"Stop", "idx":0, "leg_distance":0, "station_id":"0x1", "arrival":0, "departure":60},
+                {"class":"Stop", "idx":1, "leg_distance":1000, "station_id":"0x2", "arrival":120, "departure":180}
+            ]}
+        ]"#;
+        let data = parse_nimby_json(json).unwrap();
+        let mut graph = RailwayGraph::default();
+        let config = NimbyImportConfig {
+            create_infrastructure: true,
+            selected_line_ids: None,
+            ..Default::default()
+        };
+        import_nimby_lines(&data, &config, &mut graph, 0, None).unwrap();
+        let lonlat = |name: &str| {
+            graph
+                .graph
+                .node_weights()
+                .filter_map(Node::as_station)
+                .find(|station| station.name == name)
+                .and_then(|station| station.lonlat)
+        };
+        assert_eq!(lonlat("Bergen"), Some((5.3351, 60.3895)));
+        assert_eq!(lonlat("Voss"), Some((6.4157, 60.6289)));
     }
 }

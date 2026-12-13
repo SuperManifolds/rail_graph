@@ -1679,7 +1679,7 @@ pub fn InfrastructureView(
         let mut ops = vec![Op::Layout(LayoutOp::SetAutoLayoutEnabled { enabled })];
         // Turning automatic layout on lays out the whole graph
         if enabled {
-            ops.push(Op::Layout(LayoutOp::AutoLayout { scope: LayoutScope::All }));
+            ops.push(Op::Layout(LayoutOp::AutoLayout { scope: LayoutScope::All, geographic: None }));
         }
         let label = if enabled { "Turn on auto layout" } else { "Turn off auto layout" };
         crate::state_sync::dispatch(ops, label);
