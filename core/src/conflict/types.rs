@@ -307,8 +307,19 @@ pub struct PathAnchor {
     pub fraction: f64,
 }
 
+/// A NIMBY track segment placed on one direction of a line's route.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedPathSegment {
+    /// The segment's NIMBY id, numbered across the context's lines.
+    pub id: usize,
+    /// On the forward route, else on the return route.
+    pub forward: bool,
+    pub enter: PathAnchor,
+    pub exit: PathAnchor,
+}
+
 /// A NIMBY path block placed on one direction of a line's route: a train
-/// passing `enter` needs the track up to `exit` and the platforms between.
+/// passing the signal at `enter` needs every one of `segments`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedPathBlock {
     /// NIMBY id of the signal at `enter`.
@@ -316,9 +327,22 @@ pub struct ResolvedPathBlock {
     /// On the forward route, else on the return route.
     pub forward: bool,
     pub enter: PathAnchor,
-    pub exit: PathAnchor,
-    /// The route's edges from `enter` to `exit`, both included.
+    /// The route's edges from `enter` to the end of its last placed
+    /// segment, both included.
     pub edges: Vec<usize>,
+    /// Positions in the line's [`ResolvedPaths::segments`] of the block's
+    /// segments a train waits for.
+    pub segments: Vec<usize>,
+}
+
+/// A line's NIMBY track segments and path blocks placed on its routes.
+/// Segments near stops with alternative platforms, and segments or blocks
+/// that are not on the routes, are left out.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedPaths {
+    /// In the order of the line's `path_segments`.
+    pub segments: Vec<ResolvedPathSegment>,
+    pub blocks: Vec<ResolvedPathBlock>,
 }
 
 /// An edge at a junction and its direction from the junction, as a unit
@@ -382,9 +406,10 @@ pub struct SerializableConflictContext {
     /// Meets are checked against train lengths either way.
     #[serde(default = "default_check_platform_length")]
     pub check_platform_length: bool,
-    /// NIMBY path blocks by line, placed on the lines' routes.
+    /// NIMBY path blocks and track segments by line, placed on the lines'
+    /// routes.
     #[serde(default)]
-    pub path_blocks: HashMap<uuid::Uuid, Vec<ResolvedPathBlock>>,
+    pub path_blocks: HashMap<uuid::Uuid, ResolvedPaths>,
     /// Length in km of each edge with a known length.
     #[serde(default)]
     pub edge_lengths_km: HashMap<usize, f64>,
@@ -536,17 +561,23 @@ impl SerializableConflictContext {
         self
     }
 
-    /// Check the lines' NIMBY path blocks, placed on their routes. Blocks
-    /// that do not resolve on a route are left out.
+    /// Check the lines' NIMBY path blocks, placed on their routes with
+    /// their track segments. Segments and blocks that do not resolve on a
+    /// route are left out.
     #[must_use]
     pub fn with_path_blocks(mut self, graph: &RailwayGraph, lines: &[Line]) -> Self {
+        let mut ids: HashMap<String, usize> = HashMap::new();
+        let mut number = |id: &str| {
+            let next = ids.len();
+            *ids.entry(id.to_string()).or_insert(next)
+        };
         self.path_blocks = lines
             .iter()
-            .filter(|line| !line.path_blocks.is_empty())
+            .filter(|line| !line.path_blocks.is_empty() || !line.path_segments.is_empty())
             .filter_map(|line| {
-                let resolved: Vec<ResolvedPathBlock> =
-                    super::path_block::resolve_path_blocks(line, graph).into_iter().flatten().collect();
-                (!resolved.is_empty()).then_some((line.id, resolved))
+                let paths = super::path_block::place_paths(line, graph, &mut number).paths;
+                let placed = !paths.blocks.is_empty() || !paths.segments.is_empty();
+                placed.then_some((line.id, paths))
             })
             .collect();
         self

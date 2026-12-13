@@ -1541,6 +1541,50 @@ fn a_piece_whose_meets_drop_more_than_they_add_stops_where_one_thread_stops() {
     }
 }
 
+/// Where a train is on `edge`, entered from `from`, as a fraction of it.
+fn anchor_at(from: NodeIndex, edge: EdgeIndex, fraction: f64) -> PathAnchor {
+    PathAnchor {
+        from_node: from.index(),
+        edge: edge.index(),
+        fraction,
+    }
+}
+
+/// Track segment `id` from `enter` to `exit` on a forward route.
+fn path_segment(id: usize, enter: PathAnchor, exit: PathAnchor) -> ResolvedPathSegment {
+    ResolvedPathSegment {
+        id,
+        forward: true,
+        enter,
+        exit,
+    }
+}
+
+/// Path signal `signal` at `enter` on a forward route, over `edges`,
+/// reserving the line's path segments at `segments`.
+fn path_signal(
+    signal: &str,
+    enter: PathAnchor,
+    edges: &[EdgeIndex],
+    segments: &[usize],
+) -> ResolvedPathBlock {
+    ResolvedPathBlock {
+        signal: signal.to_string(),
+        forward: true,
+        enter,
+        edges: edges.iter().map(|edge| edge.index()).collect(),
+        segments: segments.to_vec(),
+    }
+}
+
+/// The path-blocked conflicts where `journey` waits.
+fn waits_of<'a>(conflicts: &'a [Conflict], journey: &str) -> Vec<&'a Conflict> {
+    of_type(conflicts, ConflictType::PathBlocked)
+        .into_iter()
+        .filter(|c| c.journey1_id == journey)
+        .collect()
+}
+
 /// Lillestrøm - Bryn - Oslo S on double track, 13 km and 4 km, westbound on
 /// track 0, Bryn with two platforms.
 struct Romeriksporten {
@@ -1555,10 +1599,6 @@ struct Romeriksporten {
 const TUNNEL_KM: f64 = 13.0;
 const CITY_KM: f64 = 4.0;
 const PATH_TRAIN_M: f64 = 200.0;
-/// Where signal 8553.1 stands, as a fraction of the tunnel from Lillestrøm.
-const TUNNEL_SIGNAL: f64 = 0.1;
-/// Where signal 3752.2 stands, as a fraction of Bryn - Oslo S from Bryn.
-const CITY_SIGNAL: f64 = 0.1;
 
 fn romeriksporten() -> Romeriksporten {
     let mut graph = RailwayGraph::new();
@@ -1597,79 +1637,84 @@ impl Romeriksporten {
         )
     }
 
-    /// Signal 8553.1 in the tunnel, reserving up to signal 3752.2 past Bryn.
-    fn tunnel_block(&self) -> ResolvedPathBlock {
-        forward_block(
-            (self.lillestrom, self.tunnel, TUNNEL_SIGNAL),
-            (self.bryn, self.city, CITY_SIGNAL),
-            vec![self.tunnel.index(), self.city.index()],
-        )
+    /// The westbound track segments: the tunnel (id 1), Bryn platform 1
+    /// (id 2), the track to signal 3752.2 (id 3) and on to Oslo S (id 4).
+    /// With `signals`, signal 8553.1 in the tunnel reserves ids 1 to 3 and
+    /// 3752.2 reserves id 4.
+    fn paths(&self, signals: bool) -> ResolvedPaths {
+        let segments = vec![
+            path_segment(
+                1,
+                anchor_at(self.lillestrom, self.tunnel, 0.05),
+                anchor_at(self.lillestrom, self.tunnel, 0.98),
+            ),
+            path_segment(
+                2,
+                anchor_at(self.lillestrom, self.tunnel, 0.98),
+                anchor_at(self.bryn, self.city, 0.0),
+            ),
+            path_segment(
+                3,
+                anchor_at(self.bryn, self.city, 0.0),
+                anchor_at(self.bryn, self.city, 0.1),
+            ),
+            path_segment(
+                4,
+                anchor_at(self.bryn, self.city, 0.1),
+                anchor_at(self.bryn, self.city, 1.0),
+            ),
+        ];
+        let blocks = if signals {
+            vec![
+                path_signal(
+                    "8553.1",
+                    anchor_at(self.lillestrom, self.tunnel, 0.1),
+                    &[self.tunnel, self.city],
+                    &[0, 1, 2],
+                ),
+                path_signal("3752.2", anchor_at(self.bryn, self.city, 0.1), &[self.city], &[3]),
+            ]
+        } else {
+            Vec::new()
+        };
+        ResolvedPaths { segments, blocks }
     }
 
-    /// The context with `blocks` on `line` and every line in `lines`
-    /// running trains of `PATH_TRAIN_M`.
-    fn context(
-        &self,
-        line: uuid::Uuid,
-        blocks: Vec<ResolvedPathBlock>,
-        lines: &[uuid::Uuid],
-    ) -> SerializableConflictContext {
+    /// The context with the westbound segments on `lines`, their signals
+    /// on those of `signalled`, and trains of `PATH_TRAIN_M` on each.
+    fn context(&self, lines: &[uuid::Uuid], signalled: &[uuid::Uuid]) -> SerializableConflictContext {
         let mut ctx = context(&self.graph);
-        ctx.path_blocks.insert(line, blocks);
-        for &other in lines {
-            ctx.train_lengths_m.insert(other, PATH_TRAIN_M);
+        for &line in lines {
+            ctx.path_blocks.insert(line, self.paths(signalled.contains(&line)));
+            ctx.train_lengths_m.insert(line, PATH_TRAIN_M);
         }
         ctx
     }
 }
 
-/// A forward path block of signal 8553.1 from `enter` to `exit`, each given
-/// as (node the train comes from, edge, fraction).
-fn forward_block(
-    enter: (NodeIndex, EdgeIndex, f64),
-    exit: (NodeIndex, EdgeIndex, f64),
-    edges: Vec<usize>,
-) -> ResolvedPathBlock {
-    let anchor = |(from, edge, fraction): (NodeIndex, EdgeIndex, f64)| PathAnchor {
-        from_node: from.index(),
-        edge: edge.index(),
-        fraction,
-    };
-    ResolvedPathBlock {
-        signal: "8553.1".to_string(),
-        forward: true,
-        enter: anchor(enter),
-        exit: anchor(exit),
-        edges,
-    }
-}
-
-/// The path-blocked conflicts where `journey` waits.
-fn waits_of<'a>(conflicts: &'a [Conflict], journey: &str) -> Vec<&'a Conflict> {
-    of_type(conflicts, ConflictType::PathBlocked)
-        .into_iter()
-        .filter(|c| c.journey1_id == journey)
-        .collect()
-}
-
 /// R15 leaves Lillestrøm 12:30 and stands at Bryn 12:40-12:42; R13 leaves
-/// 12:35 and reaches signal 8553.1 at 12:36.
-fn r15_ahead_of_r13(net: &Romeriksporten) -> (Vec<TrainJourney>, SerializableConflictContext) {
+/// 12:35 and reaches signal 8553.1 at 12:36. R15's line has the signals
+/// when `r15_signalled`.
+fn r15_ahead_of_r13(
+    net: &Romeriksporten,
+    r15_signalled: bool,
+) -> (Vec<TrainJourney>, SerializableConflictContext) {
     let (r15, r13) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
     let journeys = vec![
         net.west("R15 2130", r15, at(12, 30, 0), 120),
         net.west("R13 1335", r13, at(12, 35, 0), 60),
     ];
-    let ctx = net.context(r13, vec![net.tunnel_block()], &[r15, r13]);
+    let signalled: &[uuid::Uuid] = if r15_signalled { &[r15, r13] } else { &[r13] };
+    let ctx = net.context(&[r15, r13], signalled);
     (journeys, ctx)
 }
 
 #[test]
-fn a_train_waits_at_a_path_signal_until_the_train_ahead_has_left_its_path() {
-    // R15's tail leaves the path at signal 3752.2 when its head is 24 s
-    // past Bryn plus 12 s for 200 m at 4 km in 4 minutes: 12:42:36.
+fn a_train_waits_at_a_path_signal_until_the_train_ahead_has_left_the_shared_segments() {
+    // R15's tail leaves segment 3 when its head is 400 m + 200 m past
+    // Bryn, 36 s after it leaves at 12:42.
     let net = romeriksporten();
-    let (journeys, ctx) = r15_ahead_of_r13(&net);
+    let (journeys, ctx) = r15_ahead_of_r13(&net, true);
     let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
     let waits = waits_of(&conflicts, "R13 1335");
     assert_eq!(waits.len(), 1, "{conflicts:#?}");
@@ -1682,177 +1727,105 @@ fn a_train_waits_at_a_path_signal_until_the_train_ahead_has_left_its_path() {
         (wait.station1_idx, wait.station2_idx),
         (position(&net.graph, net.lillestrom), position(&net.graph, net.bryn))
     );
-    assert_eq!(wait.platform_idx, None, "the last piece held is track");
     assert_eq!(wait.segment1_times, Some((at(12, 36, 0), at(12, 42, 36))));
-    assert!(
-        waits_of(&conflicts, "R15 2130").is_empty(),
-        "R15's line has no path blocks"
+    assert_eq!(
+        wait.segment2_times,
+        Some((at(12, 31, 0), at(12, 42, 36))),
+        "R15 holds segment 3 from its own signal"
     );
+}
+
+#[test]
+fn a_train_ahead_holds_each_segment_it_enters_until_it_has_left_the_path() {
+    // Without signals on its line R15 holds each segment from entering it:
+    // at 12:36 only the tunnel, and Bryn and the track past it after that.
+    let net = romeriksporten();
+    let (journeys, ctx) = r15_ahead_of_r13(&net, false);
+    let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+    let waits = waits_of(&conflicts, "R13 1335");
+    assert_eq!(waits.len(), 1, "{conflicts:#?}");
+    assert_eq!(waits[0].overlap_s, 396);
+    assert_eq!(waits[0].segment2_times, Some((at(12, 40, 0), at(12, 42, 36))));
 }
 
 #[test]
 fn booked_gaps_above_the_headway_can_still_wait_at_a_path_signal() {
     let net = romeriksporten();
-    let (journeys, ctx) = r15_ahead_of_r13(&net);
+    let (journeys, ctx) = r15_ahead_of_r13(&net, true);
     let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
     assert!(of_type(&conflicts, ConflictType::Headway).is_empty(), "{conflicts:#?}");
     assert_eq!(of_type(&conflicts, ConflictType::PathBlocked).len(), 1, "{conflicts:#?}");
 }
 
 #[test]
-fn a_train_ahead_on_the_path_holds_every_piece_until_it_has_left_it() {
-    // At 12:36 R15 holds only the tunnel; it reaches the Bryn platform and
-    // the track past Bryn after that, and still holds R13 there.
+fn a_segment_no_signal_covers_is_held_only_from_entering_it() {
+    // L1 has no signals and leaves Lillestrøm 30 s after R13, entering the
+    // tunnel segment as R13 reaches 8553.1: it holds nothing before that.
     let net = romeriksporten();
-    let (journeys, ctx) = r15_ahead_of_r13(&net);
-    let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
-    let waits = waits_of(&conflicts, "R13 1335");
-    assert_eq!(waits.len(), 1, "{conflicts:#?}");
-    let tunnel_released_s = 249;
-    assert!(waits[0].overlap_s > tunnel_released_s, "{waits:#?}");
-    assert_eq!(waits[0].segment2_times, Some((at(12, 42, 0), at(12, 42, 36))));
-}
-
-/// R13 as in `r15_ahead_of_r13`, and an eastbound train standing at Bryn
-/// platform 1 from 12:30 to 12:50.
-fn bryn_platform_taken(net: &Romeriksporten, alternatives: &[usize]) -> Vec<Conflict> {
-    let (r13, l2) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-    let mut r13_run = net.west("R13 1335", r13, at(12, 35, 0), 60);
-    r13_run.segments[0] = with_alternatives(&r13_run.segments[0], &[], alternatives);
-    r13_run.segments[1] = with_alternatives(&r13_run.segments[1], alternatives, &[]);
-    let standing = journey(
-        "L2 2250",
-        l2,
-        false,
-        &[
-            (net.oslo, at(12, 26, 0), at(12, 26, 0)),
-            (net.bryn, at(12, 30, 0), at(12, 50, 0)),
-            (net.lillestrom, at(13, 0, 0), at(13, 0, 0)),
-        ],
-        vec![leg(net.city, 1, 0, 0), leg(net.tunnel, 1, 0, 0)],
-    );
-    let ctx = net.context(r13, vec![net.tunnel_block()], &[r13, l2]);
-    detect_line_conflicts(&[r13_run, standing], &ctx).0
-}
-
-#[test]
-fn a_path_through_a_station_waits_only_while_every_usable_platform_is_held() {
-    let net = romeriksporten();
-    let taken = bryn_platform_taken(&net, &[]);
-    let waits = waits_of(&taken, "R13 1335");
-    assert_eq!(waits.len(), 1, "{taken:#?}");
-    assert_eq!(waits[0].journey2_id, "L2 2250");
-    assert_eq!(waits[0].platform_idx, Some(0));
-    let bryn = position(&net.graph, net.bryn);
-    assert_eq!((waits[0].station1_idx, waits[0].station2_idx), (bryn, bryn), "at the platform's station");
-    // L2 leaves Bryn at 12:50 and clears its platform 9 s later (200 m at
-    // 13 km in 10 minutes).
-    assert_eq!(waits[0].overlap_s, 14 * 60 + 9);
-
-    let free = bryn_platform_taken(&net, &[1]);
-    assert!(waits_of(&free, "R13 1335").is_empty(), "{free:#?}");
-}
-
-#[test]
-fn a_train_past_the_exit_does_not_hold_the_path() {
-    // R15 is on its way to Oslo S at 12:36, when R13 reaches 8553.1: its
-    // tail cleared signal 3752.2 at 12:35:36.
-    let net = romeriksporten();
-    let (r15, r13) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let (r13, l1) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
     let journeys = vec![
-        net.west("R15 2125", r15, at(12, 25, 0), 0),
         net.west("R13 1335", r13, at(12, 35, 0), 60),
+        net.west("L1 2335", l1, at(12, 35, 30), 30),
     ];
-    let ctx = net.context(r13, vec![net.tunnel_block()], &[r15, r13]);
+    let ctx = net.context(&[r13, l1], &[r13]);
     let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
     assert!(waits_of(&conflicts, "R13 1335").is_empty(), "{conflicts:#?}");
 }
 
 #[test]
-fn a_train_behind_the_signal_does_not_hold_the_path() {
-    // L1 enters the tunnel at 12:37, behind R13, and holds it while R13
-    // still waits for R15: R13 waits for R15 alone.
+fn a_run_ending_inside_a_block_needs_only_the_segments_it_reaches() {
+    // R13 2 ends at Bryn; L2 starts there at 12:35:50 and is on segment 3
+    // when R13 2 reaches 8553.1 at 12:36. The full R13 waits for it.
     let net = romeriksporten();
-    let (mut journeys, mut ctx) = r15_ahead_of_r13(&net);
-    let l1 = uuid::Uuid::new_v4();
-    journeys.push(net.west("L1 2337", l1, at(12, 37, 0), 30));
-    ctx.train_lengths_m.insert(l1, PATH_TRAIN_M);
-    let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
-    let waits = waits_of(&conflicts, "R13 1335");
-    assert_eq!(waits.len(), 1, "{conflicts:#?}");
-    assert_eq!(waits[0].journey2_id, "R15 2130");
-    assert_eq!(waits[0].overlap_s, 396);
-}
-
-#[test]
-fn track_before_a_signal_inside_a_section_is_outside_its_path() {
-    // Arna - Dale - Voss on single track, 10 km each. The eastbound path
-    // starts halfway to Dale. A westbound train passes that point at 10:01
-    // and is at 9 km from Dale at 10:05, when the eastbound train reaches
-    // the signal.
-    let mut graph = RailwayGraph::new();
-    let arna = station(&mut graph, "Arna", false, &[None, None]);
-    let dale = station(&mut graph, "Dale", true, &[None, None]);
-    let voss = station(&mut graph, "Voss", false, &[None, None]);
-    let west = graph.add_track(arna, dale, single(), Some(10.0));
-    let east = graph.add_track(dale, voss, single(), Some(10.0));
-    let (r40, r45) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-    let eastbound = journey(
-        "R40 1001",
-        r40,
+    let (r13, l2) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let short = journey(
+        "R13 2335",
+        r13,
         true,
         &[
-            (arna, at(10, 0, 0), at(10, 0, 0)),
-            (dale, at(10, 10, 0), at(10, 11, 0)),
-            (voss, at(10, 21, 0), at(10, 21, 0)),
+            (net.lillestrom, at(12, 35, 0), at(12, 35, 0)),
+            (net.bryn, at(12, 45, 0), at(12, 45, 0)),
         ],
-        vec![leg(west, 0, 0, 0), leg(east, 0, 0, 0)],
+        vec![leg(net.tunnel, 0, 0, 0)],
     );
-    let westbound = journey(
-        "R45 1002",
-        r45,
-        false,
+    let full = net.west("R13 1335", r13, at(12, 35, 0), 60);
+    let from_bryn = journey(
+        "L2 2235",
+        l2,
+        true,
         &[
-            (voss, at(9, 45, 0), at(9, 45, 0)),
-            (dale, at(9, 55, 0), at(9, 56, 0)),
-            (arna, at(10, 6, 0), at(10, 6, 0)),
+            (net.bryn, at(12, 35, 50), at(12, 35, 50)),
+            (net.oslo, at(12, 39, 50), at(12, 39, 50)),
         ],
-        vec![leg(east, 0, 1, 1), leg(west, 0, 1, 0)],
+        vec![leg(net.city, 0, 0, 0)],
     );
-    let anchor = |from: NodeIndex, edge: EdgeIndex| PathAnchor {
-        from_node: from.index(),
-        edge: edge.index(),
-        fraction: 0.5,
-    };
-    let block = ResolvedPathBlock {
-        signal: "4101.1".to_string(),
-        forward: true,
-        enter: anchor(arna, west),
-        exit: anchor(dale, east),
-        edges: vec![west.index(), east.index()],
-    };
-    let mut ctx = context(&graph);
-    ctx.path_blocks.insert(r40, vec![block]);
-    let (conflicts, _) = detect_line_conflicts(&[eastbound, westbound], &ctx);
-    assert!(waits_of(&conflicts, "R40 1001").is_empty(), "{conflicts:#?}");
+    let ctx = net.context(&[r13, l2], &[r13]);
+    let (conflicts, _) = detect_line_conflicts(&[short, from_bryn.clone()], &ctx);
+    assert!(waits_of(&conflicts, "R13 2335").is_empty(), "{conflicts:#?}");
+    let (conflicts, _) = detect_line_conflicts(&[full, from_bryn], &ctx);
+    assert_eq!(waits_of(&conflicts, "R13 1335").len(), 1, "{conflicts:#?}");
 }
 
 #[test]
 fn headway_inside_a_path_block_is_left_to_the_path_block_check() {
     // Two westbound trains a minute apart break the headway in the tunnel
-    // and on to Oslo S; the path block covers only the tunnel.
+    // and on to Oslo S; R13's path block covers only the tunnel.
     let net = romeriksporten();
     let (r15, r13) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
     let journeys = vec![
         net.west("R15 2130", r15, at(12, 30, 0), 0),
         net.west("R13 1331", r13, at(12, 31, 0), 0),
     ];
-    let tunnel_only = forward_block(
-        (net.lillestrom, net.tunnel, TUNNEL_SIGNAL),
-        (net.lillestrom, net.tunnel, 1.0),
-        vec![net.tunnel.index()],
+    let mut ctx = net.context(&[r15, r13], &[]);
+    let tunnel_only = path_signal(
+        "8553.1",
+        anchor_at(net.lillestrom, net.tunnel, 0.1),
+        &[net.tunnel],
+        &[0],
     );
-    let ctx = net.context(r13, vec![tunnel_only], &[r15, r13]);
+    if let Some(paths) = ctx.path_blocks.get_mut(&r13) {
+        paths.blocks = vec![tunnel_only];
+    }
     let headway_edges = |conflicts: &[Conflict]| {
         of_type(conflicts, ConflictType::Headway)
             .iter()
@@ -1870,40 +1843,206 @@ fn headway_inside_a_path_block_is_left_to_the_path_block_check() {
     assert_eq!(headway_edges(&unblocked).len(), 2, "{unblocked:#?}");
 }
 
-#[test]
-fn a_train_holds_the_platforms_of_its_own_path_from_its_signal() {
-    // L2 comes from Oslo S on the other track and passes its own path
-    // signal halfway from Oslo S at 12:34:30, a path through Bryn platform
-    // 1. It arrives there at 12:36:30, after R13 reaches 8553.1, and holds
-    // R13 until its tail leaves the platform at 12:37:39.
-    let net = romeriksporten();
-    let (r13, l2) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-    let r13_run = net.west("R13 1335", r13, at(12, 35, 0), 60);
-    let eastbound = journey(
-        "L2 2232",
-        l2,
-        false,
-        &[
-            (net.oslo, at(12, 32, 30), at(12, 32, 30)),
-            (net.bryn, at(12, 36, 30), at(12, 37, 30)),
-            (net.lillestrom, at(12, 47, 30), at(12, 47, 30)),
-        ],
-        vec![leg(net.city, 1, 0, 0), leg(net.tunnel, 1, 0, 0)],
-    );
-    let own = ResolvedPathBlock {
-        forward: false,
-        ..forward_block(
-            (net.oslo, net.city, 0.5),
-            (net.bryn, net.tunnel, 0.1),
-            vec![net.city.index(), net.tunnel.index()],
+/// Uddevalla - Ljungskile - Svenshögen on single track, 10 km each side,
+/// with a two-track loop at Ljungskile. Segment ids: 10 Uddevalla -
+/// Ljungskile, 11 and 12 the loop tracks, 13 Ljungskile - Svenshögen.
+struct Bohusbanan {
+    graph: RailwayGraph,
+    uddevalla: NodeIndex,
+    ljungskile: NodeIndex,
+    svenshogen: NodeIndex,
+    south: EdgeIndex,
+    north: EdgeIndex,
+}
+
+/// The loop track ids at Ljungskile.
+const LOOP_TRACK_1: usize = 11;
+const LOOP_TRACK_2: usize = 12;
+/// 15 m past Ljungskile on its 10 km sections.
+const PAST_LJUNGSKILE: f64 = 0.0015;
+
+fn bohusbanan() -> Bohusbanan {
+    let mut graph = RailwayGraph::new();
+    let uddevalla = station(&mut graph, "Uddevalla", false, &[None, None]);
+    let ljungskile = station(&mut graph, "Ljungskile", true, &[None, None]);
+    let svenshogen = station(&mut graph, "Svenshögen", false, &[None, None]);
+    let south = graph.add_track(uddevalla, ljungskile, single(), Some(10.0));
+    let north = graph.add_track(ljungskile, svenshogen, single(), Some(10.0));
+    Bohusbanan {
+        graph,
+        uddevalla,
+        ljungskile,
+        svenshogen,
+        south,
+        north,
+    }
+}
+
+impl Bohusbanan {
+    /// A northbound train from Uddevalla at `leave`, ten minutes to
+    /// Ljungskile, standing there until `loop_leave`, ten minutes on.
+    fn north(&self, name: &str, line: uuid::Uuid, leave: NaiveDateTime, loop_leave: NaiveDateTime) -> TrainJourney {
+        let arrive = leave + chrono::Duration::minutes(10);
+        let end = loop_leave + chrono::Duration::minutes(10);
+        journey(
+            name,
+            line,
+            true,
+            &[
+                (self.uddevalla, leave, leave),
+                (self.ljungskile, arrive, loop_leave),
+                (self.svenshogen, end, end),
+            ],
+            vec![leg(self.south, 0, 0, 1), leg(self.north, 0, 1, 0)],
         )
-    };
-    let mut ctx = net.context(r13, vec![net.tunnel_block()], &[r13, l2]);
-    ctx.path_blocks.insert(l2, vec![own]);
-    let (conflicts, _) = detect_line_conflicts(&[r13_run, eastbound], &ctx);
-    let waits = waits_of(&conflicts, "R13 1335");
+    }
+
+    /// A southbound train from Svenshögen at `leave`, ten minutes to
+    /// Ljungskile, standing there until `loop_leave`, ten minutes on.
+    fn south(&self, name: &str, line: uuid::Uuid, leave: NaiveDateTime, loop_leave: NaiveDateTime) -> TrainJourney {
+        let arrive = leave + chrono::Duration::minutes(10);
+        let end = loop_leave + chrono::Duration::minutes(10);
+        journey(
+            name,
+            line,
+            true,
+            &[
+                (self.svenshogen, leave, leave),
+                (self.ljungskile, arrive, loop_leave),
+                (self.uddevalla, end, end),
+            ],
+            vec![leg(self.north, 0, 0, 0), leg(self.south, 0, 0, 0)],
+        )
+    }
+
+    /// Northbound: 8585.1 at Uddevalla reserves the single track and loop
+    /// track 2 to 15 m past Ljungskile, 1799.3 there the rest.
+    fn northbound(&self) -> ResolvedPaths {
+        let (u, l) = (self.uddevalla, self.ljungskile);
+        ResolvedPaths {
+            segments: vec![
+                path_segment(10, anchor_at(u, self.south, 0.0), anchor_at(u, self.south, 0.97)),
+                path_segment(
+                    LOOP_TRACK_2,
+                    anchor_at(u, self.south, 0.97),
+                    anchor_at(l, self.north, PAST_LJUNGSKILE),
+                ),
+                path_segment(13, anchor_at(l, self.north, PAST_LJUNGSKILE), anchor_at(l, self.north, 1.0)),
+            ],
+            blocks: vec![
+                path_signal("8585.1", anchor_at(u, self.south, 0.0), &[self.south, self.north], &[0, 1]),
+                path_signal("1799.3", anchor_at(l, self.north, 0.0), &[self.north], &[2]),
+            ],
+        }
+    }
+
+    /// Southbound on loop track `loop_track`: 1802.2 at Svenshögen reserves
+    /// the single track and the loop track, 1795.1 at Ljungskile the rest.
+    fn southbound(&self, loop_track: usize) -> ResolvedPaths {
+        let (s, l) = (self.svenshogen, self.ljungskile);
+        ResolvedPaths {
+            segments: vec![
+                path_segment(13, anchor_at(s, self.north, 0.0), anchor_at(s, self.north, 0.97)),
+                path_segment(loop_track, anchor_at(s, self.north, 0.97), anchor_at(l, self.south, 0.03)),
+                path_segment(10, anchor_at(l, self.south, 0.03), anchor_at(l, self.south, 1.0)),
+            ],
+            blocks: vec![
+                path_signal("1802.2", anchor_at(s, self.north, 0.0), &[self.north, self.south], &[0, 1]),
+                path_signal("1795.1", anchor_at(l, self.south, 0.0), &[self.south], &[2]),
+            ],
+        }
+    }
+}
+
+#[test]
+fn trains_on_different_loop_tracks_do_not_hold_each_other() {
+    // VT3 0009 passes 8585.1 at 06:40:53 and stands on loop track 2 until
+    // 06:52:39; VT3 0002 passes 1802.2 at 06:41 for loop track 1 and the
+    // single track 0009 enters only at 06:52:39.
+    let net = bohusbanan();
+    let (north, south) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let journeys = vec![
+        net.north("VT3 0009", north, at(6, 40, 53), at(6, 52, 39)),
+        net.south("VT3 0002", south, at(6, 41, 0), at(6, 54, 0)),
+    ];
+    let mut ctx = context(&net.graph);
+    ctx.path_blocks.insert(north, net.northbound());
+    ctx.path_blocks.insert(south, net.southbound(LOOP_TRACK_1));
+    let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+    assert!(of_type(&conflicts, ConflictType::PathBlocked).is_empty(), "{conflicts:#?}");
+
+    // Without 1799.3 the single track past 8585.1's block is still held
+    // only from entering it.
+    if let Some(paths) = ctx.path_blocks.get_mut(&north) {
+        paths.blocks.truncate(1);
+    }
+    let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+    assert!(of_type(&conflicts, ConflictType::PathBlocked).is_empty(), "{conflicts:#?}");
+}
+
+#[test]
+fn a_train_holds_the_segments_of_its_block_from_its_signal() {
+    // 0009 reserves loop track 2 at 06:40:53 and enters it at 06:49:42;
+    // 0004, booked on loop track 2 too, reaches 1802.2 at 06:45 and waits
+    // until 0009 has left the single track beyond at 07:02:39.
+    let net = bohusbanan();
+    let (north, south) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let journeys = vec![
+        net.north("VT3 0009", north, at(6, 40, 53), at(6, 52, 39)),
+        net.south("VT3 0004", south, at(6, 45, 0), at(6, 56, 0)),
+    ];
+    let mut ctx = context(&net.graph);
+    ctx.path_blocks.insert(north, net.northbound());
+    ctx.path_blocks.insert(south, net.southbound(LOOP_TRACK_2));
+    let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+    let waits = waits_of(&conflicts, "VT3 0004");
     assert_eq!(waits.len(), 1, "{conflicts:#?}");
-    assert_eq!(waits[0].journey2_id, "L2 2232");
-    assert_eq!(waits[0].platform_idx, Some(0));
-    assert_eq!(waits[0].overlap_s, 99);
+    assert_eq!(waits[0].journey2_id, "VT3 0009");
+    assert_eq!(waits[0].overlap_s, 1059);
+}
+
+#[test]
+fn a_segment_where_two_blocks_meet_is_held_from_the_signal_before_its_middle() {
+    // F6 passes 8553.1 at 12:31, whose block ends at 3752.2, standing 80 m
+    // into segment 3. F6 passes 3752.2 at 12:41:05, so it holds segment 3
+    // from entering it at 12:40, after the train starting at Bryn has
+    // reserved it at 12:38.
+    let net = romeriksporten();
+    let (f6, l2) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let journeys = vec![
+        net.west("F6 2130", f6, at(12, 30, 0), 60),
+        journey(
+            "L2 2238",
+            l2,
+            true,
+            &[
+                (net.bryn, at(12, 38, 0), at(12, 38, 0)),
+                (net.oslo, at(12, 42, 0), at(12, 42, 0)),
+            ],
+            vec![leg(net.city, 0, 0, 0)],
+        ),
+    ];
+    let mut ctx = net.context(&[f6, l2], &[]);
+    let city_signal = anchor_at(net.bryn, net.city, 0.02);
+    if let Some(paths) = ctx.path_blocks.get_mut(&f6) {
+        paths.blocks = vec![
+            path_signal(
+                "8553.1",
+                anchor_at(net.lillestrom, net.tunnel, 0.1),
+                &[net.tunnel, net.city],
+                &[0, 1, 2],
+            ),
+            path_signal("3752.2", city_signal, &[net.city], &[2, 3]),
+        ];
+    }
+    if let Some(paths) = ctx.path_blocks.get_mut(&l2) {
+        paths.blocks = vec![path_signal(
+            "3752.4",
+            anchor_at(net.bryn, net.city, 0.0),
+            &[net.city],
+            &[2],
+        )];
+    }
+    let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+    assert!(waits_of(&conflicts, "L2 2238").is_empty(), "{conflicts:#?}");
 }

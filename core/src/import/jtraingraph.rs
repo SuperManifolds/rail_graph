@@ -710,6 +710,7 @@ pub fn import_jtraingraph(
             external_template: Vec::new(),
             external_baseline: None,
             path_blocks: Vec::new(),
+            path_segments: Vec::new(),
         };
 
         new_lines.push(line);

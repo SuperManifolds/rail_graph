@@ -11,10 +11,11 @@ mod segment;
 mod types;
 
 pub use group::{ConflictGroup, ConflictGroups};
-pub(crate) use path_block::resolve_path_blocks;
+pub(crate) use path_block::place_paths;
 pub use types::{
     BlockCuts, Conflict, ConflictType, EdgeBlocks, JunctionBranch, PathAnchor, ResolvedPathBlock,
-    SerializableConflictContext, StationCrossing, StationInfo, DEFAULT_MAX_CONFLICTS,
+    ResolvedPathSegment, ResolvedPaths, SerializableConflictContext, StationCrossing, StationInfo,
+    DEFAULT_MAX_CONFLICTS,
 };
 use index::RunIndex;
 use junction::JunctionPassage;
@@ -444,8 +445,7 @@ fn check_path_blocks(
     if ctx.is_full(results) {
         return;
     }
-    let occupancies = |journey: usize| cache.facts[journey].occupancies.as_slice();
-    let Some(blocks) = PathBlocks::new(train_journeys, occupancies, ctx) else {
+    let Some(blocks) = PathBlocks::new(train_journeys, ctx) else {
         return;
     };
     let order = cache.order.iter().map(|&(_, _, journey)| journey);

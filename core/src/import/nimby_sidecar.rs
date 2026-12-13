@@ -14,10 +14,10 @@ use super::nimby::{
     leg_segments, normalize_platform_name, segment_destinations, Leg, DISTANCE_TOLERANCE_PERCENT,
     METERS_PER_KM, PASSING_LOOP_WAYPOINT_TOLERANCE,
 };
-use crate::conflict::resolve_path_blocks;
+use crate::conflict::place_paths;
 use crate::models::{
     AlternativePlatforms, BlockBoundary, BlockDirection, Junction, Junctions, Line, Node,
-    PathBlock, Platform, Project, RailwayGraph, RouteSegment, StationNode, StopPosition, Track,
+    PathBlock, PathSegment, Platform, Project, RailwayGraph, RouteSegment, StationNode, StopPosition, Track,
     TrackDirection, TrackHandedness, Tracks,
 };
 use crate::ops::{split_edge_with_node, RemovedSlots};
@@ -191,6 +191,49 @@ pub struct SidecarLine {
     /// empty list clears them.
     #[serde(default)]
     pub path_blocks: Option<Vec<SidecarPathBlock>>,
+    /// The game's track segments along the line's path, in travel order.
+    /// When given, they replace the line's own; an empty list clears them.
+    #[serde(default)]
+    pub path_segments: Option<Vec<SidecarPathSegment>>,
+}
+
+/// A track segment the game reserves as one, on a line's path.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SidecarPathSegment {
+    pub id: SidecarSegmentId,
+    pub enter: SidecarStopPosition,
+    pub exit: SidecarStopPosition,
+    /// Track near a stop with alternative platforms.
+    #[serde(default)]
+    pub alt: bool,
+}
+
+/// A track segment's NIMBY id, as a number or a string.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum SidecarSegmentId {
+    Number(u64),
+    Text(String),
+}
+
+impl SidecarSegmentId {
+    fn to_model(&self) -> String {
+        match self {
+            Self::Number(id) => id.to_string(),
+            Self::Text(id) => id.clone(),
+        }
+    }
+}
+
+impl SidecarPathSegment {
+    fn to_model(&self) -> PathSegment {
+        PathSegment {
+            id: self.id.to_model(),
+            enter: self.enter.to_model(),
+            exit: self.exit.to_model(),
+            alt: self.alt,
+        }
+    }
 }
 
 /// A path signal on a line's path and the stretch it reserves, up to the
@@ -201,6 +244,9 @@ pub struct SidecarPathBlock {
     pub signal: String,
     pub enter: SidecarStopPosition,
     pub exit: SidecarStopPosition,
+    /// The first and last of the line's `path_segments` the block covers.
+    #[serde(default)]
+    pub segments: Option<(usize, usize)>,
 }
 
 /// A point on a line's path between two consecutive stops.
@@ -230,6 +276,7 @@ impl SidecarPathBlock {
             signal: self.signal.clone(),
             enter: self.enter.to_model(),
             exit: self.exit.to_model(),
+            segments: self.segments,
         }
     }
 }
@@ -266,6 +313,8 @@ pub struct SidecarReport {
     pub tracks_chosen: usize,
     /// Path blocks set on lines by `lines[].path_blocks`.
     pub path_blocks: usize,
+    /// Track segments set on lines by `lines[].path_segments`.
+    pub path_segments: usize,
     /// Edges of the importer's direct paths removed once their lines run
     /// another way: through a branch's junction or a through route's
     /// stations.
@@ -282,7 +331,7 @@ impl SidecarReport {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "sections={} through_routes={} loops_replaced={} loops_inserted={} junctions_inserted={} branches={} direct_edges_removed={} direct_nodes_removed={} blocks={} edges_retracked={} platforms={} lines={} tracks_chosen={} path_blocks={} warnings={}",
+            "sections={} through_routes={} loops_replaced={} loops_inserted={} junctions_inserted={} branches={} direct_edges_removed={} direct_nodes_removed={} blocks={} edges_retracked={} platforms={} lines={} tracks_chosen={} path_blocks={} path_segments={} warnings={}",
             self.sections_applied,
             self.through_routes,
             self.loops_replaced,
@@ -297,6 +346,7 @@ impl SidecarReport {
             self.lines_matched,
             self.tracks_chosen,
             self.path_blocks,
+            self.path_segments,
             self.warnings.len()
         )
     }
@@ -1524,9 +1574,7 @@ pub fn apply_lines(
             .collect();
         let pairs: Vec<&str> = pairs.iter().map(String::as_str).collect();
         report.warn_ids("sidecar track choices name stop pairs their line does not run", &pairs);
-        if let Some(blocks) = &sidecar_line.path_blocks {
-            set_path_blocks(line, graph, &sidecar_line.id, blocks, report);
-        }
+        set_paths(line, graph, sidecar_line, report);
         matched.insert(sidecar_line.id.as_str());
         report.lines_matched += 1;
     }
@@ -1539,25 +1587,55 @@ pub fn apply_lines(
     report.warn_ids("sidecar lines are not in the project", &missing);
 }
 
-/// Replace `line`'s path blocks with `blocks`, warning for each whose enter
-/// or exit is on neither of the line's routes.
-fn set_path_blocks(
+/// Replace `line`'s path blocks and track segments with the sidecar
+/// line's, when it gives them, and warn about blocks without a segment
+/// range or with one outside the segments, and about segments and blocks
+/// that are not on the line's routes.
+fn set_paths(
     line: &mut Line,
     graph: &RailwayGraph,
-    sidecar_id: &str,
-    blocks: &[SidecarPathBlock],
+    sidecar_line: &SidecarLine,
     report: &mut SidecarReport,
 ) {
-    line.path_blocks = blocks.iter().map(SidecarPathBlock::to_model).collect();
-    report.path_blocks += line.path_blocks.len();
-    let unresolved: Vec<String> = resolve_path_blocks(line, graph)
+    if let Some(blocks) = &sidecar_line.path_blocks {
+        line.path_blocks = blocks.iter().map(SidecarPathBlock::to_model).collect();
+        report.path_blocks += line.path_blocks.len();
+    }
+    if let Some(segments) = &sidecar_line.path_segments {
+        line.path_segments = segments.iter().map(SidecarPathSegment::to_model).collect();
+        report.path_segments += line.path_segments.len();
+    }
+    if sidecar_line.path_blocks.is_none() && sidecar_line.path_segments.is_none() {
+        return;
+    }
+    let id = &sidecar_line.id;
+    let named = |blocks: Vec<&PathBlock>| -> Vec<String> {
+        blocks.iter().map(|block| format!("{id} {}", block.signal)).collect()
+    };
+    let count = line.path_segments.len();
+    let without = named(line.path_blocks.iter().filter(|b| b.segments.is_none()).collect());
+    let outside = named(
+        line.path_blocks
+            .iter()
+            .filter(|b| b.segments.is_some() && b.segment_range(count).is_none())
+            .collect(),
+    );
+    let placed = place_paths(line, graph, &mut |_| 0);
+    let unplaced: Vec<String> = placed
+        .unplaced_segments
         .iter()
-        .zip(&line.path_blocks)
-        .filter(|(resolved, _)| resolved.is_none())
-        .map(|(_, block)| format!("{sidecar_id} {}", block.signal))
+        .map(|&i| format!("{id} {}", line.path_segments[i].id))
         .collect();
-    let unresolved: Vec<&str> = unresolved.iter().map(String::as_str).collect();
-    report.warn_ids("sidecar path blocks are not on their line's routes", &unresolved);
+    let dropped = named(placed.dropped_blocks.iter().map(|&i| &line.path_blocks[i]).collect());
+    for (what, ids) in [
+        ("sidecar path blocks without segments", without),
+        ("sidecar path blocks with segments outside their line's path segments", outside),
+        ("sidecar path segments not on their line's routes", unplaced),
+        ("sidecar path blocks whose signal is not on their line's routes", dropped),
+    ] {
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        report.warn_ids(what, &ids);
+    }
 }
 
 /// Give each section of `line` between two stops the track `choices` name
@@ -1849,6 +1927,7 @@ mod tests {
                 min_turnaround_s: None,
                 trains: None,
                 path_blocks: None,
+                path_segments: None,
                 tracks: vec![
                     // The second track toward Lillestrøm on the last 1.4 km.
                     choice("0x1", "0x2", 8.5, 1),
@@ -2583,84 +2662,134 @@ mod tests {
         assert_eq!(lonlat(dale), None, "a station the sidecar gives no lonlat keeps its own");
     }
 
-    /// The R40 line of `vossebanen` with path blocks: Voss -> Dale from
-    /// 5 km to 2 km past Dale, one between stops it does not run, and one
-    /// whose exit comes before its enter.
-    const PATH_BLOCK_SIDECAR: &str = r#"{
-        "schema": "nimby-railgraph-sidecar",
-        "version": 1,
-        "lines": [{"id": "0x10", "path_blocks": [
-            {"signal": "3101.2",
-             "enter": {"from": "0x4", "to": "0x3", "km": 5.0},
-             "exit": {"from": "0x3", "to": "0x2", "km": 2.0}},
-            {"signal": "3102.1",
-             "enter": {"from": "0x4", "to": "0x2", "km": 1.0},
-             "exit": {"from": "0x4", "to": "0x2", "km": 3.0}},
-            {"signal": "3103.1",
-             "enter": {"from": "0x3", "to": "0x2", "km": 2.0},
-             "exit": {"from": "0x4", "to": "0x3", "km": 5.0}}
-        ]}]
-    }"#;
-
-    #[test]
-    fn path_blocks_are_stored_on_their_line_and_placed_on_its_route() {
-        let (mut project, [arna, dale, voss]) = vossebanen();
-        let sidecar = parse_sidecar(PATH_BLOCK_SIDECAR).expect("parse");
-        let mut report = SidecarReport::default();
-        apply_lines(&mut project.lines, &project.graph, &sidecar, &mut report);
-
-        let line = &project.lines[0];
-        let signals: Vec<&str> = line.path_blocks.iter().map(|b| b.signal.as_str()).collect();
-        assert_eq!(signals, ["3101.2", "3102.1", "3103.1"]);
-        assert_eq!(report.path_blocks, 3);
-        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
-        assert!(
-            report.warnings[0].contains("0x10 3102.1, 0x10 3103.1"),
-            "{:?}",
-            report.warnings
-        );
-
-        let resolved = resolve_path_blocks(line, &project.graph);
-        let block = resolved[0].as_ref().expect("on the forward route");
-        let (dale_voss, arna_dale) = (edge(&project.graph, dale, voss), edge(&project.graph, arna, dale));
-        assert!(block.forward);
-        assert_eq!(block.enter.from_node, voss.index());
-        assert_eq!(block.enter.edge, dale_voss.index());
-        assert!((block.enter.fraction - 5.0 / 40.0).abs() < 1e-9);
-        assert_eq!(block.exit.from_node, dale.index());
-        assert_eq!(block.exit.edge, arna_dale.index());
-        assert!((block.exit.fraction - 2.0 / 30.0).abs() < 1e-9);
-        assert_eq!(block.edges, [dale_voss.index(), arna_dale.index()]);
-        assert_eq!(resolved[1..], [None, None]);
+    /// The R40 line of `vossebanen` with track segments Voss - Dale (101),
+    /// Dale - Arna (102, near alternative platforms when `alt`) and one on
+    /// a stop pair the project lacks (103), and path blocks: 3101.2 from
+    /// Voss to that stop pair, 3102.1 at a signal off the line, 3103.1 with
+    /// a range past the segments, 3104.1 without segments, and 3106.1 with
+    /// only the segment the project lacks.
+    fn path_sidecar(alt: bool) -> Sidecar {
+        let at = |from: &str, to: &str, km: f64| format!(r#"{{"from": "{from}", "to": "{to}", "km": {km:.1}}}"#);
+        let block = |signal: &str, enter: String, segments: &str| {
+            format!(r#"{{"signal": "{signal}", "enter": {enter}, "exit": {}{segments}}}"#, at("0x2", "0x9", 1.0))
+        };
+        let segment = |id: &str, enter: String, exit: String, alt: bool| {
+            format!(r#"{{"id": {id}, "enter": {enter}, "exit": {exit}, "alt": {alt}}}"#)
+        };
+        let segments = [
+            segment("101", at("0x4", "0x3", 0.0), at("0x4", "0x3", 40.0), false),
+            segment(r#""102""#, at("0x4", "0x3", 40.0), at("0x3", "0x2", 30.0), alt),
+            segment("103", at("0x2", "0x9", 0.0), at("0x2", "0x9", 1.0), false),
+        ]
+        .join(", ");
+        let blocks = [
+            block("3101.2", at("0x4", "0x3", 1.0), r#", "segments": [0, 2]"#),
+            block("3102.1", at("0x4", "0x2", 1.0), r#", "segments": [0, 0]"#),
+            block("3103.1", at("0x4", "0x3", 1.0), r#", "segments": [1, 5]"#),
+            block("3104.1", at("0x4", "0x3", 1.0), ""),
+            block("3106.1", at("0x4", "0x3", 2.0), r#", "segments": [2, 2]"#),
+        ]
+        .join(", ");
+        parse_sidecar(&format!(
+            r#"{{"schema": "nimby-railgraph-sidecar", "version": 1,
+                "lines": [{{"id": "0x10", "path_segments": [{segments}], "path_blocks": [{blocks}]}}]}}"#
+        ))
+        .expect("parse")
     }
 
     #[test]
-    fn a_sidecar_line_without_path_blocks_keeps_them_and_an_empty_list_clears_them() {
+    fn path_blocks_and_segments_are_stored_on_their_line_with_what_is_off_its_routes() {
         let (mut project, _) = vossebanen();
-        let sidecar = parse_sidecar(PATH_BLOCK_SIDECAR).expect("parse");
-        apply_lines(&mut project.lines, &project.graph, &sidecar, &mut SidecarReport::default());
-        let line_only = |path_blocks: &str| {
+        let mut report = SidecarReport::default();
+        apply_lines(&mut project.lines, &project.graph, &path_sidecar(true), &mut report);
+
+        let line = &project.lines[0];
+        let ids: Vec<(&str, bool)> = line.path_segments.iter().map(|s| (s.id.as_str(), s.alt)).collect();
+        assert_eq!(ids, [("101", false), ("102", true), ("103", false)]);
+        let ranges: Vec<Option<(usize, usize)>> = line.path_blocks.iter().map(|b| b.segments).collect();
+        assert_eq!(ranges, [Some((0, 2)), Some((0, 0)), Some((1, 5)), None, Some((2, 2))]);
+        assert_eq!((report.path_blocks, report.path_segments), (5, 3));
+        assert_eq!(
+            report.warnings,
+            [
+                "1 sidecar path blocks without segments: 0x10 3104.1",
+                "1 sidecar path blocks with segments outside their line's path segments: 0x10 3103.1",
+                "1 sidecar path segments not on their line's routes: 0x10 103",
+                "2 sidecar path blocks whose signal is not on their line's routes: 0x10 3102.1, 0x10 3106.1",
+            ]
+        );
+    }
+
+    /// The waits at path signals of two R40 trains ten minutes apart, with
+    /// `path_sidecar(alt)` applied.
+    fn r40_waits(alt: bool) -> Vec<i64> {
+        use crate::conflict::{detect_line_conflicts, ConflictType, SerializableConflictContext};
+        let (mut project, _) = vossebanen();
+        apply_lines(&mut project.lines, &project.graph, &path_sidecar(alt), &mut SidecarReport::default());
+        let line = &mut project.lines[0];
+        line.frequency = Duration::minutes(10);
+        line.last_departure = line.first_departure + Duration::minutes(10);
+        let journeys: Vec<_> = crate::train_journey::TrainJourney::generate_journeys(
+            &project.lines,
+            &project.graph,
+            Some(chrono::Weekday::Mon),
+        )
+        .into_values()
+        .collect();
+        let indices = project.graph.graph.node_indices().enumerate().map(|(i, n)| (n, i)).collect();
+        let ctx =
+            SerializableConflictContext::for_project(&project.graph, indices, &project.settings, &project.lines);
+        detect_line_conflicts(&journeys, &ctx)
+            .0
+            .iter()
+            .filter(|c| c.conflict_type == ConflictType::PathBlocked)
+            .map(|c| c.overlap_s)
+            .collect()
+    }
+
+    #[test]
+    fn a_block_ending_on_a_stop_pair_the_project_lacks_waits_for_its_placed_segments() {
+        // The second train reaches 3101.2 at 05:10:30; the first reserved
+        // Voss - Dale - Arna at 05:00:30 and reaches Arna at 05:41.
+        assert_eq!(r40_waits(false), [1830]);
+    }
+
+    #[test]
+    fn segments_near_stops_with_alternative_platforms_are_not_waited_for() {
+        // Without Dale - Arna, the second train waits until the first
+        // reaches Dale at 05:20.
+        assert_eq!(r40_waits(true), [570]);
+    }
+
+    #[test]
+    fn a_sidecar_line_without_paths_keeps_them_and_empty_lists_clear_them() {
+        let (mut project, _) = vossebanen();
+        apply_lines(&mut project.lines, &project.graph, &path_sidecar(false), &mut SidecarReport::default());
+        let line_only = |paths: &str| {
             parse_sidecar(&format!(
                 r#"{{"schema": "nimby-railgraph-sidecar", "version": 1,
-                    "lines": [{{"id": "0x10", "train_length_m": 210.0{path_blocks}}}]}}"#
+                    "lines": [{{"id": "0x10", "train_length_m": 210.0{paths}}}]}}"#
             ))
             .expect("parse")
         };
         apply_lines(&mut project.lines, &project.graph, &line_only(""), &mut SidecarReport::default());
-        assert_eq!(project.lines[0].path_blocks.len(), 3);
-        let cleared = line_only(r#", "path_blocks": []"#);
+        assert_eq!(project.lines[0].path_blocks.len(), 5);
+        assert_eq!(project.lines[0].path_segments.len(), 3);
+        let cleared = line_only(r#", "path_blocks": [], "path_segments": []"#);
         apply_lines(&mut project.lines, &project.graph, &cleared, &mut SidecarReport::default());
         assert!(project.lines[0].path_blocks.is_empty());
+        assert!(project.lines[0].path_segments.is_empty());
     }
 
     #[test]
-    fn a_project_with_path_blocks_saves_and_loads_unchanged() {
+    fn a_project_with_path_blocks_and_segments_saves_and_loads_unchanged() {
         let (mut project, _) = vossebanen();
-        let sidecar = parse_sidecar(PATH_BLOCK_SIDECAR).expect("parse");
-        apply_lines(&mut project.lines, &project.graph, &sidecar, &mut SidecarReport::default());
+        apply_lines(&mut project.lines, &project.graph, &path_sidecar(true), &mut SidecarReport::default());
         let bytes = project.serialize_to_bytes().expect("save");
         let loaded = Project::from_bytes(&bytes).expect("load");
         assert_eq!(loaded.lines[0].path_blocks, project.lines[0].path_blocks);
-        assert_eq!(loaded.lines[0].path_blocks.len(), 3);
+        assert_eq!(loaded.lines[0].path_segments, project.lines[0].path_segments);
+        assert_eq!(loaded.lines[0].path_blocks.len(), 5);
+        assert_eq!(loaded.lines[0].path_segments.len(), 3);
     }
 }

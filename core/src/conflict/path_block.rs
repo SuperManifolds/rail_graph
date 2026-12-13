@@ -1,18 +1,21 @@
-//! NIMBY Rails path blocks. A train passing a path signal needs the track up
-//! to the next path signal facing it, or the next block balise, with the
-//! station platforms between. A piece of that track is taken from the moment
-//! another train passed the signal whose path covers it until that train's
-//! tail has left it, so the train waits at the signal until every piece is
-//! free. A train running ahead on the path holds it until it has left it.
+//! NIMBY Rails path blocks. A train passing a path signal needs every track
+//! segment of the signal's block, up to the next path signal facing it or
+//! the next block balise. Another train holds a segment from the moment it
+//! passed its own signal whose block covers the segment (the last of its
+//! signals before the segment's middle), or else from when it enters the
+//! segment, until its tail has left it, so the train waits at
+//! the signal until every segment is free. A train running ahead on the path
+//! holds it until it has left it. Two trains hold each other up only on
+//! segments with the same NIMBY id.
 
 use std::collections::{HashMap, HashSet};
 
 use chrono::{Duration, NaiveDateTime};
-use petgraph::stable_graph::NodeIndex;
 
-use super::platform::{platform_stops, PlatformOccupancy};
 use super::segment::scale;
-use super::types::{Conflict, ConflictType, PathAnchor, ResolvedPathBlock};
+use super::types::{
+    Conflict, ConflictType, PathAnchor, ResolvedPathBlock, ResolvedPathSegment, ResolvedPaths,
+};
 use super::{ConflictContext, ConflictResults};
 use crate::constants::BASE_MIDNIGHT;
 use crate::import::nimby::METERS_PER_KM;
@@ -24,42 +27,150 @@ use crate::train_journey::TrainJourney;
 /// counted, and waits this long or longer are not reported.
 const HORIZON_S: i64 = 3600;
 
-/// Each of `line`'s path blocks placed on its routes, or `None` for a block
-/// whose enter or exit is on neither route, or whose exit comes before its
-/// enter.
-pub(crate) fn resolve_path_blocks(
+/// A line's path blocks and segments placed on its routes, and what could
+/// not be placed.
+pub(crate) struct PlacedPaths {
+    pub(crate) paths: ResolvedPaths,
+    /// Positions in the line's `path_segments` of the segments on neither
+    /// route.
+    pub(crate) unplaced_segments: Vec<usize>,
+    /// Positions in the line's `path_blocks` of the blocks with a segment
+    /// range that are left out: their signal is on neither route, or none
+    /// of their segments is on its route.
+    pub(crate) dropped_blocks: Vec<usize>,
+}
+
+/// One route of a line, with its legs between stops.
+struct Route<'a> {
+    forward: bool,
+    segments: &'a [RouteSegment],
+    legs: Vec<RouteLeg>,
+}
+
+/// Where a path segment lies on a route: the route segments and anchors of
+/// its enter and exit.
+#[derive(Debug, Clone, Copy)]
+struct Placement {
+    forward: bool,
+    exit_at: usize,
+    enter: PathAnchor,
+    exit: PathAnchor,
+}
+
+/// `line`'s path segments and path blocks placed on its routes, with the
+/// segment ids numbered by `number`. A block is kept when its signal is on
+/// a route, with those of its segments that are on the same route; segments
+/// near stops with alternative platforms are left out of what it waits for.
+pub(crate) fn place_paths(
     line: &Line,
     graph: &RailwayGraph,
-) -> Vec<Option<ResolvedPathBlock>> {
-    let routes: Vec<(bool, &[RouteSegment], Vec<RouteLeg>)> = [
-        (true, line.forward_route.as_slice()),
-        (false, line.return_route.as_slice()),
-    ]
-    .into_iter()
-    .map(|(forward, route)| (forward, route, route_legs(route, graph)))
-    .collect();
-    line.path_blocks
-        .iter()
-        .map(|block| {
-            routes.iter().find_map(|(forward, route, legs)| {
-                let (enter_at, enter) = anchor(&block.enter, legs, graph)?;
-                let (exit_at, exit) = anchor(&block.exit, legs, graph)?;
-                if (exit_at, exit.fraction) < (enter_at, enter.fraction) {
-                    return None;
-                }
-                Some(ResolvedPathBlock {
-                    signal: block.signal.clone(),
-                    forward: *forward,
-                    enter,
-                    exit,
-                    edges: route[enter_at..=exit_at]
-                        .iter()
-                        .map(|segment| segment.edge_index)
-                        .collect(),
-                })
-            })
+    number: &mut impl FnMut(&str) -> usize,
+) -> PlacedPaths {
+    let routes: Vec<Route> = [(true, &line.forward_route), (false, &line.return_route)]
+        .into_iter()
+        .map(|(forward, segments)| Route {
+            forward,
+            segments,
+            legs: route_legs(segments, graph),
         })
-        .collect()
+        .collect();
+    let placements: Vec<Option<Placement>> = line
+        .path_segments
+        .iter()
+        .map(|segment| place_segment(&segment.enter, &segment.exit, &routes, graph))
+        .collect();
+    let unplaced_segments = placements
+        .iter()
+        .enumerate()
+        .filter(|(_, placement)| placement.is_none())
+        .map(|(position, _)| position)
+        .collect();
+    let mut segments = Vec::new();
+    let mut resolved_at = vec![None; placements.len()];
+    for ((segment, placement), at) in line
+        .path_segments
+        .iter()
+        .zip(&placements)
+        .zip(&mut resolved_at)
+    {
+        let Some(placement) = placement.filter(|_| !segment.alt) else {
+            continue;
+        };
+        *at = Some(segments.len());
+        segments.push(ResolvedPathSegment {
+            id: number(&segment.id),
+            forward: placement.forward,
+            enter: placement.enter,
+            exit: placement.exit,
+        });
+    }
+    let mut blocks = Vec::new();
+    let mut dropped_blocks = Vec::new();
+    for (position, block) in line.path_blocks.iter().enumerate() {
+        let Some(range) = block.segment_range(placements.len()) else {
+            continue;
+        };
+        let Some((route, enter_at, enter)) = routes.iter().find_map(|route| {
+            anchor(&block.enter, &route.legs, graph).map(|(at, a)| (route, at, a))
+        }) else {
+            dropped_blocks.push(position);
+            continue;
+        };
+        let on_route: Vec<(usize, Placement)> = range
+            .filter_map(|i| placements[i].map(|placement| (i, placement)))
+            .filter(|(_, placement)| placement.forward == route.forward)
+            .collect();
+        let Some(last_at) = on_route
+            .iter()
+            .map(|(_, placement)| placement.exit_at)
+            .max()
+        else {
+            dropped_blocks.push(position);
+            continue;
+        };
+        let waits_for: Vec<usize> = on_route
+            .iter()
+            .filter_map(|&(i, _)| resolved_at[i])
+            .collect();
+        if waits_for.is_empty() {
+            continue;
+        }
+        blocks.push(ResolvedPathBlock {
+            signal: block.signal.clone(),
+            forward: route.forward,
+            enter,
+            edges: route.segments[enter_at..=last_at.max(enter_at)]
+                .iter()
+                .map(|segment| segment.edge_index)
+                .collect(),
+            segments: waits_for,
+        });
+    }
+    PlacedPaths {
+        paths: ResolvedPaths { segments, blocks },
+        unplaced_segments,
+        dropped_blocks,
+    }
+}
+
+/// Where the stretch from `enter` to `exit` lies on the first route that
+/// holds both with `exit` not before `enter`.
+fn place_segment(
+    enter: &StopPosition,
+    exit: &StopPosition,
+    routes: &[Route],
+    graph: &RailwayGraph,
+) -> Option<Placement> {
+    routes.iter().find_map(|route| {
+        let (enter_at, enter) = anchor(enter, &route.legs, graph)?;
+        let (exit_at, exit) = anchor(exit, &route.legs, graph)?;
+        ((exit_at, exit.fraction) >= (enter_at, enter.fraction)).then_some(Placement {
+            forward: route.forward,
+            exit_at,
+            enter,
+            exit,
+        })
+    })
 }
 
 /// Where `position` lies on a route with `legs`: the route segment holding
@@ -102,12 +213,13 @@ fn anchor(
 
 /// The (line, edge) pairs inside the context's path blocks.
 pub(super) fn path_edges(
-    path_blocks: &HashMap<uuid::Uuid, Vec<ResolvedPathBlock>>,
+    path_blocks: &HashMap<uuid::Uuid, ResolvedPaths>,
 ) -> HashSet<(uuid::Uuid, usize)> {
     path_blocks
         .iter()
-        .flat_map(|(&line, blocks)| {
-            blocks
+        .flat_map(|(&line, paths)| {
+            paths
+                .blocks
                 .iter()
                 .flat_map(move |block| block.edges.iter().map(move |&edge| (line, edge)))
         })
@@ -141,106 +253,24 @@ pub(super) fn drop_covered(
     results.conflicts.append(&mut rest);
 }
 
-/// Part of one track of an edge a path block needs, from `start` to `end`
-/// as fractions of the edge from `from_node`.
-#[derive(Debug, Clone, Copy)]
-struct Stretch {
-    from_node: NodeIndex,
-    start: f64,
-    end: f64,
-}
-
-/// The stretches of track and the platforms path blocks need, numbered.
-#[derive(Default)]
-struct Resources {
-    /// Stretches and their numbers by (edge, track).
-    stretches: HashMap<(usize, usize), Vec<(Stretch, usize)>>,
-    /// Numbers by (station display index, platform).
-    platforms: HashMap<(usize, usize), usize>,
-    /// The station display index and platform of each number, `None` for
-    /// a stretch.
-    platform_of: Vec<Option<(usize, usize)>>,
-}
-
-impl Resources {
-    fn stretch(&mut self, edge: usize, track: usize, stretch: Stretch) -> usize {
-        let next = self.platform_of.len();
-        let list = self.stretches.entry((edge, track)).or_default();
-        let known = list.iter().find(|(known, _)| {
-            known.from_node == stretch.from_node
-                && known.start == stretch.start
-                && known.end == stretch.end
-        });
-        if let Some(&(_, number)) = known {
-            return number;
-        }
-        list.push((stretch, next));
-        self.platform_of.push(None);
-        next
-    }
-
-    fn platform(&mut self, station: usize, platform: usize) -> usize {
-        let next = self.platform_of.len();
-        let number = *self.platforms.entry((station, platform)).or_insert(next);
-        if number == next {
-            self.platform_of.push(Some((station, platform)));
-        }
-        number
-    }
-}
-
-/// What a train needs from a path block.
-enum Need {
-    /// A stretch of track, by number.
-    Track(usize),
-    /// A platform at a station, by the numbers of the platforms the train
-    /// may use there.
-    Stop(Vec<usize>),
-}
-
 /// A path block one journey runs through.
 struct JourneyBlock {
-    /// The journey's segments holding the enter and exit anchors.
+    /// The journey's segment holding the signal, and the signal's fraction
+    /// of it in the direction of travel.
     first: usize,
-    last: usize,
-    /// The anchors' fractions of those segments, in the direction of travel.
     enter: f64,
-    exit: f64,
     /// When the train passes the signal.
     when: NaiveDateTime,
-    needs: Vec<Need>,
+    /// The ids of the block's segments the journey reaches.
+    needs: Vec<usize>,
 }
 
-impl JourneyBlock {
-    /// The fractions of segment `k` the block covers, when it covers any.
-    fn covers(&self, k: usize) -> Option<(f64, f64)> {
-        if k < self.first || k > self.last {
-            return None;
-        }
-        let start = if k == self.first { self.enter } else { 0.0 };
-        let end = if k == self.last { self.exit } else { 1.0 };
-        (start < end).then_some((start, end))
-    }
-
-    /// Whether the journey's stop `stop` lies strictly inside the block.
-    fn passes_stop(&self, stop: usize) -> bool {
-        self.first < stop && stop <= self.last
-    }
-}
-
-/// A train's hold on a stretch of track or a platform.
+/// A train's hold on a track segment.
 #[derive(Debug, Clone, Copy)]
 struct Hold {
     start: NaiveDateTime,
     release: NaiveDateTime,
     journey: usize,
-}
-
-/// A hold that can make a train wait at its signal, and what it holds.
-#[derive(Debug, Clone, Copy)]
-struct Candidate {
-    hold: Hold,
-    resource: usize,
 }
 
 /// The segments a journey runs: one fewer than its stops.
@@ -252,7 +282,7 @@ fn legs(journey: &TrainJourney) -> usize {
 }
 
 /// When the journey's head is `fraction` of the way along segment `k`, in
-/// its direction of travel.
+/// its direction of travel, moving on from a stop at its start.
 fn time_at(journey: &TrainJourney, k: usize, fraction: f64) -> NaiveDateTime {
     let depart = journey.station_times[k].2;
     let run = (journey.station_times[k + 1].1 - depart)
@@ -261,26 +291,54 @@ fn time_at(journey: &TrainJourney, k: usize, fraction: f64) -> NaiveDateTime {
     depart + scale(run, fraction)
 }
 
-/// How long after its head the train's tail passes a point of segment `k`:
-/// its length over its average speed there, or nothing when the length or
-/// the edge's length is unknown.
-fn tail_time(
+/// When the journey's head reaches `fraction` of segment `k`: at a stop at
+/// its start, when the train arrives there.
+fn reach_at(journey: &TrainJourney, k: usize, fraction: f64) -> NaiveDateTime {
+    if fraction <= 0.0 {
+        journey.station_times[k].1
+    } else {
+        time_at(journey, k, fraction)
+    }
+}
+
+/// Distance in km from the journey's start to the start of each of its
+/// segments, then to its end. Edges without a known length count as 0.
+fn distances(journey: &TrainJourney, ctx: &ConflictContext) -> Vec<f64> {
+    let lengths = &ctx.serializable_ctx.edge_lengths_km;
+    std::iter::once(0.0)
+        .chain(
+            journey.segments[..legs(journey)]
+                .iter()
+                .scan(0.0, |km, segment| {
+                    *km += lengths.get(&segment.edge_index).copied().unwrap_or(0.0);
+                    Some(*km)
+                }),
+        )
+        .collect()
+}
+
+/// When the journey's tail leaves the point `fraction` along segment `k`:
+/// when its head is `length_km` further on, after any stop in between, or
+/// at the departure from its last stop when that is still short of it.
+/// Without a known length, when the head passes.
+fn tail_clear(
     journey: &TrainJourney,
+    km: &[f64],
     k: usize,
-    length_m: Option<f64>,
-    ctx: &ConflictContext,
-) -> Duration {
-    let edge_km = ctx
-        .serializable_ctx
-        .edge_lengths_km
-        .get(&journey.segments[k].edge_index);
-    let (Some(length_m), Some(&edge_km)) = (length_m, edge_km) else {
-        return Duration::zero();
+    fraction: f64,
+    length_km: Option<f64>,
+) -> NaiveDateTime {
+    let Some(length_km) = length_km else {
+        return time_at(journey, k, fraction);
     };
-    let run = (journey.station_times[k + 1].1 - journey.station_times[k].2)
-        .to_std()
-        .unwrap_or_default();
-    scale(run, length_m / (edge_km * METERS_PER_KM))
+    let tail = km[k] + fraction * (km[k + 1] - km[k]) + length_km;
+    match (k..legs(journey)).find(|&j| km[j + 1] > tail) {
+        Some(j) => time_at(journey, j, (tail - km[j]) / (km[j + 1] - km[j])),
+        None => journey
+            .station_times
+            .last()
+            .map_or_else(|| time_at(journey, k, fraction), |stop| stop.2),
+    }
 }
 
 /// The first segment from `from` that runs the anchor's edge from its node.
@@ -291,94 +349,46 @@ fn find_anchor(journey: &TrainJourney, anchor: &PathAnchor, from: usize) -> Opti
     })
 }
 
-/// The journey's segments holding `block`'s enter and exit, when it runs
-/// through the whole block.
-fn find_block(journey: &TrainJourney, block: &ResolvedPathBlock) -> Option<(usize, usize)> {
-    let first = find_anchor(journey, &block.enter, 0)?;
-    let same = find_anchor(journey, &block.exit, first)?;
-    let last = if same > first || block.exit.fraction >= block.enter.fraction {
-        same
-    } else {
-        find_anchor(journey, &block.exit, first + 1)?
-    };
-    Some((first, last))
+/// Where a journey runs a path segment.
+#[derive(Debug, Clone, Copy)]
+struct SegmentRun {
+    /// When the head enters it.
+    enter: NaiveDateTime,
+    /// When the tail has left it.
+    release: NaiveDateTime,
+    /// Distance in km from the journey's start to its middle.
+    middle_km: f64,
 }
 
-/// The path blocks of `journey`'s line it runs through, with what each needs
-/// numbered in `resources`.
-fn journey_blocks(
-    journey: &TrainJourney,
-    blocks: Option<&Vec<ResolvedPathBlock>>,
-    ctx: &ConflictContext,
-    resources: &mut Resources,
-) -> Vec<JourneyBlock> {
-    blocks
-        .into_iter()
-        .flatten()
-        .filter(|block| block.forward == journey.is_forward)
-        .filter_map(|block| {
-            let (first, last) = find_block(journey, block)?;
-            let mut placed = JourneyBlock {
-                first,
-                last,
-                enter: block.enter.fraction,
-                exit: block.exit.fraction,
-                when: time_at(journey, first, block.enter.fraction),
-                needs: Vec::new(),
-            };
-            placed.needs = needs(journey, &placed, ctx, resources);
-            Some(placed)
-        })
-        .collect()
+/// Distance in km from the journey's start to `fraction` of segment `k`.
+fn position_km(km: &[f64], k: usize, fraction: f64) -> f64 {
+    km[k] + fraction * (km[k + 1] - km[k])
 }
 
-/// The stretches of track from the block's enter to its exit, and a
-/// platform at every station strictly between.
-fn needs(
+/// Where the journey runs a path segment, and the journey segment it
+/// enters it on, when it runs the whole path segment from `from` on.
+fn run_through(
     journey: &TrainJourney,
-    block: &JourneyBlock,
-    ctx: &ConflictContext,
-    resources: &mut Resources,
-) -> Vec<Need> {
-    let mut needs = Vec::new();
-    for k in block.first..=block.last {
-        if let Some((start, end)) = block.covers(k) {
-            let segment = &journey.segments[k];
-            let stretch = Stretch {
-                from_node: journey.station_times[k].0,
-                start,
-                end,
-            };
-            needs.push(Need::Track(resources.stretch(
-                segment.edge_index,
-                segment.track_index,
-                stretch,
-            )));
-        }
-        let stop = k + 1;
-        if !block.passes_stop(stop) {
-            continue;
-        }
-        let node = journey.station_times[stop].0;
-        let Some(station) = ctx
-            .index
-            .display(node)
-            .filter(|_| !ctx.index.is_junction(node))
-        else {
-            continue;
-        };
-        let arrival = &journey.segments[k];
-        let mut platforms: Vec<usize> = std::iter::once(arrival.destination_platform)
-            .chain(arrival.alternative_platforms.destination.iter().copied())
-            .collect();
-        platforms.dedup();
-        let numbers = platforms
-            .into_iter()
-            .map(|platform| resources.platform(station, platform))
-            .collect();
-        needs.push(Need::Stop(numbers));
-    }
-    needs
+    segment: &ResolvedPathSegment,
+    from: usize,
+    km: &[f64],
+    length_km: Option<f64>,
+) -> Option<(usize, SegmentRun)> {
+    let enter_at = find_anchor(journey, &segment.enter, from)?;
+    let exit_at = find_anchor(journey, &segment.exit, enter_at)
+        .filter(|&k| k > enter_at || segment.exit.fraction >= segment.enter.fraction)
+        .or_else(|| find_anchor(journey, &segment.exit, enter_at + 1))?;
+    let middle_km = (position_km(km, enter_at, segment.enter.fraction)
+        + position_km(km, exit_at, segment.exit.fraction))
+        / 2.0;
+    Some((
+        enter_at,
+        SegmentRun {
+            enter: reach_at(journey, enter_at, segment.enter.fraction),
+            release: tail_clear(journey, km, exit_at, segment.exit.fraction, length_km),
+            middle_km,
+        },
+    ))
 }
 
 /// Whether `other` is the train that turns into `journey`: of the same
@@ -392,59 +402,40 @@ fn turns_into(other: &TrainJourney, journey: &TrainJourney) -> bool {
     other.line_id == journey.line_id && end.0 == start.0 && end.1 <= start.2
 }
 
-/// Path blocks of the journeys of one detection run, and every hold on what
-/// they need.
+/// Path blocks of the journeys of one detection run, and every hold on
+/// their segments.
 pub(super) struct PathBlocks {
     /// By journey index.
     blocks: Vec<Vec<JourneyBlock>>,
-    /// The station display index and platform of each resource, `None`
-    /// for a stretch of track.
-    platform_of: Vec<Option<(usize, usize)>>,
-    /// Holds on each resource, by start.
+    /// Holds on each segment id, by start.
     holds: Vec<Vec<Hold>>,
-    /// The longest hold on each resource.
+    /// The longest hold on each segment id.
     longest: Vec<Duration>,
 }
 
 impl PathBlocks {
-    /// The path blocks `journeys` run through and the holds on what they
-    /// need, or `None` when no journey runs through one. `occupancies`
-    /// gives each journey's platform stops by journey index, with the
-    /// platforms they take.
-    pub(super) fn new<'a>(
-        journeys: &[TrainJourney],
-        occupancies: impl Fn(usize) -> &'a [PlatformOccupancy],
-        ctx: &ConflictContext,
-    ) -> Option<Self> {
+    /// The path blocks `journeys` run through and the holds on their
+    /// segments, or `None` when no journey runs through one.
+    pub(super) fn new(journeys: &[TrainJourney], ctx: &ConflictContext) -> Option<Self> {
         let path_blocks = &ctx.serializable_ctx.path_blocks;
-        let mut resources = Resources::default();
+        let ids = path_blocks
+            .values()
+            .flat_map(|paths| paths.segments.iter().map(|segment| segment.id + 1))
+            .max()
+            .unwrap_or(0);
+        let mut holds = vec![Vec::new(); ids];
         let blocks: Vec<Vec<JourneyBlock>> = journeys
             .iter()
-            .map(|journey| {
-                journey_blocks(
-                    journey,
-                    path_blocks.get(&journey.line_id),
-                    ctx,
-                    &mut resources,
-                )
+            .enumerate()
+            .map(|(index, journey)| {
+                let Some(paths) = path_blocks.get(&journey.line_id) else {
+                    return Vec::new();
+                };
+                place_journey(index, journey, paths, ctx, &mut holds)
             })
             .collect();
         if blocks.iter().all(Vec::is_empty) {
             return None;
-        }
-        let mut holds = vec![Vec::new(); resources.platform_of.len()];
-        for (index, journey) in journeys.iter().enumerate() {
-            let own = &blocks[index];
-            track_holds(index, journey, own, &resources, ctx, &mut holds);
-            platform_holds(
-                index,
-                journey,
-                own,
-                occupancies(index),
-                &resources,
-                ctx,
-                &mut holds,
-            );
         }
         for list in &mut holds {
             list.sort_by_key(|hold| hold.start);
@@ -460,7 +451,6 @@ impl PathBlocks {
             .collect();
         Some(Self {
             blocks,
-            platform_of: resources.platform_of,
             holds,
             longest,
         })
@@ -487,65 +477,14 @@ impl PathBlocks {
         }
     }
 
-    /// The holds on `resource` that start before `until` and could last
+    /// The holds on segment `id` that start before `until` and could last
     /// past `from`.
-    fn near(&self, resource: usize, from: NaiveDateTime, until: NaiveDateTime) -> &[Hold] {
-        let list = &self.holds[resource];
-        let earliest = from - self.longest[resource];
+    fn near(&self, id: usize, from: NaiveDateTime, until: NaiveDateTime) -> &[Hold] {
+        let list = &self.holds[id];
+        let earliest = from - self.longest[id];
         let low = list.partition_point(|hold| hold.start < earliest);
         let high = list.partition_point(|hold| hold.start < until);
         &list[low..high.max(low)]
-    }
-
-    /// The holds by other trains on what `need` asks for that are released
-    /// after `when` and start within the horizon. A stop with alternative
-    /// platforms is held only while every one is held at `when`; the
-    /// group's hold then runs from the latest start to the earliest
-    /// release, by the train that releases first.
-    fn candidates(
-        &self,
-        need: &Need,
-        when: NaiveDateTime,
-        other: &impl Fn(usize) -> bool,
-    ) -> Vec<Candidate> {
-        let horizon = when + Duration::seconds(HORIZON_S);
-        let held = |resource: usize| {
-            self.near(resource, when, horizon)
-                .iter()
-                .filter(move |hold| hold.release > when && other(hold.journey))
-                .map(move |&hold| Candidate { hold, resource })
-        };
-        match need {
-            Need::Stop(platforms) if platforms.len() > 1 => {
-                let taken: Option<Vec<Candidate>> = platforms
-                    .iter()
-                    .map(|&platform| {
-                        held(platform)
-                            .filter(|candidate| candidate.hold.start <= when)
-                            .max_by_key(|candidate| candidate.hold.release)
-                    })
-                    .collect();
-                taken
-                    .and_then(|taken| {
-                        let start = taken.iter().map(|c| c.hold.start).max()?;
-                        let first_free = taken.into_iter().min_by_key(|c| c.hold.release)?;
-                        Some(Candidate {
-                            hold: Hold {
-                                start,
-                                ..first_free.hold
-                            },
-                            ..first_free
-                        })
-                    })
-                    .into_iter()
-                    .collect()
-            }
-            Need::Stop(platforms) => platforms
-                .iter()
-                .flat_map(|&platform| held(platform))
-                .collect(),
-            Need::Track(stretch) => held(*stretch).collect(),
-        }
     }
 
     /// How long the journey at `index` waits at `block`'s signal, as a
@@ -562,11 +501,17 @@ impl PathBlocks {
         if when < BASE_MIDNIGHT {
             return None;
         }
-        let other = |j: usize| j != index && !turns_into(&journeys[j], journey);
-        let candidates: Vec<Candidate> = block
+        let horizon = when + Duration::seconds(HORIZON_S);
+        let candidates: Vec<Hold> = block
             .needs
             .iter()
-            .flat_map(|need| self.candidates(need, when, &other))
+            .flat_map(|&id| self.near(id, when, horizon))
+            .filter(|hold| {
+                hold.release > when
+                    && hold.journey != index
+                    && !turns_into(&journeys[hold.journey], journey)
+            })
+            .copied()
             .collect();
         let (until, blocker) = chain(&candidates, when)?;
         let wait = until - when;
@@ -582,17 +527,12 @@ impl PathBlocks {
         } else {
             1.0 - block.enter
         };
-        // A wait for a platform is at the platform's station.
-        let platform = self.platform_of[blocker.resource];
-        let (station1_idx, station2_idx) =
-            platform.map_or((from.min(to), from.max(to)), |(station, _)| (station, station));
         Some(Conflict {
             position,
-            station1_idx,
-            station2_idx,
+            station1_idx: from.min(to),
+            station2_idx: from.max(to),
             segment1_times: Some((when, until)),
-            segment2_times: Some((blocker.hold.start, blocker.hold.release)),
-            platform_idx: platform.map(|(_, platform)| platform),
+            segment2_times: Some((blocker.start, blocker.release)),
             edge_index: Some(journey.segments[block.first].edge_index),
             timing_uncertain: journey
                 .timing_inherited
@@ -604,127 +544,111 @@ impl PathBlocks {
                 ConflictType::PathBlocked,
                 when,
                 journey,
-                &journeys[blocker.hold.journey],
+                &journeys[blocker.journey],
             )
         })
     }
+}
+
+/// The path blocks the journey at `index` runs through, with its holds on
+/// the segments it runs added to `holds`: from passing the last of its
+/// signals before the segment's middle, when that signal's block covers the
+/// segment, else from entering it, until its tail has left it.
+fn place_journey(
+    index: usize,
+    journey: &TrainJourney,
+    paths: &ResolvedPaths,
+    ctx: &ConflictContext,
+    holds: &mut [Vec<Hold>],
+) -> Vec<JourneyBlock> {
+    let km = distances(journey, ctx);
+    let length_km = ctx
+        .serializable_ctx
+        .train_lengths_m
+        .get(&journey.line_id)
+        .map(|length_m| length_m / METERS_PER_KM);
+    let mut from = 0;
+    let runs: Vec<Option<SegmentRun>> = paths
+        .segments
+        .iter()
+        .map(|segment| {
+            if segment.forward != journey.is_forward {
+                return None;
+            }
+            let (enter_at, run) = run_through(journey, segment, from, &km, length_km)?;
+            from = enter_at;
+            Some(run)
+        })
+        .collect();
+    // Each signal the journey passes: where, when, and its block.
+    let signals: Vec<(f64, NaiveDateTime, usize, &ResolvedPathBlock)> = paths
+        .blocks
+        .iter()
+        .filter(|block| block.forward == journey.is_forward)
+        .filter_map(|block| {
+            let first = find_anchor(journey, &block.enter, 0)?;
+            let when = time_at(journey, first, block.enter.fraction);
+            Some((position_km(&km, first, block.enter.fraction), when, first, block))
+        })
+        .collect();
+    for (s, (segment, run)) in paths.segments.iter().zip(&runs).enumerate() {
+        let Some(run) = run else {
+            continue;
+        };
+        let reserved = signals
+            .iter()
+            .filter(|signal| signal.0 <= run.middle_km)
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .filter(|signal| signal.3.segments.contains(&s))
+            .map(|signal| signal.1);
+        holds[segment.id].push(Hold {
+            start: reserved.map_or(run.enter, |when| when.min(run.enter)),
+            release: run.release,
+            journey: index,
+        });
+    }
+    signals
+        .iter()
+        .filter_map(|&(_, when, first, block)| {
+            let needs: Vec<usize> = block
+                .segments
+                .iter()
+                .filter(|&&s| runs[s].is_some())
+                .map(|&s| paths.segments[s].id)
+                .collect();
+            (!needs.is_empty()).then_some(JourneyBlock {
+                first,
+                enter: block.enter.fraction,
+                when,
+                needs,
+            })
+        })
+        .collect()
 }
 
 /// When a train reaching its signal at `when` can go on, and the hold it
 /// waits for last: the holds taken before `when` block it, and so does every
 /// later hold of a train already blocking it, as a train running ahead on
 /// the path holds it until it has left it. `None` when nothing blocks it.
-fn chain(candidates: &[Candidate], when: NaiveDateTime) -> Option<(NaiveDateTime, Candidate)> {
+fn chain(candidates: &[Hold], when: NaiveDateTime) -> Option<(NaiveDateTime, Hold)> {
     let mut until = when;
     let mut by: HashSet<usize> = HashSet::new();
     let mut last = None;
     loop {
-        let hit: Vec<&Candidate> = candidates
+        let hit: Vec<&Hold> = candidates
             .iter()
-            .filter(|c| {
-                c.hold.start <= until
-                    && until < c.hold.release
-                    && (c.hold.start < when || by.contains(&c.hold.journey))
+            .filter(|hold| {
+                hold.start <= until
+                    && until < hold.release
+                    && (hold.start < when || by.contains(&hold.journey))
             })
             .collect();
-        let Some(&&latest) = hit.iter().max_by_key(|c| c.hold.release) else {
+        let Some(&&latest) = hit.iter().max_by_key(|hold| hold.release) else {
             break;
         };
-        until = latest.hold.release;
+        until = latest.release;
         last = Some(latest);
-        by.extend(hit.iter().map(|c| c.hold.journey));
+        by.extend(hit.iter().map(|hold| hold.journey));
     }
     last.map(|latest| (until, latest))
-}
-
-/// Every train's holds on the stretches of track path blocks need: from
-/// its head entering the stretch, or from passing its own signal when one
-/// of its own path blocks covers part of the stretch, until its tail leaves.
-fn track_holds(
-    index: usize,
-    journey: &TrainJourney,
-    own: &[JourneyBlock],
-    resources: &Resources,
-    ctx: &ConflictContext,
-    holds: &mut [Vec<Hold>],
-) {
-    let length_m = ctx
-        .serializable_ctx
-        .train_lengths_m
-        .get(&journey.line_id)
-        .copied();
-    for k in 0..legs(journey) {
-        let segment = &journey.segments[k];
-        let Some(stretches) = resources
-            .stretches
-            .get(&(segment.edge_index, segment.track_index))
-        else {
-            continue;
-        };
-        let tail = tail_time(journey, k, length_m, ctx);
-        let from = journey.station_times[k].0;
-        for &(stretch, number) in stretches {
-            let (head_in, head_out) = if from == stretch.from_node {
-                (stretch.start, stretch.end)
-            } else {
-                (1.0 - stretch.end, 1.0 - stretch.start)
-            };
-            let reserved = own
-                .iter()
-                .filter(|block| {
-                    block
-                        .covers(k)
-                        .is_some_and(|(start, end)| start.max(head_in) < end.min(head_out))
-                })
-                .map(|block| block.when)
-                .min();
-            let arrive = time_at(journey, k, head_in);
-            holds[number].push(Hold {
-                start: reserved.map_or(arrive, |when| when.min(arrive)),
-                release: time_at(journey, k, head_out) + tail,
-                journey: index,
-            });
-        }
-    }
-}
-
-/// Every train's holds on the platforms path blocks need: from its
-/// arrival, or from passing its own signal when one of its own path blocks
-/// runs through the station, until its tail has left the platform.
-fn platform_holds(
-    index: usize,
-    journey: &TrainJourney,
-    own: &[JourneyBlock],
-    occupancies: &[PlatformOccupancy],
-    resources: &Resources,
-    ctx: &ConflictContext,
-    holds: &mut [Vec<Hold>],
-) {
-    let length_m = ctx
-        .serializable_ctx
-        .train_lengths_m
-        .get(&journey.line_id)
-        .copied();
-    for ((stop, _), occupancy) in platform_stops(journey, ctx).zip(occupancies) {
-        let key = (occupancy.station_idx, occupancy.platform_idx);
-        let Some(&number) = resources.platforms.get(&key) else {
-            continue;
-        };
-        let reserved = own
-            .iter()
-            .filter(|block| block.passes_stop(stop))
-            .map(|block| block.when)
-            .min();
-        let (_, arrive, leave) = journey.station_times[stop];
-        let release = if stop < legs(journey) {
-            leave + tail_time(journey, stop, length_m, ctx)
-        } else {
-            leave
-        };
-        holds[number].push(Hold {
-            start: reserved.map_or(arrive, |when| when.min(arrive)),
-            release,
-            journey: index,
-        });
-    }
 }

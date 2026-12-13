@@ -1200,6 +1200,7 @@ fn import_single_line(
         external_template: stop_template(nimby_line),
         external_baseline: None,
         path_blocks: Vec::new(),
+        path_segments: Vec::new(),
     };
 
     // Import schedule data from NIMBY schedules

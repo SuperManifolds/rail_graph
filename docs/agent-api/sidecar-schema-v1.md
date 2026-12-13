@@ -159,11 +159,30 @@ sidecar was read alongside. The importer warns when they differ.
   "min_turnaround_s": 300,
   "trains": 12,
   "tracks": [{ "from": "0x3001", "to": "0x3002", "km": 12.7, "nth": 1 }],
+  "path_segments": [
+    {
+      "id": 2101,
+      "enter": { "from": "0x3001", "to": "0x3002", "km": 0.95 },
+      "exit": { "from": "0x3001", "to": "0x3002", "km": 13.8 }
+    },
+    {
+      "id": 2102,
+      "enter": { "from": "0x3001", "to": "0x3002", "km": 13.8 },
+      "exit": { "from": "0x3002", "to": "0x3003", "km": 0.015 },
+      "alt": true
+    },
+    {
+      "id": 2103,
+      "enter": { "from": "0x3002", "to": "0x3003", "km": 0.015 },
+      "exit": { "from": "0x3002", "to": "0x3003", "km": 0.4 }
+    }
+  ],
   "path_blocks": [
     {
       "signal": "8553.1",
       "enter": { "from": "0x3001", "to": "0x3002", "km": 1.007 },
-      "exit": { "from": "0x3002", "to": "0x3003", "km": 0.335 }
+      "exit": { "from": "0x3002", "to": "0x3003", "km": 0.335 },
+      "segments": [0, 2]
     }
   ]
 }
@@ -180,17 +199,29 @@ sidecar was read alongside. The importer warns when they differ.
   boundary; the entry applies from there to the next entry for the same pair, or to `to`. Several
   entries per pair are allowed. Sections before a pair's first entry, and pairs not listed, keep
   their track. An entry for a pair the line does not run gives a warning.
+- `path_segments` (optional): the track the line's trains run over, as the game reserves it, in
+  travel order, each direction with its own entries. `id` is the segment's NIMBY id (a number or a
+  string). Two trains can hold each other up only on segments with the same `id`, so the loop
+  tracks of a station are different segments. `enter` and `exit` are positions as in `tracks` (see
+  `path_blocks`). `alt: true` (default false) marks track within 700 m of a stop with alternative
+  platforms, where the game picks a free platform: no train waits for it. When the field is given it
+  replaces the line's segments (`Line.path_segments`), and an empty list clears them. A segment
+  whose `enter` or `exit` is on neither of the line's routes, or whose `exit` comes before its
+  `enter`, gives the warning "path segments not on their line's routes" and is left out.
 - `path_blocks` (optional): the path signals the line passes and what each reserves. `signal` is the
   signal's NIMBY id. `enter` is where the signal stands and `exit` where its path ends: the next
   path signal facing the train, or the next block balise facing either way. Each gives `from` and
   `to`, NIMBY station ids of consecutive stops in travel order, and `km` measured along the line's
-  path from `from`, as in `tracks`. A `km` past the pair's end is its end. `enter` and `exit` may lie
-  in different stop pairs, and the block then holds the platforms of the stations between. Each
-  direction has its own entries. When the field is given it replaces the line's path blocks
-  (`Line.path_blocks`), and an empty list clears them. An entry whose `enter` or `exit` is on
-  neither of the line's routes, or whose `exit` comes before its `enter`, gives a warning and is
-  left out of conflict detection, which reports a train waiting at such a signal as
-  `path_blocked`.
+  path from `from`, as in `tracks`. A `km` past the pair's end is its end. `segments: [first, last]`
+  are the positions in the line's `path_segments` of the segments the block reserves, both
+  included. Each direction has its own entries. When the field is given it replaces the line's
+  path blocks (`Line.path_blocks`), and an empty list clears them. A block without `segments`, or
+  with a range outside `path_segments`, gives a warning and is not checked. A block whose `enter`
+  is on neither of the line's routes, or none of whose segments are, gives the warning "path blocks
+  whose signal is not on their line's routes" and is left out. Otherwise the block keeps those of
+  its segments that are on the route its signal is on, so a block ending on a stop pair Rail Graph
+  did not import (such as a depot leg) still holds its other segments. Conflict detection reports a
+  train waiting at a signal as `path_blocked` (see `get_conflicts` in `actions.md`).
 
 ## How Rail Graph applies it (agreed 2026-12-11)
 
