@@ -2292,6 +2292,7 @@ fn build_route(
             Duration::seconds((departure.departure - arrival.arrival).max(0))
         };
         let (destination_platform, destination_alternatives) = platforms_at(graph, station, arrival);
+        let profile = leg_profile(&stops[prev_visit.last..=visit.first]);
         let leg = Leg {
             from: prev_node,
             origin_platform: prev_platform,
@@ -2306,12 +2307,47 @@ fn build_route(
                 origin: prev_alternatives,
                 destination: destination_alternatives,
             },
+            profile,
         };
         route.segments.extend(leg_segments(graph, &edges, &leg, config.handedness));
         route.ends.1 = station;
         from = (station, *visit, platforms_at(graph, station, departure));
     }
     Ok(route)
+}
+
+/// The time profile of the leg over `stops`, from the departure at the
+/// first to the arrival at the last: distance run against seconds since
+/// departing, at each waypoint in between (twice when the train stands
+/// there). Empty when the leg has no waypoint, or when its distances or
+/// times run backward or past the arrival.
+fn leg_profile(stops: &[NimbyStop]) -> Vec<(f64, f64)> {
+    let Some((first, rest)) = stops.split_first() else {
+        return Vec::new();
+    };
+    let Some((last, waypoints)) = rest.split_last().filter(|(_, waypoints)| !waypoints.is_empty()) else {
+        return Vec::new();
+    };
+    let since = |at: i64| Duration::seconds(at - first.departure).as_seconds_f64();
+    let mut distance = 0.0;
+    let mut profile = vec![(0.0, 0.0)];
+    for stop in waypoints {
+        distance += stop.leg_distance;
+        profile.push((distance, since(stop.arrival)));
+        if stop.departure > stop.arrival {
+            profile.push((distance, since(stop.departure)));
+        }
+    }
+    profile.push((distance + last.leg_distance, since(last.arrival)));
+    let ordered = profile
+        .windows(2)
+        .all(|pair| pair[1].0 >= pair[0].0 && pair[1].1 >= pair[0].1);
+    let ends_last = profile.last().is_some_and(|&(total, travel)| total > 0.0 && travel > 0.0);
+    if ordered && ends_last {
+        profile
+    } else {
+        Vec::new()
+    }
 }
 
 /// The run time of a leg from its times, or a minute when they don't make
@@ -2367,11 +2403,17 @@ pub(crate) struct Leg {
     pub stop: Option<usize>,
     /// The alternatives to `origin_platform` and `destination_platform`.
     pub alternatives: AlternativePlatforms,
+    /// Distance run against seconds since departing, from the start of the
+    /// leg to its end, with points in between where the timing changes:
+    /// the run time follows it. Empty spreads the run time by distance.
+    pub profile: Vec<(f64, f64)>,
 }
 
 /// The route segments of `leg` over `edges`, walked from `leg.from`: each
 /// on the track for its travel direction, the run time spread over the
-/// edges by distance, and the wait and stop on the last. The leg's
+/// edges by the leg's time profile, or by distance without one, waits at
+/// waypoints on the stations and passing loops nearest them, and the wait
+/// and stop on the last. The leg's
 /// platforms go on its ends. At a station inside the leg, such as a passing
 /// loop, the train takes the track `handedness` gives its direction, and
 /// may take any other track there when that one is taken.
@@ -2381,9 +2423,9 @@ pub(crate) fn leg_segments(
     leg: &Leg,
     handedness: TrackHandedness,
 ) -> Vec<RouteSegment> {
-    let durations = leg
+    let timing = leg
         .travel
-        .map(|travel| split_by_distance(graph, edges, travel));
+        .map(|travel| split_by_profile(graph, (leg.from, edges), travel, &leg.profile));
     let mut at_node = leg.from;
     let mut origin = (leg.origin_platform, leg.alternatives.origin.clone());
     edges
@@ -2405,8 +2447,12 @@ pub(crate) fn leg_segments(
                 track_index: graph.select_track_for_direction(edge, traveling_backward),
                 origin_platform,
                 destination_platform: destination.0,
-                duration: durations.as_ref().map(|d| d[i]),
-                wait_time: if is_last { leg.wait } else { Duration::zero() },
+                duration: timing.as_ref().map(|t| t.runs[i]),
+                wait_time: if is_last {
+                    leg.wait
+                } else {
+                    timing.as_ref().map_or(Duration::zero(), |t| t.waits[i])
+                },
                 external_stop_idx: leg.stop.filter(|_| is_last),
                 alternative_platforms: AlternativePlatforms {
                     origin: origin_alternatives,
@@ -2436,6 +2482,138 @@ fn through_platforms(
         .min(count - 1);
     let alternatives = (0..count).filter(|&other| other != platform).collect();
     (platform, alternatives)
+}
+
+/// A leg's run time over its edges: each edge's run, and the wait at the
+/// node it ends at.
+struct LegTiming {
+    runs: Vec<Duration>,
+    waits: Vec<Duration>,
+}
+
+/// `travel` spread over `edges`, walked from `from`, by `profile`, distance
+/// run against seconds since departing. The edges' ends are placed by
+/// their distances scaled to the profile's length. A wait at a waypoint
+/// within [`PASSING_LOOP_WAYPOINT_TOLERANCE`] of a station or passing loop
+/// the leg runs through becomes a wait there; each edge gets the profile's
+/// time between its ends, in whole seconds, with the last edge taking the
+/// rest. By distance when the profile has no point between its ends or an
+/// edge has no distance.
+fn split_by_profile(
+    graph: &RailwayGraph,
+    (from, edges): (NodeIndex, &[EdgeIndex]),
+    travel: Duration,
+    profile: &[(f64, f64)],
+) -> LegTiming {
+    let by_distance = || LegTiming {
+        runs: split_by_distance(graph, edges, travel),
+        waits: vec![Duration::zero(); edges.len()],
+    };
+    let distances: Option<Vec<f64>> = edges
+        .iter()
+        .map(|&edge| graph.graph.edge_weight(edge).and_then(|segment| segment.distance))
+        .collect();
+    let (Some(distances), Some(&(length, _))) = (distances, profile.last()) else {
+        return by_distance();
+    };
+    let total: f64 = distances.iter().sum();
+    if profile.len() < 3 || total <= 0.0 {
+        return by_distance();
+    }
+    let ends: Vec<f64> = distances
+        .iter()
+        .scan(0.0, |run, distance| {
+            *run += distance;
+            Some(*run / total * length)
+        })
+        .collect();
+    let mut at = from;
+    let stands: Vec<bool> = edges
+        .iter()
+        .map(|&edge| {
+            at = step_along_edge(graph, edge, at).1;
+            graph.graph[at].as_station().is_some()
+        })
+        .collect();
+    let profile = waits_at_stations(profile, &ends, &stands);
+    let mut left = 0.0;
+    let mut timing = LegTiming { runs: Vec::new(), waits: Vec::new() };
+    for (&end, &stand) in ends.iter().zip(&stands).take(edges.len().saturating_sub(1)) {
+        let arrive = profile_seconds(&profile, end, false);
+        let leave = if stand { profile_seconds(&profile, end, true) } else { arrive };
+        timing.runs.push(whole_seconds(arrive - left));
+        timing.waits.push(whole_seconds(leave - arrive));
+        left = leave;
+    }
+    let used = timing
+        .runs
+        .iter()
+        .chain(&timing.waits)
+        .fold(Duration::zero(), |sum, &d| sum + d);
+    timing.runs.push(travel - used);
+    timing.waits.push(Duration::zero());
+    timing
+}
+
+/// `profile` with each wait at a waypoint moved to the nearest of `ends`
+/// where the train can stand (`stands`) within
+/// [`PASSING_LOOP_WAYPOINT_TOLERANCE`], when that keeps the profile in
+/// order.
+fn waits_at_stations(profile: &[(f64, f64)], ends: &[f64], stands: &[bool]) -> Vec<(f64, f64)> {
+    let mut moved = profile.to_vec();
+    for i in 2..moved.len().saturating_sub(1) {
+        let (at, arrive) = moved[i - 1];
+        let (still, leave) = moved[i];
+        if still > at || leave <= arrive {
+            continue;
+        }
+        let nearest = ends
+            .iter()
+            .zip(stands)
+            .take(ends.len().saturating_sub(1))
+            .filter(|&(_, &stand)| stand)
+            .map(|(&end, _)| end)
+            .filter(|end| (end - at).abs() <= PASSING_LOOP_WAYPOINT_TOLERANCE)
+            .min_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()));
+        let Some(end) = nearest else {
+            continue;
+        };
+        let before = moved[i - 2].0;
+        let after = moved[i + 1].0;
+        if before <= end && end <= after {
+            moved[i - 1].0 = end;
+            moved[i].0 = end;
+        }
+    }
+    moved
+}
+
+/// The seconds `profile` gives at `distance`, interpolated between its
+/// points; where the train stands, on arriving, or on `leaving` when set.
+fn profile_seconds(profile: &[(f64, f64)], distance: f64, leaving: bool) -> f64 {
+    let after = if leaving {
+        profile.iter().position(|&(at, _)| at > distance)
+    } else {
+        profile.iter().position(|&(at, _)| at >= distance)
+    };
+    let Some(after) = after else {
+        return profile.last().map_or(0.0, |&(_, seconds)| seconds);
+    };
+    let Some(before) = after.checked_sub(1) else {
+        return profile[0].1;
+    };
+    let ((from, start), (to, end)) = (profile[before], profile[after]);
+    if to > from {
+        start + (end - start) * (distance - from) / (to - from)
+    } else {
+        start
+    }
+}
+
+/// `seconds` as a duration, cut to whole seconds; zero when negative.
+fn whole_seconds(seconds: f64) -> Duration {
+    let exact = std::time::Duration::from_secs_f64(seconds.max(0.0));
+    Duration::from_std(exact).map_or(Duration::zero(), |d| Duration::seconds(d.num_seconds()))
 }
 
 /// `travel` spread over `edges` by their distances (equally when none has
@@ -3528,6 +3706,90 @@ mod tests {
     }
 
     #[test]
+    fn a_leg_runs_its_edges_in_the_times_its_waypoints_give() {
+        use crate::models::{Track, TrackDirection};
+        // Hell - Skatval - Stjørdal, 4 km each in the project and 10 km in
+        // the game, with a waypoint at half the distance reached after two
+        // thirds of the five minutes.
+        let mut graph = RailwayGraph::default();
+        let mut station = |name: &str| graph.add_or_get_station(name.to_string());
+        let (hell, skatval, stjordal) = (station("Hell"), station("Skatval"), station("Stjørdal"));
+        let single = || vec![Track { direction: TrackDirection::Bidirectional }];
+        let north = graph.add_track(hell, skatval, single(), Some(4.0));
+        let south = graph.add_track(skatval, stjordal, single(), Some(4.0));
+        let stop = |station_id: &str, leg_distance: f64, arrival: i64, departure: i64| NimbyStop {
+            idx: 0,
+            leg_distance,
+            station_id: station_id.to_string(),
+            arrival,
+            departure,
+            areas: Vec::new(),
+        };
+        let stops = [
+            stop("0x1", 0.0, 0, 0),
+            stop("0x0", 5000.0, 200, 200),
+            stop("0x2", 5000.0, 300, 330),
+        ];
+        let durations = |profile: Vec<(f64, f64)>| {
+            let leg = Leg {
+                from: hell,
+                origin_platform: 0,
+                destination_platform: 0,
+                travel: Some(Duration::seconds(300)),
+                wait: Duration::zero(),
+                stop: Some(2),
+                alternatives: AlternativePlatforms::default(),
+                profile,
+            };
+            leg_segments(&graph, &[north, south], &leg, TrackHandedness::RightHand)
+                .iter()
+                .map(|segment| segment.duration.map(|d| d.num_seconds()))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(leg_profile(&stops), [(0.0, 0.0), (5000.0, 200.0), (10000.0, 300.0)]);
+        assert_eq!(durations(leg_profile(&stops)), [Some(200), Some(100)]);
+        assert_eq!(durations(leg_profile(&[stops[0].clone(), stops[2].clone()])), [Some(150), Some(150)]);
+    }
+
+    #[test]
+    fn a_wait_at_a_waypoint_by_a_passing_loop_is_a_wait_there() {
+        use crate::models::{Track, TrackDirection};
+        // Hell - Skatval - Stjørdal as above, the waypoint 400 m short of
+        // Skatval in the game, where the train waits a minute.
+        let mut graph = RailwayGraph::default();
+        let mut station = |name: &str| graph.add_or_get_station(name.to_string());
+        let (hell, skatval, stjordal) = (station("Hell"), station("Skatval"), station("Stjørdal"));
+        let single = || vec![Track { direction: TrackDirection::Bidirectional }];
+        let north = graph.add_track(hell, skatval, single(), Some(4.0));
+        let south = graph.add_track(skatval, stjordal, single(), Some(4.0));
+        let stop = |station_id: &str, leg_distance: f64, arrival: i64, departure: i64| NimbyStop {
+            idx: 0,
+            leg_distance,
+            station_id: station_id.to_string(),
+            arrival,
+            departure,
+            areas: Vec::new(),
+        };
+        let stops = [stop("0x1", 0.0, 0, 0), stop("0x0", 4600.0, 150, 210), stop("0x2", 5400.0, 300, 300)];
+        let leg = Leg {
+            from: hell,
+            origin_platform: 0,
+            destination_platform: 0,
+            travel: Some(Duration::seconds(300)),
+            wait: Duration::zero(),
+            stop: Some(2),
+            alternatives: AlternativePlatforms::default(),
+            profile: leg_profile(&stops),
+        };
+        let timing: Vec<(i64, i64)> = leg_segments(&graph, &[north, south], &leg, TrackHandedness::RightHand)
+            .iter()
+            .map(|s| (s.duration.map_or(-1, |d| d.num_seconds()), s.wait_time.num_seconds()))
+            .collect();
+        assert_eq!(timing, [(150, 60), (90, 0)]);
+    }
+
+    #[test]
     fn a_leg_through_a_loop_takes_the_loop_track_for_its_direction() {
         use crate::models::{Platform, Track, TrackDirection};
         let mut graph = RailwayGraph::default();
@@ -3553,6 +3815,7 @@ mod tests {
             wait: Duration::zero(),
             stop: Some(1),
             alternatives: AlternativePlatforms { origin: vec![1], destination: vec![0] },
+            profile: Vec::new(),
         };
         let platforms = |segments: &[RouteSegment]| -> Vec<(usize, usize, AlternativePlatforms)> {
             segments

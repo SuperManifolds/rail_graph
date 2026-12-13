@@ -379,26 +379,38 @@ fn distances(journey: &TrainJourney, ctx: &ConflictContext) -> Vec<f64> {
 }
 
 /// When the journey's tail leaves the point `fraction` along segment `k`:
-/// when its head is `length_km` further on, after any stop in between, or
-/// at the departure from its last stop when that is still short of it.
-/// Without a known length, when the head passes.
+/// when its head is `length_km` further on, after any stop in between. A
+/// point the train still stands on at its last stop it leaves on departing
+/// from there, or, for track near a stop with alternative platforms
+/// (`alt`), on arriving: a train standing out a layover keeps only the
+/// other track under it.
 fn tail_clear(
     journey: &TrainJourney,
     km: &[f64],
-    k: usize,
-    fraction: f64,
-    length_km: Option<f64>,
+    (k, fraction): (usize, f64),
+    length_km: f64,
+    alt: bool,
 ) -> NaiveDateTime {
-    let Some(length_km) = length_km else {
-        return time_at(journey, k, fraction);
-    };
-    let tail = km[k] + fraction * (km[k + 1] - km[k]) + length_km;
+    let tail = position_km(km, k, fraction) + length_km;
     match (k..legs(journey)).find(|&j| km[j + 1] > tail) {
         Some(j) => time_at(journey, j, (tail - km[j]) / (km[j + 1] - km[j])),
         None => journey
             .station_times
             .last()
-            .map_or_else(|| time_at(journey, k, fraction), |stop| stop.2),
+            .map_or_else(|| time_at(journey, k, fraction), |stop| if alt { stop.1 } else { stop.2 }),
+    }
+}
+
+/// When the journey takes track from `fraction` of segment `k` on: when
+/// its head reaches it, from arriving at a stop at its start. Track from its
+/// first stop that is near a stop with alternative platforms (`alt`) it
+/// takes on departing: a train standing out a layover keeps only the other
+/// track under it.
+fn enter_at_time(journey: &TrainJourney, (k, fraction): (usize, f64), alt: bool) -> NaiveDateTime {
+    if alt && k == 0 && fraction <= 0.0 {
+        time_at(journey, k, fraction)
+    } else {
+        reach_at(journey, k, fraction)
     }
 }
 
@@ -433,7 +445,7 @@ fn run_through(
     segment: &ResolvedPathSegment,
     from: usize,
     km: &[f64],
-    length_km: Option<f64>,
+    length_km: f64,
 ) -> Option<(usize, SegmentRun)> {
     let enter_at = find_anchor(journey, &segment.enter, from)?;
     let exit_at = find_anchor(journey, &segment.exit, enter_at)
@@ -445,8 +457,14 @@ fn run_through(
     Some((
         enter_at,
         SegmentRun {
-            enter: reach_at(journey, enter_at, segment.enter.fraction),
-            release: tail_clear(journey, km, exit_at, segment.exit.fraction, length_km),
+            enter: enter_at_time(journey, (enter_at, segment.enter.fraction), segment.alt),
+            release: tail_clear(
+                journey,
+                km,
+                (exit_at, segment.exit.fraction),
+                length_km,
+                segment.alt,
+            ),
             middle_km,
         },
     ))
@@ -628,7 +646,7 @@ fn place_journey(
         .serializable_ctx
         .train_lengths_m
         .get(&journey.line_id)
-        .map(|length_m| length_m / METERS_PER_KM);
+        .map_or(0.0, |length_m| length_m / METERS_PER_KM);
     let mut from = 0;
     let runs: Vec<Option<SegmentRun>> = paths
         .segments

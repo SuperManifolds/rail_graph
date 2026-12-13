@@ -1327,15 +1327,51 @@ fn rerouted_run(
         from,
         origin_platform: first.origin_platform,
         destination_platform: last.destination_platform,
-        travel: run.iter().map(|segment| segment.duration).sum(),
+        travel: run_time(run),
         wait: last.wait_time,
         stop: last.external_stop_idx,
         alternatives: AlternativePlatforms {
             origin: first.alternative_platforms.origin.clone(),
             destination: last.alternative_platforms.destination.clone(),
         },
+        profile: run_profile(graph, run),
     };
     leg_segments(graph, &edges, &leg, handedness)
+}
+
+/// The time from the start of `run` to its arrival at its last node: its
+/// runs and the waits before its last segment. `None` when a segment has no
+/// duration.
+fn run_time(run: &[RouteSegment]) -> Option<chrono::Duration> {
+    let waits = run
+        .split_last()
+        .map_or(chrono::Duration::zero(), |(_, leading)| leading.iter().map(|s| s.wait_time).sum());
+    run.iter()
+        .map(|segment| segment.duration)
+        .sum::<Option<chrono::Duration>>()
+        .map(|runs| runs + waits)
+}
+
+/// The time profile `run` keeps: distance run against seconds since it
+/// started, at the end of each of its segments, twice where it waits before
+/// its last. Empty when a segment has no duration or its edge no distance.
+fn run_profile(graph: &RailwayGraph, run: &[RouteSegment]) -> Vec<(f64, f64)> {
+    let mut profile = vec![(0.0, 0.0)];
+    let (mut distance, mut seconds) = (0.0, 0.0);
+    for (i, segment) in run.iter().enumerate() {
+        let edge = graph.graph.edge_weight(EdgeIndex::new(segment.edge_index));
+        let (Some(length), Some(duration)) = (edge.and_then(|e| e.distance), segment.duration) else {
+            return Vec::new();
+        };
+        distance += length;
+        seconds += duration.as_seconds_f64();
+        profile.push((distance, seconds));
+        if i + 1 < run.len() && segment.wait_time > chrono::Duration::zero() {
+            seconds += segment.wait_time.as_seconds_f64();
+            profile.push((distance, seconds));
+        }
+    }
+    profile
 }
 
 /// Give the edges at a sidecar junction the track bearings the sidecar
@@ -2756,9 +2792,23 @@ mod tests {
 
     #[test]
     fn segments_near_stops_with_alternative_platforms_are_not_waited_for() {
-        // Without Dale - Arna, the second train waits until the first
-        // reaches Dale at 05:20.
-        assert_eq!(r40_waits(true), [570]);
+        // Without Dale - Arna, the second train waits until the first,
+        // with no known length, leaves the end of Voss - Dale it stands on
+        // at Dale, at 05:21.
+        assert_eq!(r40_waits(true), [630]);
+    }
+
+    #[test]
+    fn a_rerouted_run_keeps_its_waits_and_their_place_in_its_time() {
+        // Voss - Dale 40 km and Dale - Arna 30 km, 20 minutes each, with a
+        // minute at Dale.
+        let (project, _) = vossebanen();
+        let run = &project.lines[0].forward_route;
+        assert_eq!(run_time(run), Some(Duration::seconds(2460)));
+        assert_eq!(
+            run_profile(&project.graph, run),
+            [(0.0, 0.0), (40.0, 1200.0), (40.0, 1260.0), (70.0, 2460.0)]
+        );
     }
 
     #[test]

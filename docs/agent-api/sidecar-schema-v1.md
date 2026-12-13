@@ -143,8 +143,9 @@ sidecar was read alongside. The importer warns when they differ.
   stopping. One entry covers both directions. It describes no track. After the lines exist (in
   `ImportNimby` and `ApplySidecar`), every line on the direct chain from `from` to `to` (through
   passing loops and junctions only) runs over `from`, the `via` stations and `to` instead: its run
-  time is spread over the new edges by distance, it waits nowhere on the way, and it keeps its
-  wait and stop at the end. At a passed station it takes the platform for its direction by track
+  time follows the old run's timing by share of distance (each of the old edges' run times and
+  waits at the matching share of the new edges, a wait going to the passed station or passing loop
+  within 700 m of it), and it keeps its wait and stop at the end. At a passed station it takes the platform for its direction by track
   handedness, with the station's other platforms as alternatives. Direct edges no line uses any
   more are removed. A pair with no direct chain has nothing to reroute; a pair whose stations are
   not joined in order gives a warning. Through routes apply before `lines[].tracks`.
@@ -207,7 +208,9 @@ sidecar was read alongside. The importer warns when they differ.
   platforms, where the game picks a free platform: no train waits for it. When the field is given it
   replaces the line's segments (`Line.path_segments`), and an empty list clears them. A segment
   whose `enter` or `exit` is on neither of the line's routes, or whose `exit` comes before its
-  `enter`, gives the warning "path segments not on their line's routes" and is left out.
+  `enter`, gives the warning "path segments not on their line's routes" and is left out. A segment
+  with `enter` equal to `exit` is a point at a station (track inside a stretch where the line stops
+  twice or more at one station): a train holds it while it stands there.
 - `path_blocks` (optional): the path signals the line passes and what each reserves. `signal` is the
   signal's NIMBY id. `enter` is where the signal stands and `exit` where its path ends: the next
   path signal facing the train, or the next block balise facing either way. Each gives `from` and
