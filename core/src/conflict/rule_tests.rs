@@ -2222,6 +2222,104 @@ fn headway_stays_inside_a_path_block_with_nothing_to_wait_for() {
     assert_eq!(edges, [Some(net.tunnel.index()), Some(net.city.index())], "{conflicts:#?}");
 }
 
+/// F2's run from Vestby to Sonsveien.
+const F2_VESTBY_SONSVEIEN_S: i64 = 160;
+
+/// Two trains southbound over one section on track 0: R21 stopping, F2
+/// running through from Vestby, so F2's journey starts first. `tracks` is
+/// the section's track layout.
+fn f2_past_r21(
+    tracks: Vec<Track>,
+    r21: (NaiveDateTime, NaiveDateTime),
+    f2: (NaiveDateTime, NaiveDateTime),
+) -> (RailwayGraph, EdgeIndex, Vec<TrainJourney>, uuid::Uuid) {
+    let mut graph = RailwayGraph::new();
+    let vestby = station(&mut graph, "Vestby", false, &[None, None]);
+    let sonsveien = station(&mut graph, "Sonsveien", false, &[None, None]);
+    let kambo = station(&mut graph, "Kambo", false, &[None, None]);
+    let approach = graph.add_track(vestby, sonsveien, double(), Some(10.2));
+    let edge = graph.add_track(sonsveien, kambo, tracks, Some(4.6));
+    let f2_line = uuid::Uuid::new_v4();
+    let (leave, arrive) = r21;
+    let r21_run = journey(
+        "R21 0016",
+        uuid::Uuid::new_v4(),
+        true,
+        &[(sonsveien, leave, leave), (kambo, arrive, arrive)],
+        vec![leg(edge, 0, 0, 0)],
+    );
+    let (leave, arrive) = f2;
+    let vestby_leave = leave - chrono::Duration::seconds(F2_VESTBY_SONSVEIEN_S);
+    let f2_run = journey(
+        "F2 0003",
+        f2_line,
+        true,
+        &[(vestby, vestby_leave, vestby_leave), (sonsveien, leave, leave), (kambo, arrive, arrive)],
+        vec![leg(approach, 1, 0, 0), leg(edge, 0, 0, 0)],
+    );
+    let journeys = vec![r21_run, f2_run];
+    (graph, edge, journeys, f2_line)
+}
+
+#[test]
+fn a_train_passing_another_just_before_the_next_station_overtakes() {
+    // F2 passes R21 16 s before it reaches Kambo, inside the station margin,
+    // and never comes within the headway of it at either end.
+    let (graph, _, journeys, _) =
+        f2_past_r21(double(), (at(8, 24, 35), at(8, 27, 22)), (at(8, 25, 51), at(8, 26, 57)));
+    let (conflicts, _) = detect_line_conflicts(&journeys, &context(&graph));
+    let overtaking = of_type(&conflicts, ConflictType::Overtaking);
+    assert_eq!(overtaking.len(), 1, "{conflicts:#?}");
+    assert_eq!(overtaking[0].time, at(8, 26, 40));
+    assert_eq!(
+        (overtaking[0].journey1_id.as_str(), overtaking[0].journey2_id.as_str()),
+        ("R21 0016", "F2 0003"),
+        "the train passed first"
+    );
+    assert!(of_type(&conflicts, ConflictType::Headway).is_empty(), "{conflicts:#?}");
+}
+
+#[test]
+fn a_pass_on_single_track_inside_a_path_block_edge_is_an_overtaking() {
+    // F2's path signal at the start of Alvangen - Nol reserves only the
+    // first tenth of the section, where VT1 has already gone. F2 then
+    // passes VT1 on the open track.
+    let (graph, edge, journeys, f2_line) =
+        f2_past_r21(single(), (at(17, 34, 30), at(17, 37, 42)), (at(17, 36, 2), at(17, 37, 23)));
+    let mut ctx = context(&graph);
+    let from = graph.graph.edge_endpoints(edge).expect("edge").0;
+    ctx.path_blocks.insert(
+        f2_line,
+        ResolvedPaths {
+            segments: vec![path_segment(1, anchor_at(from, edge, 0.0), anchor_at(from, edge, 0.1))],
+            blocks: vec![path_signal("1756.2", anchor_at(from, edge, 0.05), &[edge], &[0])],
+            stands: Vec::new(),
+        },
+    );
+    let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+    assert_eq!(of_type(&conflicts, ConflictType::Overtaking).len(), 1, "{conflicts:#?}");
+    assert!(of_type(&conflicts, ConflictType::BlockViolation).is_empty(), "{conflicts:#?}");
+    assert!(of_type(&conflicts, ConflictType::PathBlocked).is_empty(), "{conflicts:#?}");
+}
+
+#[test]
+fn trains_entering_a_section_together_break_the_headway_without_overtaking() {
+    let (graph, _, journeys, _) =
+        f2_past_r21(double(), (at(8, 24, 35), at(8, 27, 22)), (at(8, 24, 35), at(8, 25, 41)));
+    let (conflicts, _) = detect_line_conflicts(&journeys, &context(&graph));
+    assert!(of_type(&conflicts, ConflictType::Overtaking).is_empty(), "{conflicts:#?}");
+    assert_eq!(of_type(&conflicts, ConflictType::Headway).len(), 1, "{conflicts:#?}");
+}
+
+#[test]
+fn a_follower_that_does_not_pass_on_single_track_is_a_block_violation() {
+    let (graph, _, journeys, _) =
+        f2_past_r21(single(), (at(17, 34, 30), at(17, 37, 42)), (at(17, 36, 2), at(17, 38, 0)));
+    let (conflicts, _) = detect_line_conflicts(&journeys, &context(&graph));
+    assert_eq!(of_type(&conflicts, ConflictType::BlockViolation).len(), 1, "{conflicts:#?}");
+    assert!(of_type(&conflicts, ConflictType::Overtaking).is_empty(), "{conflicts:#?}");
+}
+
 /// Uddevalla - Ljungskile - Svenshögen on single track, 10 km each side,
 /// with a two-track loop at Ljungskile. Segment ids: 10 Uddevalla -
 /// Ljungskile, 11 and 12 the loop tracks, 13 Ljungskile - Svenshögen.

@@ -258,6 +258,28 @@ fn same_direction(segment1: &JourneySegment, segment2: &JourneySegment) -> bool 
         || (segment1.idx_start > segment1.idx_end && segment2.idx_start > segment2.idx_end)
 }
 
+/// Whether one of two trains running the same way on a segment passes the
+/// other on it: it enters after the other and leaves before it.
+fn passes(segment1: &JourneySegment, segment2: &JourneySegment) -> bool {
+    let entry = segment1.time_start.cmp(&segment2.time_start);
+    let exit = segment1.time_end.cmp(&segment2.time_end);
+    entry.is_ne() && exit.is_ne() && entry != exit
+}
+
+/// Where the time-distance lines of two segments cross, if they do.
+fn intersect(segment1: &JourneySegment, segment2: &JourneySegment) -> Option<geometry::Intersection> {
+    geometry::calculate_intersection(
+        segment1.time_start,
+        segment1.time_end,
+        segment1.idx_start,
+        segment1.idx_end,
+        segment2.time_start,
+        segment2.time_end,
+        segment2.idx_start,
+        segment2.idx_end,
+    )
+}
+
 fn check_segment_pair(
     cached1: &CachedSegment,
     cached2: &CachedSegment,
@@ -277,6 +299,21 @@ fn check_segment_pair(
 
     let same_direction = same_direction(segment1, segment2);
 
+    // One train passing another on one track can't happen anywhere on the
+    // section, near a station or not, single track or double. The train
+    // passed comes first, the one passing it second.
+    if same_direction && passes(segment1, segment2) {
+        if let Some(intersection) = intersect(segment1, segment2) {
+            let (passed, passing) = if segment1.time_start < segment2.time_start {
+                ((cached1, journey1), (cached2, journey2))
+            } else {
+                ((cached2, journey2), (cached1, journey1))
+            };
+            push_section_conflict(ConflictType::Overtaking, &intersection, (passed.0, passing.0), (passed.1, passing.1), results);
+            return;
+        }
+    }
+
     let is_single_track = is_single_track_bidirectional(ctx, cached1.edge_index);
 
     // For same-direction on single-track, check block occupancy (block violation)
@@ -289,16 +326,7 @@ fn check_segment_pair(
     #[cfg(not(target_arch = "wasm32"))]
     let intersection_start = std::time::Instant::now();
 
-    let Some(intersection) = geometry::calculate_intersection(
-        segment1.time_start,
-        segment1.time_end,
-        segment1.idx_start,
-        segment1.idx_end,
-        segment2.time_start,
-        segment2.time_end,
-        segment2.idx_start,
-        segment2.idx_end,
-    ) else {
+    let Some(intersection) = intersect(segment1, segment2) else {
         if same_direction {
             check_headway(cached1, cached2, journey1, journey2, ctx, results);
         }
@@ -344,11 +372,6 @@ fn check_segment_pair(
         return;
     }
 
-    // Skip conflicts that occur before the week start (day -1 Sunday)
-    if intersection.time < BASE_MIDNIGHT {
-        return;
-    }
-
     // Determine conflict type based on track type
     let conflict_type = if is_single_track {
         ConflictType::BlockViolation
@@ -357,12 +380,26 @@ fn check_segment_pair(
     } else {
         ConflictType::HeadOn
     };
+    push_section_conflict(conflict_type, &intersection, (cached1, cached2), (journey1, journey2), results);
+}
 
+/// Report two trains meeting on a section where their time-distance lines
+/// cross, unless that is before the week starts (day -1 Sunday).
+fn push_section_conflict(
+    conflict_type: ConflictType,
+    intersection: &geometry::Intersection,
+    (cached1, cached2): (&CachedSegment, &CachedSegment),
+    (journey1, journey2): (&TrainJourney, &TrainJourney),
+    results: &mut ConflictResults,
+) {
+    if intersection.time < BASE_MIDNIGHT {
+        return;
+    }
     // Store segment timing for all conflict types (BlockViolation, HeadOn, Overtaking).
     // This enables block visualization when hovering over any conflict, showing
     // the time ranges when each train occupied the conflicting track segment.
-    let times1 = (segment1.time_start, segment1.time_end);
-    let times2 = (segment2.time_start, segment2.time_end);
+    let times1 = (cached1.segment.time_start, cached1.segment.time_end);
+    let times2 = (cached2.segment.time_start, cached2.segment.time_end);
     results.conflicts.push(Conflict {
         position: intersection.position,
         station1_idx: cached1.idx_min,
