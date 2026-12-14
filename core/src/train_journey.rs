@@ -1,10 +1,13 @@
 use crate::models::{Line, RailwayGraph, ScheduleMode, TrackDirection, Tracks, DaysOfWeek};
 use crate::constants::BASE_DATE;
+use crate::import::nimby::{SECONDS_PER_DAY, SECONDS_PER_WEEK};
 use chrono::{Duration, NaiveDateTime, Timelike, Weekday};
 use std::collections::HashMap;
 
 /// Most journeys per line, direction and day: one a minute.
 const MAX_JOURNEYS_PER_LINE: usize = 1440;
+/// The longest stand at a terminus that a journey is extended over.
+const MAX_TURNAROUND_HOURS: i64 = 3;
 
 /// Generate a train number from a format string
 /// Supports: {line} for line ID, {seq:04} for sequence number with padding
@@ -59,6 +62,126 @@ pub struct TrainJourney {
     pub route_end_node: Option<petgraph::stable_graph::NodeIndex>, // Last node of the complete route
     pub timing_inherited: Vec<bool>, // Whether each station time was calculated via duration inheritance (true) or explicit (false)
     pub is_forward: bool, // True for forward journeys, false for return journeys
+}
+
+/// For the journeys of imported NIMBY runs, the journey the same train
+/// runs next on the line. A NIMBY run is a part of a train's shift, and
+/// often covers both directions of its line: the train runs the run's
+/// halves in turn, then the shift's next run (`run_index + 1`), which may be
+/// on another line.
+struct ShiftContinuations {
+    /// For each journey of a known run, what the train does next.
+    next: HashMap<uuid::Uuid, Continuation>,
+}
+
+/// What the train of a journey of a known NIMBY run does after it.
+#[derive(Debug, Clone, Copy)]
+enum Continuation {
+    /// It runs this journey of the line next.
+    Runs(uuid::Uuid),
+    /// It goes elsewhere: another line, a depot, or nothing that day.
+    Elsewhere,
+}
+
+/// One half of a NIMBY run: its direction, its departure in NIMBY week
+/// seconds, and whether the train stays at the stop it ends at for what it
+/// runs next, rather than moving off, for example to a depot.
+#[derive(Debug, Clone, Copy)]
+struct RunHalf {
+    forward: bool,
+    departure: i64,
+    stays: bool,
+}
+
+/// A NIMBY run and the halves it runs.
+type RunHalves<'a> = (&'a crate::models::ExternalRunRef, Vec<RunHalf>);
+
+impl ShiftContinuations {
+    /// The continuations among `journeys` of `lines`' runs. `week_start_s`
+    /// is where the generated day starts in the NIMBY week.
+    fn new(journeys: &HashMap<uuid::Uuid, TrainJourney>, lines: &[Line], week_start_s: i64) -> Self {
+        let mut next = HashMap::new();
+        let runs_of_lines: HashMap<uuid::Uuid, Vec<RunHalves<'_>>> =
+            lines.iter().filter_map(|line| Some((line.id, run_halves(line)?))).collect();
+        if runs_of_lines.is_empty() {
+            return Self { next };
+        }
+        let base = BASE_DATE.and_hms_opt(0, 0, 0).expect("valid midnight");
+        let week_s = |time: NaiveDateTime| (week_start_s + (time - base).num_seconds()).rem_euclid(SECONDS_PER_WEEK);
+        let journey_at: HashMap<(uuid::Uuid, bool, i64), uuid::Uuid> = journeys
+            .iter()
+            .filter(|(_, journey)| runs_of_lines.contains_key(&journey.line_id))
+            .map(|(&id, journey)| ((journey.line_id, journey.is_forward, week_s(journey.departure_time)), id))
+            .collect();
+        for (line_id, runs) in &runs_of_lines {
+            let journey_of = |half: &RunHalf| {
+                journey_at.get(&(*line_id, half.forward, half.departure.rem_euclid(SECONDS_PER_WEEK))).copied()
+            };
+            let by_shift: HashMap<(&str, usize), &[RunHalf]> = runs
+                .iter()
+                .map(|(run, halves)| ((run.shift_id.as_str(), run.run_index), halves.as_slice()))
+                .collect();
+            for (run, halves) in runs {
+                let following = by_shift
+                    .get(&(run.shift_id.as_str(), run.run_index + 1))
+                    .and_then(|halves| halves.first())
+                    .and_then(journey_of);
+                let afters = halves.iter().skip(1).map(Some).chain([None]);
+                next.extend(halves.iter().zip(afters).filter_map(|(half, after)| {
+                    let then = after.map_or(following, journey_of).filter(|_| half.stays);
+                    Some((journey_of(half)?, then.map_or(Continuation::Elsewhere, Continuation::Runs)))
+                }));
+            }
+        }
+        Self { next }
+    }
+
+    /// What the train of `journey` does next, when the journey's run is
+    /// known.
+    fn next(&self, journey: uuid::Uuid) -> Option<Continuation> {
+        self.next.get(&journey).copied()
+    }
+}
+
+/// Each NIMBY run of `line` with the halves it runs: from where it enters
+/// the line to the line's turn, then on from the turn to where it leaves.
+/// `None` when the line was imported without the stops its runs enter and
+/// leave at, or without its stop times.
+fn run_halves(line: &Line) -> Option<Vec<RunHalves<'_>>> {
+    let baseline = line.external_baseline.as_ref()?;
+    let template = &line.external_template;
+    let leaves = |stop: usize| template.get(stop).map(|&(_, departure)| departure);
+    // The train stays put from stop `from` to stop `to` when it runs no time
+    // between any two of them: they are one stop listed again.
+    let stays = |from: usize, to: usize| {
+        (from..to).all(|k| matches!((template.get(k), template.get(k + 1)), (Some(a), Some(b)) if b.0 == a.1))
+    };
+    let route_end = |route: &[crate::models::RouteSegment]| route.last().and_then(|segment| segment.external_stop_idx);
+    let (forward_end, return_end) = (route_end(&line.forward_route), route_end(&line.return_route));
+    line.external_departures
+        .iter()
+        .map(|(departure, run)| {
+            let (enter, exit) = (run.enter_stop_idx?, run.exit_stop_idx?);
+            // The stop a half ends at: the route's end, or where the run
+            // leaves the line before it.
+            let end = |route_end: Option<usize>| route_end.map_or(exit, |end| end.min(exit));
+            let halves = match baseline.return_start_stop {
+                Some(turn) if enter >= turn => {
+                    vec![RunHalf { forward: false, departure: *departure, stays: stays(end(return_end), exit) }]
+                }
+                Some(turn) if exit > turn => vec![
+                    RunHalf { forward: true, departure: *departure, stays: stays(end(forward_end), turn) },
+                    RunHalf {
+                        forward: false,
+                        departure: departure - leaves(enter)? + leaves(turn)?,
+                        stays: stays(end(return_end), exit),
+                    },
+                ],
+                _ => vec![RunHalf { forward: true, departure: *departure, stays: stays(end(forward_end), exit) }],
+            };
+            Some((run, halves))
+        })
+        .collect()
 }
 
 impl TrainJourney {
@@ -325,22 +448,32 @@ impl TrainJourney {
         }
 
         // Apply turnaround logic: extend departure times for journeys with turnaround enabled
-        Self::apply_turnaround_extensions(&mut journeys, lines);
+        let week_start_s = selected_day.map_or(0, |day| i64::from(day.num_days_from_monday()) * SECONDS_PER_DAY);
+        Self::apply_turnaround_extensions(&mut journeys, lines, week_start_s);
 
         journeys
     }
 
-    /// Apply turnaround extensions to journeys
-    /// Extends the last station's departure time to match the next opposite-direction service
+    /// Extend the last stop's departure of each journey of a line with
+    /// turnaround on to when the train leaves that terminus again. A
+    /// journey of a known NIMBY run waits for the same train's next part of
+    /// its shift on the line (see [`ShiftContinuations`]), and keeps its
+    /// booked stand when the train goes elsewhere. Any other journey waits
+    /// for the line's first opposite-direction journey from the same
+    /// station and platform. Never more than [`MAX_TURNAROUND_HOURS`].
+    /// `week_start_s` is where the generated day starts in the NIMBY week.
     fn apply_turnaround_extensions(
         journeys: &mut HashMap<uuid::Uuid, TrainJourney>,
         lines: &[Line],
+        week_start_s: i64,
     ) {
         type DepartureLookupKey = (uuid::Uuid, petgraph::stable_graph::NodeIndex, usize, bool);
         type DepartureLookupValue = Vec<(uuid::Uuid, NaiveDateTime)>;
 
         // Build a map of line_id -> line for quick lookup
         let line_map: HashMap<uuid::Uuid, &Line> = lines.iter().map(|l| (l.id, l)).collect();
+        let shifts = ShiftContinuations::new(journeys, lines, week_start_s);
+        let max_turnaround_wait = Duration::hours(MAX_TURNAROUND_HOURS);
 
         // Build lookup: (line_id, first_station, first_platform, is_forward) -> sorted list of arrival times
         // We store arrival times because services may have wait times at their first station
@@ -383,6 +516,26 @@ impl TrainJourney {
 
             // Get last station info
             let Some((last_station, last_arrival, ..)) = journey.station_times.last() else { continue; };
+            let within_turnaround = |next_arrival: NaiveDateTime| {
+                next_arrival >= *last_arrival && next_arrival - *last_arrival <= max_turnaround_wait
+            };
+
+            // The same train's next run, when the journey's run is known.
+            if let Some(next) = shifts.next(*journey_id) {
+                let runs = match next {
+                    Continuation::Runs(next) => Some(next),
+                    Continuation::Elsewhere => None,
+                };
+                let leaves = runs
+                    .and_then(|next| journeys.get(&next))
+                    .and_then(|next| next.station_times.first())
+                    .filter(|(station, arrival, _)| station == last_station && within_turnaround(*arrival));
+                if let Some((_, next_arrival, _)) = leaves {
+                    extensions.push((*journey_id, *next_arrival));
+                }
+                continue;
+            }
+
             let last_platform = if journey.segments.len() >= 2 {
                 journey.segments[journey.segments.len() - 1].destination_platform
             } else if journey.segments.is_empty() {
@@ -396,11 +549,8 @@ impl TrainJourney {
             if let Some(opposite_arrivals) = departure_lookup.get(&lookup_key) {
                 // Find the first arrival at or after this journey's arrival (accounts for wait time at first station)
                 // But limit to reasonable turnaround times (3 hours max to avoid overnight waits)
-                let max_turnaround_wait = Duration::hours(3);
                 if let Some((_, next_arrival)) = opposite_arrivals.iter()
-                    .find(|(_, arr_time)| {
-                        *arr_time >= *last_arrival && *arr_time - *last_arrival <= max_turnaround_wait
-                    }) {
+                    .find(|(_, arr_time)| within_turnaround(*arr_time)) {
                     // Extend this journey's departure time to match opposite service's arrival
                     extensions.push((*journey_id, *next_arrival));
                 }

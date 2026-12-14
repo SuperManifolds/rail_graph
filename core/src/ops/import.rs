@@ -840,6 +840,203 @@ mod tests {
         assert_eq!(wait_at(&r40.return_route, 7), 60, "Dale on the way back keeps its own wait");
     }
 
+    /// When the L5 fixture's trains leave Skeiane, in seconds of the day.
+    const A_LEAVES: i64 = 3600;
+    const A_LEAVES_AGAIN: i64 = 7200;
+    const B_LEAVES: i64 = 5400;
+    const C_LEAVES: i64 = 9000;
+    const D_LEAVES: i64 = 12_600;
+    /// When D leaves Stavanger after its return.
+    const D_LEAVES_STAVANGER: i64 = 16_200;
+
+    /// How the L5 fixture turns at Stavanger.
+    #[derive(Clone, Copy, PartialEq)]
+    enum StavangerTurn {
+        /// One stop of a minute.
+        Stop,
+        /// A stop, then a second stop there that it leaves 4 minutes later.
+        TwoStops,
+        /// A stop, 8 minutes in the depot, then a second stop.
+        ViaDepot,
+    }
+
+    /// L5 Skeiane - Stavanger and back, 20 minutes each way, turning at
+    /// Stavanger as `turn` says. Three trains on day `day` of the week,
+    /// Monday 0: shift A leaves Skeiane at 01:00 and again after its
+    /// return, B 30 minutes after A and then runs to the depot, C 30
+    /// minutes after B. D leaves Skeiane later, and after its return runs
+    /// from Stavanger.
+    fn skeiane_export(turn: StavangerTurn, day: i64) -> String {
+        let station = |id: &str, name: &str| {
+            format!(r#"{{"class": "Station", "id": "{id}", "name": "{name}", "lonlat": [5.7, 58.9]}}"#)
+        };
+        let stop = |idx: usize, station: &str, distance: f64, arrival: i64, departure: i64| {
+            format!(r#"{{"idx": {idx}, "leg_distance": {distance}, "station_id": "{station}", "arrival": {arrival}, "departure": {departure}}}"#)
+        };
+        let template: Vec<(&str, f64, i64, i64)> = match turn {
+            StavangerTurn::Stop => {
+                vec![("0x1", 0.0, 0, 30), ("0x2", 15000.0, 1230, 1290), ("0x1", 15000.0, 2490, 2520)]
+            }
+            StavangerTurn::TwoStops => vec![
+                ("0x1", 0.0, 0, 30),
+                ("0x2", 15000.0, 1230, 1290),
+                ("0x2", 0.0, 1290, 1530),
+                ("0x1", 15000.0, 2730, 2760),
+            ],
+            StavangerTurn::ViaDepot => vec![
+                ("0x1", 0.0, 0, 30),
+                ("0x2", 15000.0, 1230, 1260),
+                ("0x3", 500.0, 1320, 1800),
+                ("0x2", 500.0, 1860, 1890),
+                ("0x1", 15000.0, 3090, 3120),
+            ],
+        };
+        let stops: Vec<String> = template
+            .iter()
+            .enumerate()
+            .map(|(idx, &(station, distance, arrival, departure))| stop(idx, station, distance, arrival, departure))
+            .collect();
+        let last = stops.len() - 1;
+        let template: Vec<(i64, i64)> = template.iter().map(|&(_, _, arrival, departure)| (arrival, departure)).collect();
+        let back = template[last].1;
+        // A run that leaves stop `enter` at `leaves`.
+        let run = |line: &str, leaves: i64, (enter, exit): (usize, usize), times: &[(i64, i64)]| {
+            let offset = leaves + day * crate::import::nimby::SECONDS_PER_DAY - times[enter].1;
+            let times: Vec<String> = times[enter..=exit]
+                .iter()
+                .flat_map(|&(a, d)| [a + offset, d + offset])
+                .map(|t| t.to_string())
+                .collect();
+            format!(
+                r#"{{"class": "Run", "line_id": "{line}", "enter_stop_idx": {enter}, "exit_stop_idx": {exit}, "arrival_departure": [{}]}}"#,
+                times.join(", ")
+            )
+        };
+        let l5 = |leaves: i64| run("0x50", leaves, (0, last), &template);
+        let from_stavanger = run("0x50", D_LEAVES_STAVANGER, (last - 1, last), &template);
+        let depot = run("0x51", B_LEAVES - 30 + back, (0, 1), &[(0, 30), (300, 600)]);
+        let shift = |id: &str, runs: &[String]| {
+            format!(r#"{{"class": "Shift", "id": "{id}", "name": "{id}", "runs": [{}]}}"#, runs.join(", "))
+        };
+        format!(
+            r#"[
+            {{"class": "ExportMeta", "company_name": "Rogaland", "export_version": 1}},
+            {}, {}, {},
+            {{"class": "Line", "id": "0x50", "name": "L5 Skeiane - Stavanger", "code": "L5", "color": "0xff0000ff", "stops": [{}]}},
+            {{"class": "Line", "id": "0x51", "name": "D-9.1", "code": "D-9.1", "color": "0xff000000", "stops": [{}, {}]}},
+            {{"class": "Schedule", "id": "0x60", "name": "L5", "tz_delta_s": 0, "shifts": [{}, {}, {}, {}]}}
+        ]"#,
+            station("0x1", "Skeiane"),
+            station("0x2", "Stavanger"),
+            station("0x3", "[DEP] Stavanger"),
+            stops.join(", "),
+            stop(0, "0x1", 0.0, 0, 30),
+            stop(1, "0x3", 2000.0, 300, 600),
+            shift("0xA", &[l5(A_LEAVES), l5(A_LEAVES_AGAIN)]),
+            shift("0xB", &[l5(B_LEAVES), depot]),
+            shift("0xC", &[l5(C_LEAVES)]),
+            shift("0xD", &[l5(D_LEAVES), from_stavanger]),
+        )
+    }
+
+    /// The journeys of L5 on `weekday` from `export`, after `edit`, as
+    /// (direction, last arrival, last departure) in seconds of the day.
+    fn l5_terminus_stands(
+        export: String,
+        weekday: chrono::Weekday,
+        edit: impl Fn(&mut Project),
+    ) -> Vec<(bool, i64, i64)> {
+        let files = MemoryFiles(HashMap::from([("l5.json".to_string(), export)]));
+        let mut project = Project::empty();
+        let op = ImportOp::ImportNimby {
+            path: "l5.json".to_string(),
+            options: NimbyImportOptions::default(),
+            sidecar_path: None,
+        };
+        run(&mut project, &op, &files).expect("import");
+        edit(&mut project);
+        let midnight = crate::constants::BASE_DATE.and_hms_opt(0, 0, 0).expect("midnight");
+        let mut stands: Vec<(bool, i64, i64)> = crate::train_journey::TrainJourney::generate_journeys(
+            &project.lines,
+            &project.graph,
+            Some(weekday),
+        )
+        .into_values()
+        .filter_map(|journey| {
+            let &(_, arrival, departure) = journey.station_times.last()?;
+            Some((journey.is_forward, (arrival - midnight).num_seconds(), (departure - midnight).num_seconds()))
+        })
+        .collect();
+        stands.sort_unstable();
+        stands
+    }
+
+    /// The stand of the L5 journey that ends at `arrival` seconds.
+    fn stand_ending(stands: &[(bool, i64, i64)], arrival: i64) -> Option<i64> {
+        stands.iter().find(|stand| stand.1 == arrival).map(|stand| stand.2)
+    }
+
+    /// When a train that leaves Skeiane at `leaves` arrives `at` seconds
+    /// into its run, the run starting 30 s before it leaves.
+    fn arrives(leaves: i64, at: i64) -> i64 {
+        leaves - 30 + at
+    }
+
+    #[test]
+    fn a_train_stands_at_a_terminus_until_its_next_run_on_the_line_leaves() {
+        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::Stop, 0), chrono::Weekday::Mon, |_| {});
+        assert_eq!(stand_ending(&stands, arrives(A_LEAVES, 2490)), Some(arrives(A_LEAVES_AGAIN, 0)));
+    }
+
+    #[test]
+    fn a_train_that_goes_elsewhere_keeps_its_booked_stand() {
+        // B runs to the depot next, and C leaves Skeiane 10 minutes later.
+        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::Stop, 0), chrono::Weekday::Mon, |_| {});
+        assert_eq!(stand_ending(&stands, arrives(B_LEAVES, 2490)), Some(arrives(B_LEAVES, 2520)));
+    }
+
+    #[test]
+    fn a_train_whose_next_run_starts_elsewhere_keeps_its_booked_stand() {
+        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::Stop, 0), chrono::Weekday::Mon, |_| {});
+        assert_eq!(stand_ending(&stands, arrives(D_LEAVES, 2490)), Some(arrives(D_LEAVES, 2520)));
+    }
+
+    #[test]
+    fn a_train_keeps_its_booked_stand_on_the_day_its_runs_are_matched_to() {
+        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::Stop, 1), chrono::Weekday::Tue, |_| {});
+        assert_eq!(stand_ending(&stands, arrives(B_LEAVES, 2490)), Some(arrives(B_LEAVES, 2520)));
+    }
+
+    #[test]
+    fn a_line_without_nimby_runs_stands_until_its_next_departure() {
+        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::Stop, 0), chrono::Weekday::Mon, |project| {
+            for line in &mut project.lines {
+                line.external_departures.clear();
+            }
+        });
+        assert_eq!(stand_ending(&stands, arrives(B_LEAVES, 2490)), Some(arrives(C_LEAVES, 0)));
+    }
+
+    #[test]
+    fn a_train_that_turns_over_two_stops_stands_until_its_return_leaves() {
+        // The forward route ends without a wait, so the train's stand at the
+        // first stop comes from its return half.
+        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::TwoStops, 0), chrono::Weekday::Mon, |project| {
+            for line in &mut project.lines {
+                if let Some(segment) = line.forward_route.last_mut() {
+                    segment.wait_time = chrono::Duration::zero();
+                }
+            }
+        });
+        assert_eq!(stand_ending(&stands, arrives(A_LEAVES, 1230)), Some(arrives(A_LEAVES, 1290)));
+    }
+
+    #[test]
+    fn a_train_that_stands_in_a_depot_between_halves_keeps_its_booked_stand() {
+        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::ViaDepot, 0), chrono::Weekday::Mon, |_| {});
+        assert_eq!(stand_ending(&stands, arrives(A_LEAVES, 1230)), Some(arrives(A_LEAVES, 1260)));
+    }
+
     #[test]
     fn an_update_adds_no_new_line_the_game_runs_nowhere() {
         // L-63.4 is a copy of R40's stops that no shift runs.
