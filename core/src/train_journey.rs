@@ -96,6 +96,53 @@ struct RunHalf {
 /// A NIMBY run and the halves it runs.
 type RunHalves<'a> = (&'a crate::models::ExternalRunRef, Vec<RunHalf>);
 
+/// Journeys by line, direction and departure in seconds from the generated
+/// week's Monday.
+type JourneysAt = HashMap<(uuid::Uuid, bool, i64), uuid::Uuid>;
+
+/// One occurrence of a NIMBY run among the generated journeys: its first
+/// half leaves `at` seconds from the generated week's Monday.
+struct RunAt {
+    line: uuid::Uuid,
+    at: i64,
+    first: RunHalf,
+}
+
+impl RunAt {
+    /// The journey of `half` of this run, or of a later run of the shift
+    /// when `wrap` (which starts after this one, within a week).
+    fn journey(&self, half: &RunHalf, wrap: bool, journey_at: &JourneysAt) -> Option<uuid::Uuid> {
+        let offset = half.departure - self.first.departure;
+        let offset = if wrap { offset.rem_euclid(SECONDS_PER_WEEK) } else { offset };
+        journey_at.get(&(self.line, half.forward, self.at + offset)).copied()
+    }
+
+    /// For each of `halves` that has a journey here, what its train does
+    /// next: the run's next half, then the shift's `following` run.
+    fn links(
+        &self,
+        halves: &[RunHalf],
+        following: Option<&RunHalf>,
+        journey_at: &JourneysAt,
+    ) -> Vec<(uuid::Uuid, Continuation)> {
+        let following = following.and_then(|half| self.journey(half, true, journey_at));
+        let afters = halves.iter().skip(1).map(Some).chain([None]);
+        halves
+            .iter()
+            .zip(afters)
+            .filter_map(|(half, after)| {
+                let then = after
+                    .map_or(following, |after| self.journey(after, false, journey_at))
+                    .filter(|_| half.stays);
+                Some((
+                    self.journey(half, false, journey_at)?,
+                    then.map_or(Continuation::Elsewhere, Continuation::Runs),
+                ))
+            })
+            .collect()
+    }
+}
+
 impl ShiftContinuations {
     /// The continuations among `journeys` of `lines`' runs. `week_start_s`
     /// is where the generated day starts in the NIMBY week.
@@ -107,16 +154,15 @@ impl ShiftContinuations {
             return Self { next };
         }
         let base = BASE_DATE.and_hms_opt(0, 0, 0).expect("valid midnight");
-        let week_s = |time: NaiveDateTime| (week_start_s + (time - base).num_seconds()).rem_euclid(SECONDS_PER_WEEK);
-        let journey_at: HashMap<(uuid::Uuid, bool, i64), uuid::Uuid> = journeys
+        // Seconds from the generated week's Monday, without wrapping, so a
+        // run on the Sunday before and the same run on this Sunday differ.
+        let timeline_s = |time: NaiveDateTime| week_start_s + (time - base).num_seconds();
+        let journey_at: JourneysAt = journeys
             .iter()
             .filter(|(_, journey)| runs_of_lines.contains_key(&journey.line_id))
-            .map(|(&id, journey)| ((journey.line_id, journey.is_forward, week_s(journey.departure_time)), id))
+            .map(|(&id, journey)| ((journey.line_id, journey.is_forward, timeline_s(journey.departure_time)), id))
             .collect();
-        for (line_id, runs) in &runs_of_lines {
-            let journey_of = |half: &RunHalf| {
-                journey_at.get(&(*line_id, half.forward, half.departure.rem_euclid(SECONDS_PER_WEEK))).copied()
-            };
+        for (&line_id, runs) in &runs_of_lines {
             let by_shift: HashMap<(&str, usize), &[RunHalf]> = runs
                 .iter()
                 .map(|(run, halves)| ((run.shift_id.as_str(), run.run_index), halves.as_slice()))
@@ -124,13 +170,18 @@ impl ShiftContinuations {
             for (run, halves) in runs {
                 let following = by_shift
                     .get(&(run.shift_id.as_str(), run.run_index + 1))
-                    .and_then(|halves| halves.first())
-                    .and_then(journey_of);
-                let afters = halves.iter().skip(1).map(Some).chain([None]);
-                next.extend(halves.iter().zip(afters).filter_map(|(half, after)| {
-                    let then = after.map_or(following, journey_of).filter(|_| half.stays);
-                    Some((journey_of(half)?, then.map_or(Continuation::Elsewhere, Continuation::Runs)))
-                }));
+                    .and_then(|halves| halves.first());
+                let Some(first) = halves.first() else {
+                    continue;
+                };
+                // The generated days reach from the Sunday before the week
+                // to the Monday after it, so the run can be there a week
+                // early or late.
+                let start = first.departure.rem_euclid(SECONDS_PER_WEEK);
+                for at in [start - SECONDS_PER_WEEK, start, start + SECONDS_PER_WEEK] {
+                    let run_at = RunAt { line: line_id, at, first: *first };
+                    next.extend(run_at.links(halves, following, &journey_at));
+                }
             }
         }
         Self { next }

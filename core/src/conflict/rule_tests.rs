@@ -2159,7 +2159,8 @@ fn a_run_ending_inside_a_block_needs_only_the_segments_it_reaches() {
 #[test]
 fn headway_inside_a_path_block_is_left_to_the_path_block_check() {
     // Two westbound trains a minute apart break the headway in the tunnel
-    // and on to Oslo S; R13's path block covers only the tunnel.
+    // and on to Oslo S; R13's path block covers only the tunnel and Bryn's
+    // platform.
     let net = romeriksporten();
     let (r15, r13) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
     let journeys = vec![
@@ -2170,8 +2171,8 @@ fn headway_inside_a_path_block_is_left_to_the_path_block_check() {
     let tunnel_only = path_signal(
         "8553.1",
         anchor_at(net.lillestrom, net.tunnel, 0.1),
-        &[net.tunnel],
-        &[0],
+        &[net.tunnel, net.city],
+        &[0, 1],
     );
     if let Some(paths) = ctx.path_blocks.get_mut(&r13) {
         paths.blocks = vec![tunnel_only];
@@ -2270,8 +2271,8 @@ fn a_train_passing_another_just_before_the_next_station_overtakes() {
     let (conflicts, _) = detect_line_conflicts(&journeys, &context(&graph));
     let overtaking = of_type(&conflicts, ConflictType::Overtaking);
     assert_eq!(overtaking.len(), 1, "{conflicts:#?}");
-    // R21 slows down for Kambo, where F2 runs through.
-    assert_eq!(chrono::Timelike::with_nanosecond(&overtaking[0].time, 0), Some(at(8, 26, 50)));
+    // R21 speeds up from Sonsveien, then runs faster than its average.
+    assert_eq!(chrono::Timelike::with_nanosecond(&overtaking[0].time, 0), Some(at(8, 26, 37)));
     assert_eq!(
         (overtaking[0].journey1_id.as_str(), overtaking[0].journey2_id.as_str()),
         ("R21 0016", "F2 0003"),
@@ -2380,6 +2381,21 @@ fn over_edge(
 /// The conflicts of two trains over a single-track edge of `km`, the first
 /// stretch of the lines' track segments their own.
 fn pass_over(km: f64, trains: [OverEdge; 2], shared: SharedTrack) -> Vec<Conflict> {
+    pass_over_with(km, trains, shared, &Signals::default())
+}
+
+/// What else the context of [`pass_over_with`] has.
+#[derive(Debug, Default)]
+struct Signals<'a> {
+    /// Positions of the second line's track segments that a signal of its
+    /// at the start of the edge reserves.
+    second_reserves: &'a [usize],
+    /// The minimum headway, when not the default.
+    headway_s: Option<i64>,
+}
+
+/// [`pass_over`] with signals and a headway.
+fn pass_over_with(km: f64, trains: [OverEdge; 2], shared: SharedTrack, signals: &Signals) -> Vec<Conflict> {
     let mut graph = RailwayGraph::new();
     let before = station(&mut graph, "Before", false, &[None, None]);
     let from = station(&mut graph, "From", false, &[None, None]);
@@ -2395,6 +2411,9 @@ fn pass_over(km: f64, trains: [OverEdge; 2], shared: SharedTrack) -> Vec<Conflic
         .map(|(&train, line)| over_edge(train, line, (before, from, to, after), (approach, edge, onward)))
         .collect();
     let mut ctx = context(&graph);
+    if let Some(headway_s) = signals.headway_s {
+        ctx.minimum_headway_secs = headway_s;
+    }
     let at = |fraction| anchor_at(from, edge, fraction);
     for (own, line) in (0..).step_by(10).zip(lines) {
         let segments = match shared {
@@ -2406,7 +2425,12 @@ fn pass_over(km: f64, trains: [OverEdge; 2], shared: SharedTrack) -> Vec<Conflic
             ],
             SharedTrack::Separate => vec![path_segment(own + 1, at(0.0), at(1.0))],
         };
-        ctx.path_blocks.insert(line, ResolvedPaths { segments, blocks: Vec::new(), stands: Vec::new() });
+        let blocks = if line == lines[1] && !signals.second_reserves.is_empty() {
+            vec![path_signal("1.1", at(0.0), &[edge], signals.second_reserves)]
+        } else {
+            Vec::new()
+        };
+        ctx.path_blocks.insert(line, ResolvedPaths { segments, blocks, stands: Vec::new() });
     }
     detect_line_conflicts(&journeys, &ctx).0
 }
@@ -2521,6 +2545,104 @@ fn trains_starting_a_minute_apart_overtake_where_the_second_is_faster() {
     };
     let conflicts = pass_over(22.73, [r22, f2], SharedTrack::Between(0.030, 0.952));
     assert_eq!(overtakings(&conflicts), 1, "{conflicts:#?}");
+}
+
+/// Ski - Oslo S, 22.7 km, and the track F2 and R21 share on it from 0.7 km
+/// to 21.7 km, from export 20261214z with the 20261214w sidecar.
+const SKI_OSLO_KM: f64 = 22.734;
+const F2_SHARES_SKI_OSLO: SharedTrack = SharedTrack::Between(0.030, 0.952);
+const OWNER_HEADWAY_S: i64 = 20;
+
+fn headways(conflicts: &[Conflict]) -> Vec<&Conflict> {
+    of_type(conflicts, ConflictType::Headway)
+}
+
+#[test]
+fn a_through_train_that_ends_behind_a_starting_one_follows_it_too_close() {
+    // R21 leaves its stand at Ski at 09:28:41 and F2 runs through at
+    // 09:31:14; F2 reaches Oslo S first, but on its own platform track. At
+    // the end of the shared track it is 2.4 s behind R21.
+    let r21 = OverEdge {
+        name: "R21 0004",
+        leave: at(9, 28, 41),
+        reach: at(9, 38, 11),
+        from_stand: true,
+        to_stop: true,
+    };
+    let f2 = OverEdge {
+        name: "F2 0002",
+        leave: at(9, 31, 14),
+        reach: at(9, 38, 7),
+        from_stand: false,
+        to_stop: true,
+    };
+    let signals = Signals { headway_s: Some(OWNER_HEADWAY_S), ..Signals::default() };
+    let conflicts = pass_over_with(SKI_OSLO_KM, [r21, f2], F2_SHARES_SKI_OSLO, &signals);
+    assert_eq!(overtakings(&conflicts), 0, "{conflicts:#?}");
+    let headway = headways(&conflicts);
+    assert_eq!(headway.len(), 1, "{conflicts:#?}");
+    assert_eq!(headway[0].overlap_s, 17);
+    assert_eq!(chrono::Timelike::with_nanosecond(&headway[0].time, 0), Some(at(9, 37, 47)));
+}
+
+/// F4 leaves its stand at Sandvika 20 s after R14 and gains on it to
+/// Lysaker, 6.8 km, on the track they share from 0.2 km to 6.3 km. F4's
+/// signal at Sandvika reserves the segments at `reserved`.
+fn f4_behind_r14_to_lysaker(reserved: &[usize]) -> Vec<Conflict> {
+    let r14 = OverEdge {
+        name: "R14 0010",
+        leave: at(17, 6, 10),
+        reach: at(17, 9, 30),
+        from_stand: true,
+        to_stop: true,
+    };
+    let f4 = OverEdge {
+        name: "F4 0008",
+        leave: at(17, 6, 30),
+        reach: at(17, 9, 45),
+        from_stand: true,
+        to_stop: true,
+    };
+    let signals = Signals { second_reserves: reserved, headway_s: Some(OWNER_HEADWAY_S) };
+    pass_over_with(6.8, [r14, f4], SharedTrack::Between(0.029, 0.932), &signals)
+}
+
+#[test]
+fn close_following_on_open_track_inside_a_path_block_edge_breaks_the_headway() {
+    // F4's signal reserves only its platform track, so the shared track is
+    // open: F4 ends it 15.4 s behind R14.
+    let conflicts = f4_behind_r14_to_lysaker(&[0]);
+    let headway = headways(&conflicts);
+    assert_eq!(headway.len(), 1, "{conflicts:#?}");
+    assert_eq!(headway[0].overlap_s, 4);
+    // Where the signal reserves the shared track, the path block check
+    // judges it.
+    let conflicts = f4_behind_r14_to_lysaker(&[0, 1]);
+    assert!(headways(&conflicts).is_empty(), "{conflicts:#?}");
+}
+
+#[test]
+fn a_train_starting_behind_a_through_train_and_falling_back_follows_freely() {
+    // R12 leaves its stand at Drammen 11 s after F5 runs through, joins its
+    // track at 0.6 km and falls back to 19.2 s behind where the track it
+    // shares with F5 ends.
+    let f5 = OverEdge {
+        name: "F5 0002",
+        leave: at(5, 16, 52),
+        reach: at(5, 18, 29),
+        from_stand: false,
+        to_stop: false,
+    };
+    let r12 = OverEdge {
+        name: "R12 0001",
+        leave: at(5, 17, 3),
+        reach: at(5, 18, 53),
+        from_stand: true,
+        to_stop: true,
+    };
+    let signals = Signals { second_reserves: &[0], headway_s: Some(OWNER_HEADWAY_S) };
+    let conflicts = pass_over_with(6.37, [f5, r12], SharedTrack::Between(0.124, 0.691), &signals);
+    assert!(headways(&conflicts).is_empty(), "{conflicts:#?}");
 }
 
 #[test]

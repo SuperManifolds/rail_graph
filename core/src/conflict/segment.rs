@@ -1,6 +1,6 @@
 //! Segment conflict detection for track-based conflicts.
 
-use super::{geometry, meet, overlap_secs, overtake, ConflictContext, ConflictResults, JourneySegment};
+use super::{geometry, meet, overlap_secs, shared_track, ConflictContext, ConflictResults, JourneySegment};
 use crate::conflict::types::{Conflict, ConflictType, StationCrossing};
 use crate::constants::BASE_MIDNIGHT;
 use crate::train_journey::TrainJourney;
@@ -301,16 +301,19 @@ fn check_segment_pair(
 
     // One train passing another on track both run on can't happen anywhere
     // on the section, near a station or not, single track or double. The
-    // train passed comes first, the one passing it second.
+    // train passed comes first, the one passing it second. A pass off that
+    // track leaves the two following each other on it.
     if same_direction && passes(segment1, segment2) {
-        if let Some(intersection) = overtake::pass((cached1, journey1), (cached2, journey2), ctx) {
-            let (passed, passing) = if segment1.time_start < segment2.time_start {
-                ((cached1, journey1), (cached2, journey2))
-            } else {
-                ((cached2, journey2), (cached1, journey1))
-            };
-            push_section_conflict(ConflictType::Overtaking, &intersection, (passed.0, passing.0), (passed.1, passing.1), results);
-        }
+        let Some(intersection) = shared_track::pass((cached1, journey1), (cached2, journey2), ctx) else {
+            check_close_following(cached1, cached2, journey1, journey2, ctx, results);
+            return;
+        };
+        let (passed, passing) = if segment1.time_start < segment2.time_start {
+            ((cached1, journey1), (cached2, journey2))
+        } else {
+            ((cached2, journey2), (cached1, journey1))
+        };
+        push_section_conflict(ConflictType::Overtaking, &intersection, (passed.0, passing.0), (passed.1, passing.1), results);
         return;
     }
 
@@ -501,6 +504,10 @@ fn check_single_track_follow(
     ctx: &ConflictContext,
     results: &mut ConflictResults,
 ) {
+    if ctx.on_path_edge(journey1.line_id, journey2.line_id, cached1.edge_index) {
+        check_close_following(cached1, cached2, journey1, journey2, ctx, results);
+        return;
+    }
     let (segment1, segment2) = (&cached1.segment, &cached2.segment);
     let Some(shared) = shared_block(cached1, cached2, ctx) else {
         return;
@@ -603,19 +610,54 @@ fn check_headway(
     ctx: &ConflictContext,
     results: &mut ConflictResults,
 ) {
+    if ctx.on_path_edge(journey1.line_id, journey2.line_id, cached1.edge_index) {
+        check_close_following(cached1, cached2, journey1, journey2, ctx, results);
+        return;
+    }
     let Some((time, entry_fraction, overlap_s)) = headway_shortfall(cached1, cached2, ctx) else {
         return;
     };
-    if time < BASE_MIDNIGHT {
-        return;
-    }
-    let (segment1, segment2) = (&cached1.segment, &cached2.segment);
     // Positions run from the lower station index to the higher one
-    let position = if segment1.idx_start < segment1.idx_end {
+    let position = if cached1.segment.idx_start < cached1.segment.idx_end {
         entry_fraction
     } else {
         1.0 - entry_fraction
     };
+    push_headway((cached1, cached2), (journey1, journey2), (time, position, overlap_s), results);
+}
+
+/// Two trains in the same direction on an edge inside a path block of
+/// either's line: the path block check judges signalled track, so only
+/// the open track both run on is checked against the minimum headway.
+fn check_close_following(
+    cached1: &CachedSegment,
+    cached2: &CachedSegment,
+    journey1: &TrainJourney,
+    journey2: &TrainJourney,
+    ctx: &ConflictContext,
+    results: &mut ConflictResults,
+) {
+    let Some((at, short_s)) =
+        shared_track::close_following((cached1, journey1), (cached2, journey2), ctx, ctx.minimum_headway)
+    else {
+        return;
+    };
+    push_headway((cached1, cached2), (journey1, journey2), (at.time, at.position, short_s), results);
+}
+
+/// Report a headway conflict at `time` and `position` (from the edge's
+/// lower station index), `overlap_s` short of the headway, unless that is
+/// before the week starts.
+fn push_headway(
+    (cached1, cached2): (&CachedSegment, &CachedSegment),
+    (journey1, journey2): (&TrainJourney, &TrainJourney),
+    (time, position, overlap_s): (NaiveDateTime, f64, i64),
+    results: &mut ConflictResults,
+) {
+    if time < BASE_MIDNIGHT {
+        return;
+    }
+    let (segment1, segment2) = (&cached1.segment, &cached2.segment);
     results.conflicts.push(Conflict {
         position,
         station1_idx: cached1.idx_min,

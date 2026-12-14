@@ -846,6 +846,8 @@ mod tests {
     const B_LEAVES: i64 = 5400;
     const C_LEAVES: i64 = 9000;
     const D_LEAVES: i64 = 12_600;
+    /// E leaves between A's two runs.
+    const E_LEAVES: i64 = 6600;
     /// When D leaves Stavanger after its return.
     const D_LEAVES_STAVANGER: i64 = 16_200;
 
@@ -861,12 +863,13 @@ mod tests {
     }
 
     /// L5 Skeiane - Stavanger and back, 20 minutes each way, turning at
-    /// Stavanger as `turn` says. Three trains on day `day` of the week,
-    /// Monday 0: shift A leaves Skeiane at 01:00 and again after its
-    /// return, B 30 minutes after A and then runs to the depot, C 30
-    /// minutes after B. D leaves Skeiane later, and after its return runs
-    /// from Stavanger.
-    fn skeiane_export(turn: StavangerTurn, day: i64) -> String {
+    /// Stavanger as `turn` says, from `start_s` seconds into the week,
+    /// Monday 00:00 being 0: shift A leaves Skeiane an hour later and again
+    /// after its return, B 30 minutes after A and then runs to the depot, C
+    /// 30 minutes after B. D leaves Skeiane later, and after its return
+    /// runs from Stavanger. E runs once, between A's two runs. A run that
+    /// would leave past the end of the week leaves that much into it.
+    fn skeiane_export(turn: StavangerTurn, start_s: i64) -> String {
         let station = |id: &str, name: &str| {
             format!(r#"{{"class": "Station", "id": "{id}", "name": "{name}", "lonlat": [5.7, 58.9]}}"#)
         };
@@ -901,7 +904,8 @@ mod tests {
         let back = template[last].1;
         // A run that leaves stop `enter` at `leaves`.
         let run = |line: &str, leaves: i64, (enter, exit): (usize, usize), times: &[(i64, i64)]| {
-            let offset = leaves + day * crate::import::nimby::SECONDS_PER_DAY - times[enter].1;
+            let leaves = (leaves + start_s).rem_euclid(crate::import::nimby::SECONDS_PER_WEEK);
+            let offset = leaves - times[enter].1;
             let times: Vec<String> = times[enter..=exit]
                 .iter()
                 .flat_map(|&(a, d)| [a + offset, d + offset])
@@ -924,7 +928,7 @@ mod tests {
             {}, {}, {},
             {{"class": "Line", "id": "0x50", "name": "L5 Skeiane - Stavanger", "code": "L5", "color": "0xff0000ff", "stops": [{}]}},
             {{"class": "Line", "id": "0x51", "name": "D-9.1", "code": "D-9.1", "color": "0xff000000", "stops": [{}, {}]}},
-            {{"class": "Schedule", "id": "0x60", "name": "L5", "tz_delta_s": 0, "shifts": [{}, {}, {}, {}]}}
+            {{"class": "Schedule", "id": "0x60", "name": "L5", "tz_delta_s": 0, "shifts": [{}, {}, {}, {}, {}]}}
         ]"#,
             station("0x1", "Skeiane"),
             station("0x2", "Stavanger"),
@@ -936,14 +940,16 @@ mod tests {
             shift("0xB", &[l5(B_LEAVES), depot]),
             shift("0xC", &[l5(C_LEAVES)]),
             shift("0xD", &[l5(D_LEAVES), from_stavanger]),
+            shift("0xE", &[l5(E_LEAVES)]),
         )
     }
 
-    /// The journeys of L5 on `weekday` from `export`, after `edit`, as
-    /// (direction, last arrival, last departure) in seconds of the day.
+    /// The journeys of L5 on `weekday`, or the whole week, from `export`,
+    /// after `edit`, as (direction, last arrival, last departure) in seconds
+    /// from the generated day's (or Monday's) midnight.
     fn l5_terminus_stands(
         export: String,
-        weekday: chrono::Weekday,
+        weekday: Option<chrono::Weekday>,
         edit: impl Fn(&mut Project),
     ) -> Vec<(bool, i64, i64)> {
         let files = MemoryFiles(HashMap::from([("l5.json".to_string(), export)]));
@@ -959,7 +965,7 @@ mod tests {
         let mut stands: Vec<(bool, i64, i64)> = crate::train_journey::TrainJourney::generate_journeys(
             &project.lines,
             &project.graph,
-            Some(weekday),
+            weekday,
         )
         .into_values()
         .filter_map(|journey| {
@@ -984,32 +990,52 @@ mod tests {
 
     #[test]
     fn a_train_stands_at_a_terminus_until_its_next_run_on_the_line_leaves() {
-        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::Stop, 0), chrono::Weekday::Mon, |_| {});
+        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::Stop, 0), Some(chrono::Weekday::Mon), |_| {});
         assert_eq!(stand_ending(&stands, arrives(A_LEAVES, 2490)), Some(arrives(A_LEAVES_AGAIN, 0)));
     }
 
     #[test]
     fn a_train_that_goes_elsewhere_keeps_its_booked_stand() {
         // B runs to the depot next, and C leaves Skeiane 10 minutes later.
-        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::Stop, 0), chrono::Weekday::Mon, |_| {});
+        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::Stop, 0), Some(chrono::Weekday::Mon), |_| {});
         assert_eq!(stand_ending(&stands, arrives(B_LEAVES, 2490)), Some(arrives(B_LEAVES, 2520)));
     }
 
     #[test]
     fn a_train_whose_next_run_starts_elsewhere_keeps_its_booked_stand() {
-        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::Stop, 0), chrono::Weekday::Mon, |_| {});
+        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::Stop, 0), Some(chrono::Weekday::Mon), |_| {});
         assert_eq!(stand_ending(&stands, arrives(D_LEAVES, 2490)), Some(arrives(D_LEAVES, 2520)));
     }
 
     #[test]
     fn a_train_keeps_its_booked_stand_on_the_day_its_runs_are_matched_to() {
-        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::Stop, 1), chrono::Weekday::Tue, |_| {});
+        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::Stop, crate::import::nimby::SECONDS_PER_DAY), Some(chrono::Weekday::Tue), |_| {});
         assert_eq!(stand_ending(&stands, arrives(B_LEAVES, 2490)), Some(arrives(B_LEAVES, 2520)));
+    }
+
+    /// Where the fixture starts so that A's first run leaves Skeiane on
+    /// Sunday at 23:20, is back there on Monday at 00:01 and runs again at
+    /// 00:20. E leaves at 00:10.
+    const SUNDAY_NIGHT_S: i64 = 6 * crate::import::nimby::SECONDS_PER_DAY + 80_400;
+    /// Generations of the week, each ordering its journeys anew.
+    const WEEK_GENERATIONS: usize = 20;
+
+    #[test]
+    fn a_train_back_after_midnight_on_sunday_stands_until_its_next_run_on_monday() {
+        // A week holds A's Sunday night run twice, on the Sunday before it
+        // and on its last Sunday.
+        let week = crate::import::nimby::SECONDS_PER_WEEK;
+        let back = arrives(A_LEAVES + SUNDAY_NIGHT_S - week, 2490);
+        let leaves_again = arrives(A_LEAVES_AGAIN + SUNDAY_NIGHT_S - week, 0);
+        for _ in 0..WEEK_GENERATIONS {
+            let stands = l5_terminus_stands(skeiane_export(StavangerTurn::Stop, SUNDAY_NIGHT_S), None, |_| {});
+            assert_eq!(stand_ending(&stands, back), Some(leaves_again), "{stands:?}");
+        }
     }
 
     #[test]
     fn a_line_without_nimby_runs_stands_until_its_next_departure() {
-        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::Stop, 0), chrono::Weekday::Mon, |project| {
+        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::Stop, 0), Some(chrono::Weekday::Mon), |project| {
             for line in &mut project.lines {
                 line.external_departures.clear();
             }
@@ -1021,7 +1047,7 @@ mod tests {
     fn a_train_that_turns_over_two_stops_stands_until_its_return_leaves() {
         // The forward route ends without a wait, so the train's stand at the
         // first stop comes from its return half.
-        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::TwoStops, 0), chrono::Weekday::Mon, |project| {
+        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::TwoStops, 0), Some(chrono::Weekday::Mon), |project| {
             for line in &mut project.lines {
                 if let Some(segment) = line.forward_route.last_mut() {
                     segment.wait_time = chrono::Duration::zero();
@@ -1033,7 +1059,7 @@ mod tests {
 
     #[test]
     fn a_train_that_stands_in_a_depot_between_halves_keeps_its_booked_stand() {
-        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::ViaDepot, 0), chrono::Weekday::Mon, |_| {});
+        let stands = l5_terminus_stands(skeiane_export(StavangerTurn::ViaDepot, 0), Some(chrono::Weekday::Mon), |_| {});
         assert_eq!(stand_ending(&stands, arrives(A_LEAVES, 1230)), Some(arrives(A_LEAVES, 1260)));
     }
 

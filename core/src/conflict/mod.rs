@@ -3,12 +3,12 @@ mod group;
 mod index;
 pub(crate) mod junction;
 mod meet;
-mod overtake;
 #[cfg(not(target_arch = "wasm32"))]
 mod parallel;
 mod path_block;
 mod platform;
 mod segment;
+mod shared_track;
 mod types;
 
 pub use group::{ConflictGroup, ConflictGroups};
@@ -161,6 +161,11 @@ impl<'a> ConflictContext<'a> {
     /// line's path blocks.
     fn inside_path_blocks(&self, line: uuid::Uuid, (from, to): (usize, usize)) -> bool {
         self.path_edges.contains(&(line, from)) && self.path_edges.contains(&(line, to))
+    }
+
+    /// Whether `edge` is inside a path block of either line.
+    fn on_path_edge(&self, line1: uuid::Uuid, line2: uuid::Uuid, edge: usize) -> bool {
+        self.path_edges.contains(&(line1, edge)) || self.path_edges.contains(&(line2, edge))
     }
 
     fn is_full(&self, results: &ConflictResults) -> bool {

@@ -380,22 +380,21 @@ pub(super) fn path_edges(
         .collect()
 }
 
-/// Drop the headway and block conflicts from `first` on that lie on an edge
-/// inside a path block of either train's line: the path block check judges
-/// that track.
+/// Drop the block conflicts from `first` on that lie on an edge inside a
+/// path block of either train's line: the path block check judges that
+/// track. Trains following each other there are checked on the open track
+/// they share as they are found.
 pub(super) fn drop_covered(
     path_edges: &HashSet<(uuid::Uuid, usize)>,
     results: &mut ConflictResults,
     first: usize,
 ) {
     let covered = |conflict: &Conflict| {
-        matches!(
-            conflict.conflict_type,
-            ConflictType::Headway | ConflictType::BlockViolation
-        ) && conflict.edge_index.is_some_and(|edge| {
-            path_edges.contains(&(conflict.line1_id, edge))
-                || path_edges.contains(&(conflict.line2_id, edge))
-        })
+        conflict.conflict_type == ConflictType::BlockViolation
+            && conflict.edge_index.is_some_and(|edge| {
+                path_edges.contains(&(conflict.line1_id, edge))
+                    || path_edges.contains(&(conflict.line2_id, edge))
+            })
     };
     let first = first.min(results.conflicts.len());
     if !results.conflicts[first..].iter().any(covered) {
