@@ -2270,7 +2270,8 @@ fn a_train_passing_another_just_before_the_next_station_overtakes() {
     let (conflicts, _) = detect_line_conflicts(&journeys, &context(&graph));
     let overtaking = of_type(&conflicts, ConflictType::Overtaking);
     assert_eq!(overtaking.len(), 1, "{conflicts:#?}");
-    assert_eq!(overtaking[0].time, at(8, 26, 40));
+    // R21 slows down for Kambo, where F2 runs through.
+    assert_eq!(chrono::Timelike::with_nanosecond(&overtaking[0].time, 0), Some(at(8, 26, 50)));
     assert_eq!(
         (overtaking[0].journey1_id.as_str(), overtaking[0].journey2_id.as_str()),
         ("R21 0016", "F2 0003"),
@@ -2318,6 +2319,362 @@ fn a_follower_that_does_not_pass_on_single_track_is_a_block_violation() {
     let (conflicts, _) = detect_line_conflicts(&journeys, &context(&graph));
     assert_eq!(of_type(&conflicts, ConflictType::BlockViolation).len(), 1, "{conflicts:#?}");
     assert!(of_type(&conflicts, ConflictType::Overtaking).is_empty(), "{conflicts:#?}");
+}
+
+/// One train over the edge of [`pass_over`]: when it leaves or passes the
+/// first station and reaches the second, and whether it stands at each.
+#[derive(Debug, Clone, Copy)]
+struct OverEdge {
+    name: &'static str,
+    leave: NaiveDateTime,
+    reach: NaiveDateTime,
+    from_stand: bool,
+    to_stop: bool,
+}
+
+/// What the sidecar says about the track two trains run on over the edge.
+#[derive(Debug, Clone, Copy)]
+enum SharedTrack {
+    /// The lines have no track segments.
+    Unknown,
+    /// Both lines' segments have the same id from the first fraction of
+    /// the edge to the second, and their own ids before and after.
+    Between(f64, f64),
+    /// The lines' segments never have the same id.
+    Separate,
+}
+
+const STAND_S: i64 = 30;
+const NEIGHBOUR_RUN_S: i64 = 60;
+
+/// A journey over Before - From - To - After running `train` over From - To.
+fn over_edge(
+    train: OverEdge,
+    line: uuid::Uuid,
+    (before, from, to, after): (NodeIndex, NodeIndex, NodeIndex, NodeIndex),
+    (approach, edge, onward): (EdgeIndex, EdgeIndex, EdgeIndex),
+) -> TrainJourney {
+    let seconds = chrono::Duration::seconds;
+    let mut stops = Vec::new();
+    let mut legs = Vec::new();
+    if train.from_stand {
+        stops.push((from, train.leave - seconds(STAND_S), train.leave));
+    } else {
+        let earlier = train.leave - seconds(NEIGHBOUR_RUN_S);
+        stops.push((before, earlier, earlier));
+        stops.push((from, train.leave, train.leave));
+        legs.push(leg(approach, 0, 0, 0));
+    }
+    legs.push(leg(edge, 0, 0, 0));
+    if train.to_stop {
+        stops.push((to, train.reach, train.reach + seconds(STAND_S)));
+    } else {
+        let later = train.reach + seconds(NEIGHBOUR_RUN_S);
+        stops.push((to, train.reach, train.reach));
+        stops.push((after, later, later));
+        legs.push(leg(onward, 0, 0, 0));
+    }
+    journey(train.name, line, true, &stops, legs)
+}
+
+/// The conflicts of two trains over a single-track edge of `km`, the first
+/// stretch of the lines' track segments their own.
+fn pass_over(km: f64, trains: [OverEdge; 2], shared: SharedTrack) -> Vec<Conflict> {
+    let mut graph = RailwayGraph::new();
+    let before = station(&mut graph, "Before", false, &[None, None]);
+    let from = station(&mut graph, "From", false, &[None, None]);
+    let to = station(&mut graph, "To", false, &[None, None]);
+    let after = station(&mut graph, "After", false, &[None, None]);
+    let approach = graph.add_track(before, from, double(), Some(1.0));
+    let edge = graph.add_track(from, to, single(), Some(km));
+    let onward = graph.add_track(to, after, double(), Some(1.0));
+    let lines = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
+    let journeys: Vec<TrainJourney> = trains
+        .iter()
+        .zip(lines)
+        .map(|(&train, line)| over_edge(train, line, (before, from, to, after), (approach, edge, onward)))
+        .collect();
+    let mut ctx = context(&graph);
+    let at = |fraction| anchor_at(from, edge, fraction);
+    for (own, line) in (0..).step_by(10).zip(lines) {
+        let segments = match shared {
+            SharedTrack::Unknown => continue,
+            SharedTrack::Between(join, leave) => vec![
+                path_segment(own + 1, at(0.0), at(join)),
+                path_segment(1, at(join), at(leave)),
+                path_segment(own + 2, at(leave), at(1.0)),
+            ],
+            SharedTrack::Separate => vec![path_segment(own + 1, at(0.0), at(1.0))],
+        };
+        ctx.path_blocks.insert(line, ResolvedPaths { segments, blocks: Vec::new(), stands: Vec::new() });
+    }
+    detect_line_conflicts(&journeys, &ctx).0
+}
+
+/// Alvangen - Nol, 5.6 km. VT1 and VT6 share its track from 537 m, and VT1
+/// and F2 from the same place, by the lines' track segments.
+const ALVANGEN_NOL_KM: f64 = 5.6;
+const VT6_SHARES_ALVANGEN_NOL: SharedTrack = SharedTrack::Between(0.096, 0.981);
+const F2_SHARES_ALVANGEN_NOL: SharedTrack = SharedTrack::Between(0.096, 0.973);
+
+/// VT1 from its stand at Alvangen at 17:34:30 or 17:49:30, at Nol 192 s
+/// later.
+fn vt1_from_alvangen(h: u32, m: u32) -> OverEdge {
+    let leave = at(h, m, 30);
+    OverEdge {
+        name: "VT1 0097",
+        leave,
+        reach: leave + chrono::Duration::seconds(192),
+        from_stand: true,
+        to_stop: true,
+    }
+}
+
+fn overtakings(conflicts: &[Conflict]) -> usize {
+    of_type(conflicts, ConflictType::Overtaking).len()
+}
+
+#[test]
+fn a_through_train_that_reaches_a_starting_train_on_shared_track_overtakes() {
+    // F2 runs through Alvangen 92 s after VT1 leaves it (nsb-wip-f2r21).
+    let f2 = OverEdge {
+        name: "F2 0011",
+        leave: at(17, 36, 2),
+        reach: at(17, 37, 23),
+        from_stand: false,
+        to_stop: false,
+    };
+    let conflicts = pass_over(ALVANGEN_NOL_KM, [vt1_from_alvangen(17, 34), f2], F2_SHARES_ALVANGEN_NOL);
+    assert_eq!(overtakings(&conflicts), 1, "{conflicts:#?}");
+}
+
+#[test]
+fn a_through_train_past_a_starting_train_before_their_tracks_join_does_not_overtake() {
+    // VT6 runs through Alvangen 20 s after VT1 leaves its own platform
+    // track, and reaches the join at 537 m while VT1 is still speeding up.
+    let vt6 = OverEdge {
+        name: "VT6 0025",
+        leave: at(17, 49, 50),
+        reach: at(17, 51, 41),
+        from_stand: false,
+        to_stop: false,
+    };
+    let conflicts = pass_over(ALVANGEN_NOL_KM, [vt1_from_alvangen(17, 49), vt6], VT6_SHARES_ALVANGEN_NOL);
+    assert_eq!(overtakings(&conflicts), 0, "{conflicts:#?}");
+    // On the edge's whole length the times cross.
+    let conflicts = pass_over(ALVANGEN_NOL_KM, [vt1_from_alvangen(17, 49), vt6], SharedTrack::Unknown);
+    assert_eq!(overtakings(&conflicts), 1, "{conflicts:#?}");
+}
+
+#[test]
+fn a_through_train_just_behind_a_starting_one_reaches_the_join_first() {
+    // F2 runs through Alvangen 2 s after VT1 leaves.
+    let f2 = OverEdge {
+        name: "F2 0011",
+        leave: at(17, 34, 32),
+        reach: at(17, 35, 53),
+        from_stand: false,
+        to_stop: false,
+    };
+    let conflicts = pass_over(ALVANGEN_NOL_KM, [vt1_from_alvangen(17, 34), f2], F2_SHARES_ALVANGEN_NOL);
+    assert_eq!(overtakings(&conflicts), 0, "{conflicts:#?}");
+}
+
+#[test]
+fn a_through_train_passing_a_stopping_one_between_stations_overtakes() {
+    // F2 runs through Sonsveien 76 s after R21 leaves it, both on one track.
+    let r21 = OverEdge {
+        name: "R21 0016",
+        leave: at(8, 24, 35),
+        reach: at(8, 27, 22),
+        from_stand: true,
+        to_stop: true,
+    };
+    let f2 = OverEdge {
+        name: "F2 0003",
+        leave: at(8, 25, 51),
+        reach: at(8, 26, 57),
+        from_stand: false,
+        to_stop: false,
+    };
+    let conflicts = pass_over(4.6, [r21, f2], SharedTrack::Between(0.05, 0.95));
+    assert_eq!(overtakings(&conflicts), 1, "{conflicts:#?}");
+}
+
+#[test]
+fn trains_starting_a_minute_apart_overtake_where_the_second_is_faster() {
+    // R22 leaves Oslo S at 06:11 for Ski, F2 a minute later, on the track
+    // they share from 0.7 km to 21.6 km of 22.7 km.
+    let r22 = OverEdge {
+        name: "R22 0004",
+        leave: at(6, 11, 0),
+        reach: at(6, 20, 22),
+        from_stand: true,
+        to_stop: true,
+    };
+    let f2 = OverEdge {
+        name: "F2 0001",
+        leave: at(6, 12, 0),
+        reach: at(6, 19, 32),
+        from_stand: true,
+        to_stop: false,
+    };
+    let conflicts = pass_over(22.73, [r22, f2], SharedTrack::Between(0.030, 0.952));
+    assert_eq!(overtakings(&conflicts), 1, "{conflicts:#?}");
+}
+
+#[test]
+fn trains_on_separate_track_segments_do_not_overtake() {
+    // L2 and R12 leave Oslo S 2 s apart for Nationaltheatret on tracks of
+    // their own; the edge has one track.
+    let l2 = OverEdge {
+        name: "L2 0005",
+        leave: at(8, 20, 0),
+        reach: at(8, 21, 53),
+        from_stand: true,
+        to_stop: true,
+    };
+    let r12 = OverEdge {
+        name: "R12 0012",
+        leave: at(8, 20, 2),
+        reach: at(8, 21, 39),
+        from_stand: true,
+        to_stop: true,
+    };
+    let conflicts = pass_over(1.83, [l2, r12], SharedTrack::Separate);
+    assert_eq!(overtakings(&conflicts), 0, "{conflicts:#?}");
+    let conflicts = pass_over(1.83, [l2, r12], SharedTrack::Unknown);
+    assert_eq!(overtakings(&conflicts), 1, "{conflicts:#?}");
+}
+
+const F4_LENGTH_M: f64 = 326.1;
+const R14_LENGTH_M: f64 = 214.0;
+
+/// Nationaltheatret - Oslo S - Bryn. F4 ends its run at Oslo S standing
+/// on platform track 615 (and 1268 past it); R14 stands on 615 on its way
+/// through. Both lines' track from Nationaltheatret is segment 10 up to
+/// 0.74 of the section, then 615. R14's signal at Nationaltheatret reserves
+/// segment 10 only, a block balise ending its block, or 10 and 615 when
+/// `signal_covers_platform`.
+fn r14_behind_f4_at_oslo(signal_covers_platform: bool) -> Vec<Conflict> {
+    let mut graph = RailwayGraph::new();
+    let nationaltheatret = station(&mut graph, "Nationaltheatret", false, &[None, None]);
+    let oslo = station(&mut graph, "Oslo S", false, &[None, None]);
+    let bryn = station(&mut graph, "Bryn", false, &[None, None]);
+    let tunnel = graph.add_track(nationaltheatret, oslo, double(), Some(1.83));
+    let east = graph.add_track(oslo, bryn, double(), Some(CITY_KM));
+    let (f4, r14) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let journeys = vec![
+        journey(
+            "F4 0008",
+            f4,
+            true,
+            &[(nationaltheatret, at(17, 12, 40), at(17, 12, 40)), (oslo, at(17, 14, 32), at(17, 19, 32))],
+            vec![leg(tunnel, 0, 0, 0)],
+        ),
+        journey(
+            "R14 0010",
+            r14,
+            true,
+            &[
+                (nationaltheatret, at(17, 14, 10), at(17, 14, 40)),
+                (oslo, at(17, 16, 29), at(17, 17, 29)),
+                (bryn, at(17, 21, 0), at(17, 21, 0)),
+            ],
+            vec![leg(tunnel, 0, 0, 0), leg(east, 0, 0, 0)],
+        ),
+    ];
+    let on_tunnel = |fraction| anchor_at(nationaltheatret, tunnel, fraction);
+    let approach = path_segment(10, on_tunnel(0.0), on_tunnel(0.74));
+    let platform = path_segment(615, on_tunnel(0.74), on_tunnel(0.98));
+    let at_oslo = on_tunnel(1.0);
+    let mut ctx = context(&graph);
+    ctx.path_blocks.insert(
+        f4,
+        ResolvedPaths {
+            segments: vec![approach.clone(), platform.clone(), path_segment(1268, on_tunnel(0.98), at_oslo)],
+            blocks: Vec::new(),
+            stands: vec![ResolvedStand { forward: true, at: at_oslo, segments: vec![1, 2] }],
+        },
+    );
+    let reserved: &[usize] = if signal_covers_platform { &[0, 1] } else { &[0] };
+    ctx.path_blocks.insert(
+        r14,
+        ResolvedPaths {
+            segments: vec![approach, platform, path_segment(616, anchor_at(oslo, east, 0.0), anchor_at(oslo, east, 1.0))],
+            blocks: vec![path_signal("346.1", on_tunnel(0.0), &[tunnel], reserved)],
+            stands: vec![ResolvedStand { forward: true, at: at_oslo, segments: vec![1] }],
+        },
+    );
+    ctx.train_lengths_m.insert(f4, F4_LENGTH_M);
+    ctx.train_lengths_m.insert(r14, R14_LENGTH_M);
+    detect_line_conflicts(&journeys, &ctx).0
+}
+
+#[test]
+fn a_train_waits_for_a_platform_track_another_train_stands_on_past_a_block_balise() {
+    // R14 reaches track 615 at 17:16:00.66 and F4 leaves it at 17:19:32.
+    let conflicts = r14_behind_f4_at_oslo(false);
+    let waits = waits_of(&conflicts, "R14 0010");
+    assert_eq!(waits.len(), 1, "{conflicts:#?}");
+    assert_eq!(waits[0].journey2_id, "F4 0008");
+    assert_eq!(waits[0].overlap_s, 211);
+    // Where R14's signal reserves the platform track, its block check
+    // reports the wait, once.
+    let conflicts = r14_behind_f4_at_oslo(true);
+    assert_eq!(waits_of(&conflicts, "R14 0010").len(), 1, "{conflicts:#?}");
+}
+
+#[test]
+fn a_stand_on_open_track_waits_only_for_trains_standing_at_the_same_station() {
+    // L2 stands at Nedre Bekkelaget and Holmlia on track segment 50, which
+    // starts 0.36 of the way from Oslo S and ends past Holmlia. The second
+    // train reaches it while the first stands at Holmlia for 3 minutes.
+    let mut graph = RailwayGraph::new();
+    let oslo = station(&mut graph, "Oslo S", false, &[None, None]);
+    let bekkelaget = station(&mut graph, "Nedre Bekkelaget", false, &[None, None]);
+    let holmlia = station(&mut graph, "Holmlia", false, &[None, None]);
+    let rosenholm = station(&mut graph, "Rosenholm", false, &[None, None]);
+    let first = graph.add_track(oslo, bekkelaget, double(), Some(4.0));
+    let second = graph.add_track(bekkelaget, holmlia, double(), Some(2.0));
+    let third = graph.add_track(holmlia, rosenholm, double(), Some(2.0));
+    let l2 = uuid::Uuid::new_v4();
+    let run = |name: &str, leave: NaiveDateTime, holmlia_stand_s: i64| {
+        let seconds = chrono::Duration::seconds;
+        let bekkelaget_arrive = leave + seconds(217);
+        let holmlia_arrive = bekkelaget_arrive + seconds(130);
+        let holmlia_leave = holmlia_arrive + seconds(holmlia_stand_s);
+        journey(
+            name,
+            l2,
+            true,
+            &[
+                (oslo, leave, leave),
+                (bekkelaget, bekkelaget_arrive, bekkelaget_arrive + seconds(30)),
+                (holmlia, holmlia_arrive, holmlia_leave),
+                (rosenholm, holmlia_leave + seconds(60), holmlia_leave + seconds(60)),
+            ],
+            vec![leg(first, 0, 0, 0), leg(second, 0, 0, 0), leg(third, 0, 0, 0)],
+        )
+    };
+    let journeys = vec![run("L2 0002", at(6, 43, 13), 180), run("L2 0004", at(6, 48, 10), 30)];
+    let mut ctx = context(&graph);
+    ctx.path_blocks.insert(
+        l2,
+        ResolvedPaths {
+            segments: vec![
+                path_segment(49, anchor_at(oslo, first, 0.0), anchor_at(oslo, first, 0.36)),
+                path_segment(50, anchor_at(oslo, first, 0.36), anchor_at(holmlia, third, 0.5)),
+            ],
+            blocks: vec![path_signal("2470.1", anchor_at(oslo, first, 0.0), &[first], &[0])],
+            stands: vec![
+                ResolvedStand { forward: true, at: anchor_at(oslo, first, 1.0), segments: vec![1] },
+                ResolvedStand { forward: true, at: anchor_at(bekkelaget, second, 1.0), segments: vec![1] },
+            ],
+        },
+    );
+    let (conflicts, _) = detect_line_conflicts(&journeys, &ctx);
+    assert!(of_type(&conflicts, ConflictType::PathBlocked).is_empty(), "{conflicts:#?}");
 }
 
 /// Uddevalla - Ljungskile - Svenshögen on single track, 10 km each side,

@@ -1,6 +1,6 @@
 //! Segment conflict detection for track-based conflicts.
 
-use super::{geometry, meet, overlap_secs, ConflictContext, ConflictResults, JourneySegment};
+use super::{geometry, meet, overlap_secs, overtake, ConflictContext, ConflictResults, JourneySegment};
 use crate::conflict::types::{Conflict, ConflictType, StationCrossing};
 use crate::constants::BASE_MIDNIGHT;
 use crate::train_journey::TrainJourney;
@@ -299,19 +299,19 @@ fn check_segment_pair(
 
     let same_direction = same_direction(segment1, segment2);
 
-    // One train passing another on one track can't happen anywhere on the
-    // section, near a station or not, single track or double. The train
-    // passed comes first, the one passing it second.
+    // One train passing another on track both run on can't happen anywhere
+    // on the section, near a station or not, single track or double. The
+    // train passed comes first, the one passing it second.
     if same_direction && passes(segment1, segment2) {
-        if let Some(intersection) = intersect(segment1, segment2) {
+        if let Some(intersection) = overtake::pass((cached1, journey1), (cached2, journey2), ctx) {
             let (passed, passing) = if segment1.time_start < segment2.time_start {
                 ((cached1, journey1), (cached2, journey2))
             } else {
                 ((cached2, journey2), (cached1, journey1))
             };
             push_section_conflict(ConflictType::Overtaking, &intersection, (passed.0, passing.0), (passed.1, passing.1), results);
-            return;
         }
+        return;
     }
 
     let is_single_track = is_single_track_bidirectional(ctx, cached1.edge_index);

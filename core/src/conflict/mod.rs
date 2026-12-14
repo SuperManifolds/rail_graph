@@ -3,6 +3,7 @@ mod group;
 mod index;
 pub(crate) mod junction;
 mod meet;
+mod overtake;
 #[cfg(not(target_arch = "wasm32"))]
 mod parallel;
 mod path_block;
