@@ -1,3 +1,7 @@
+> **RailGraph has moved to Tangled:** https://tangled.org/alex.sorlie.io/rail_graph
+> Desktop builds and updates: https://updates.sorlie.io/rail-graph/latest.json. Issues: https://tangled.org/alex.sorlie.io/rail_graph/issues
+> This GitHub repository is archived and no longer updated.
+
 # RailGraph
 
 A web-based railway timetabling and conflict detection application for planning and visualizing train schedules on complex railway networks.
